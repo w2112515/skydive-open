@@ -253,6 +253,7 @@ def run_claimed_task(store, task: dict, profile: Profile, *, assignment_id: int 
                 plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
                 risk_review=risk_review, risk_threshold=risk_threshold, secrets=profile.secrets,
                 dry_run=(profile.mode == "guide"), review_all=(profile.mode == "review"),
+                use_sheet=os.environ.get("SKY_USE_SHEET", "0") == "1",
             )
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:

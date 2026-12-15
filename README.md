@@ -87,7 +87,7 @@ python3 scripts/daemon.py --max-workers 2          # 默认 .state/skydive.db / 
 | `allowed_sites` | 站点白名单，如 `["example.com", ".reddit.com"]`；同时约束任务的 `site` 和 profile 的 `start_url` |
 | `max_tasks_per_profile_per_day` / `max_tasks_per_site_per_day` | 每日任务数上限 |
 | `max_steps_per_profile_per_day` | 每个 profile 每日步数预算（耗尽的任务直接 blocked） |
-| `max_steps_per_task` | 单个任务的步数上限（默认 15） |
+| `max_steps_per_task` | 单个任务的步数上限（默认 30；长任务实测需要 30–45 步） |
 | `risk_threshold` | JEV 风险分达到它就要人工批准（默认 0.7） |
 
 policy 在入队时检查一次，worker 领取时（本地调度器和 coordinator 都是）再按最新文件检查一次。

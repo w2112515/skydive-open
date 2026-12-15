@@ -572,3 +572,174 @@ titles: ['Swag Labs - Chromium']
   4. 点击输入框/单选按钮的视觉变化小于像素阈值、误判 no-change → 用 JEV `effect_p >= 0.2` 作为有效覆盖；
   5. 状态闸门把普通登录页判为 captcha → 增加 `login_form`。
 - 风险闸门在 Create Account 处触发（reviewed=1），经 `risk_review` 批准后继续 —— 人工审阅流程工作正常。
+
+## 真实站点长任务：登录 → 搜索 → 加购 → 结账（Automation Exercise）
+
+账号 `skydive.tester.978450@mailinator.com`（此前注册），经 VLESS socks5 代理，max_steps=45：
+
+```
+status: done  steps: 43  elapsed 414.5s
+deepseek calls: 29 | jev calls: 63 | reviews: 2
+titles: ['Automation Exercise - Checkout - Chromium']
+```
+
+截图确认：`/checkout` 页面、`Logged in as Skydive Tester`、Address Details 已出现。
+
+观察：
+- 中途有广告弹窗/保存密码弹窗/未登录跳转，agent 都能绕回来；真正登录发生在第 20–27 步（进入 checkout 才要求登录）
+- 走了一些弯路（重复搜索、重复加购、等广告）→ 43 步、6.9 分钟；说明**长任务的回调/收束仍然靠模型临场判断，没有结构化进度跟踪**
+- 多处成功动作的 `effect_p` 只有 0.06–0.25，阈值 0.1 + `>=0.2` 覆盖是关键
+- 修复：`wait` 动作不改变画面属于正常，不再触发“no-change 清空 pending”（之前每次 wait 都会丢计划重新调用 DeepSeek）
+
+## P16：常驻任务单（Task Sheet）+ checkpoint 进度追踪 + 重复动作提醒
+
+思路参考：Anthropic 的“todo list / 进度文件 + 每一步重读目标”、Manus 的 `todo.md` recitation、OpenHands 的 plan 事件、
+Skyvern 的 workflow blocks、OSWorld 的 checkpoint 评分。
+
+- `src/sky/tasksheet.py`：`{goal, checkpoints:[{id,title,done_when,status,done}], current}`
+  - 每个 planner 调用都注入 `TASK SHEET` 块：FINAL GOAL + 各 checkpoint 状态 + CURRENT CHECKPOINT
+  - 指令：每个动作必须服务当前 checkpoint；完成后发 `{"type":"checkpoint","id":N}`；卡住时换方法而非重复
+- `tasks.py` 新表 `sheets(task_id, sheet, updated_at)`，`get_sheet/set_sheet` 持久化（重排后可恢复）
+- 首次进入任务（`use_sheet`）时 `planner.plan_sheet()` 生成 **2–5 个粗粒度 milestone**（原先生成的过细，5 个
+  “点字段/输入” 的微步骤，已改 prompt 要求每 checkpoint 覆盖多个 UI 动作）
+- `checkpoint` 动作会经 JEV Noul 验证（<0.5 拒绝推进），通过后 `advance()` 并写库
+- 重复动作提醒：同一动作连续无进展时，下一轮 prompt 注入 NOTE（`You repeated the same action with no progress ...`）
+- worker 的 `max_steps` 从 12 提到 **30**（真实注册需要 30 步）；`use_sheet` 默认 **False**，用 `SKY_USE_SHEET=1` 开启
+
+实测（SauceDemo 登录，verify=True，max_steps 10–12）：
+- 第一轮 10 步 max_steps：sheet = Focus Username / Enter username / Enter password / Click Login / Verify Products；
+  第 1 步 checkpoint 被拒（0.02），第 5 步（0.94）、第 8 步（0.51）通过
+- 粗粒度 prompt 后：sheet = Fill in the login form / Submit login and verify inventory；
+  第 6 步被拒（0.07），第 10 步通过（0.77），第 11 步被拒（0.37）—— 12 步内没有跑完（无 sheet 时同样登录只需 2 步）
+- 结论：机制工作正常，但**在短任务上增加了明显步数和调用成本**；默认关闭，只在长任务/多阶段任务开
+
+## P16.1：不预判长短，改为“跑长了才自动开任务单”
+
+- 事前判断长短不可靠（任务描述 vs 实际路径差异大）；改为**运行时触发**：
+  `auto_sheet=True, auto_sheet_after=8` —— 只有当任务跑到第 8 步还没完成、且还没任务单时，
+  才用当前截图调 `plan_sheet()` 生成粗粒度 checkpoint 并开始注入；短任务（2–4 步）完全零额外成本。
+- `use_sheet=True` 仍是“一开始就建任务单”（适合已知的长任务）；`SKY_USE_SHEET=1` 对应这个。
+- 只做一次尝试（`sheet_attempted`），失败不反复调用。
+- 回归：eval 3/3（form 10.6s/4 步、nav 9.0s/3 步、login_wall 6.0s blocked），无影响（eval 不带 store、且步数短）。
+
+## P16.2：长任务 + auto sheet 实测（登录态已保存的 profile，经 VLESS）
+
+同一任务（Products → 搜 Blue Top → 加购 → Cart → Checkout），`use_sheet=False`, `auto_sheet=True`，`max_steps=45`，
+带 TaskStore（`.state/sheet-long.db`）：
+
+```
+status: done  steps: 28  elapsed 107.9s
+deepseek calls: 17 | jev calls: 50 | reviews: 1
+```
+
+- 第 8 步后自动建了 5 个粗粒度 checkpoint：确认登录态 / Products 搜索 / 加购 / 打开购物车 / Proceed to Checkout
+- 模型在第 9、10、20、23、26 步发 checkpoint，JEV 确认 0.99 / 0.84 / 0.95 / 0.98 / 0.69 全部通过，最终 done 0.95
+- 截图确认 `/checkout`、`Logged in as Skydive Tester`、Address Details
+- 对比上次无任务单：43 步 / 414.5s / 29 DS / 63 JEV。**但注意**：这次 profile 已保存登录态（checkpoint 1 是
+  “确认登录态”），没有重复登录，所以不是完全同条件对比；步数/耗时下降有任务单与登录态两方面的因素。
+
+观察：
+- 仍出现 wait 后重复动作（11–17 步来回滚/加购两次），说明提示有效但模型仍会冗余
+- checkpoint 全部通过说明粗粒度 prompt 工作正常；验证在 0.69–0.99，未出现误拒
+
+## P17：长任务速度/稳定性调优（auto sheet 实战对照）
+
+改动：
+- SYSTEM prompt：环境会自动等画面变化（~8s），不要在每个动作后加 wait；上一步成功就别重复；**除非任务要求，绝不 logout**。
+- 默认 `no_change_limit` 2→3、`change_timeout` 6→8s；`wait` 动作不调用 JEV（省 0.2s/步且不参与 no-change）。
+- **状态闸门误判**：一次点击广告关闭按钮后 JEV 把画面判成 captcha_or_login 0.84 → 直接 blocked。`blocked_confidence` 默认 0.7→**0.9**。
+- **auto sheet 的 done_context**：第 8 步才建任务单时，把最近动作历史传给 `plan_sheet()`（“ALREADY DONE, 不要再列”）——
+  之前会生成已完成的 checkpoint（“Close overlay and log in”），模型反复被拒后开始 logout/login 死循环。
+- checkpoint 被 JEV 拒绝时注入提示（不要 logout/重启，先完成它），验证阈值仍 0.5。
+
+实测（同一任务：登录 → 搜索 Blue Top → 加购 → Cart → Checkout，经 VLESS，每轮新 profile 无登录态，max_steps=45）：
+
+| 轮次 | 改动 | 结果 |
+|---|---|---|
+| long3 | 仅 auto sheet + 新 prompt | max_steps 45 步 / 257.2s，checkpoint 被拒 8 次，模型 logout/login 死循环 |
+| long4 | + done_context + no-logout 规则 + 拒绝提示 | 第 9 步被状态闸门误判 blocked（captcha_or_login 0.84），44.5s |
+| long5 | + blocked_confidence 0.9 | **done 37 步 / 233.8s / DS 28 / JEV 48**，5 个 checkpoint 里 4 个通过（0.93/0.93/0.81/0.99），第 5 个 0.2 拒绝但随后 done Noul 0.95 通过 |
+
+对比最初无任何优化的同类任务：43 步 / 414.5s / DS 29 / JEV 63。**现在 37 步 / 234s / DS 28 / JEV 48** —— 步数、时间、JEV 都有下降（不同 profile/网站状态，仍有一定误差）。
+
+## P18：让 JEV 并行判断“要不要任务单”，DeepSeek high-effort 设计（含实验记录）
+
+- `monitor_sheet=True, monitor_interval=3`：与规划并行起一个 JEV Choice 线程，判断当前任务是否需要 checkpoint 单
+  （输入 goal + 当前截图；`needs_sheet` / `no_sheet`）；达到置信度 ≥0.6 后，用 **effort=high** 调
+  `plan_sheet()` 生成粗粒度 checkpoint（`plan_sheet(..., high_effort=True)` 走 `_chat(effort="high")`），再注入后续规划。
+- `plan_sheet` 支持 `done_context`（最近 10 步动作摘要），避免把已完成的事再列成 checkpoint。
+- 修复：JEV effect Noul 对成功动作也给 0.02–0.1，导致 verify_fail_streak 误 block → **effect_p 仅作信息**，
+  保留“小幅 UI 变化 changed=false 但 effect_p≥0.2 时覆盖为有效”的规则；失败判定回归只看 no_change_streak。
+- 实测（同一长任务，见 `docs/EXPERIMENTS.md` 全表，含 3 次失败）：
+  - 两次 monitor 试验：第一次因 effect_p 误 block（第 4 步，52.1s）；修复后 **done 27 步 / 77.5s / DS 12 / JEV 48**，
+    JEV 判定需要 sheet 后 high-effort 生成 4 个 checkpoint（Open Products 搜索 / 加购 / 打开 Cart / Proceed to Checkout）。
+- 全部实验（A–G）连同失败原因、caveats 记在 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)。
+
+
+## P19：攻略模式实验（DeepSeek high-effort 写长 guide，JEV 负责看/做/验证）
+
+- 做法：`plan_batch=8` + `DeepSeekPlanner(reasoning_effort="high")`，不建任务单；orchestrator 按 pending 顺序执行，
+  每步仍由 JEV 做 state/risk/box/effect 验证，失败则清空 guide 重新规划。JEV 不自由产出动作——它只能回答
+  typed questions（choice/noul/box），所以“JEV 自己玩”实际是“controller 出候选 + JEV 判定/定位”。
+- 实测（row H）：**done 11 步 / 187.4s / DS 7 / JEV 21**。步数、DS/JEV 调用都是目前最少；
+  但 high-effort 每次调用更慢（约 25s/次），总时长 187s，比 G 的 77.5s 慢。
+- 结论：攻略模式减少调用与步数，但 effort=high 把时间花在思考上；如果要“JEV 主导 + DS 偶尔当军师”，
+  下一步应是：DS 用 low effort 写短攻略（或只在卡住时给建议），JEV 用 choice 在候选动作里选、noul 判进展。
+
+
+## P20：JEV-first 按需 low-effort sheet 实验（对比 G）
+
+- 新增 `on_demand_sheet=True`：默认不建 sheet；只有当出现卡住信号（no-change / 重复动作 / effect_p 低于阈值）时，
+  才用 DeepSeek low 调 `plan_sheet(..., done_context)` 生成一次任务单（`sheet_attempted` 防重复）。
+- 实测（row I，同任务/新 profile/经 VLESS，plan_batch=3，effort=low）：
+  **done 19 步 / 104.8s / DS 17 / JEV 20**，`SHEET: []` —— 全程没有卡住信号，sheet 从未创建。
+- 对比 G（JEV 并行判定需要 sheet + high-effort 建 4 个 checkpoint）：G 27 步 / 77.5s / DS 12 / JEV 48。
+  G 的好处：checkpoint 让 DS 规划次数更少（12 vs 17）、步数少、每个 checkpoint 被 JEV 确认（0.86/0.95/0.97）。
+  但两者都只有单次样本，网络/网站负载也会影响总耗时。
+- 说明：JEV 本身只会回答 typed questions（choice/noul/box），不能自由生成动作；所谓 “JEV 主力” 实际是
+  JEV 做状态/定位/效果验证，动作文本仍由 DeepSeek 或 controller 提供。on-demand 触发条件太窄（I 中一次没触发），
+  下一步可改成按步数/时间/低置信度等更宽的条件。
+
+
+## P21：G + JEV 自主执行原型（可组合，但首次实测失败）
+
+- **G 层**（已有）：JEV 并行 monitor 判断是否要 sheet；DeepSeek(high) 写 checkpoint sheet。
+- **自主层**（新增 `src/sky/candidates.py` + `src/sky/autonomous.py`）：控制器从 OCR 生成候选动作
+  （可见文字点击、引号内容输入、滚动/回车/done）→ JEV Choice 选下一步 → JEV state/Noul 验证 → XTEST 执行；
+  DeepSeek 只在 JEV 选不出（置信度 <0.45）时用 low effort 写一次 sheet。
+- 实测 J（SauceDemo 登录）：**fail** 4 步 blocked / 38s / JEV 12 / DS 0。JEV 连续 4 次选择 “type standard_user”
+  （置信度 0.83–0.9）而没先点 Username 输入框 → changed=false 累计 3 次 blocked。
+- 结论：架构可组合（G 当策略层，JEV 当执行层），但 **JEV Choice 在当前候选设计下不可靠**：
+  它无法区分“先点框再输入”与“直接输入”。需要给候选加状态前提（焦点判断 / 只在点击文本框后提供 type），
+  这也说明 “JEV 自己玩” 目前还做不到开箱即用。
+
+
+## P22：I 为底 + G 的困难情景 high 攻略（组合实验 K）与 G 复跑
+
+- 组合配置：`use_sheet=False, auto_sheet=False, monitor_sheet=True, on_demand_sheet=True, plan_batch=3, effort=low`
+  （平时 I；JEV monitor 判断困难时用 high-effort `plan_sheet`）。
+- K 实测：**done 32 步 / 178.0s / DS 26 / JEV 39**，4 个 checkpoint 全过（0.89/0.91/0.96/0.67），done 0.89。
+- G 复跑（仅 monitor + high sheet）：**done 20 步 / 89.1s / DS 14 / JEV 27**（5 个 checkpoint，最后一个 0.17 被拒，done 0.95）。
+- 对比：I 19 步 / 104.8s / DS 17 / JEV 20。**组合 K 没有更好**；I 的 JEV 调用最低（性价比），G2 墙钟最快（89s）。
+  单次样本、网络/网站负载波动大，这些差异不能当定论；需要多次重复（≥3 次/配置）才能比较。
+
+## P23：完整复盘与后续计划
+
+见 [docs/REVIEW.md](docs/REVIEW.md)：代码模块盘点、A–K/G2 全部实验（含失败与 caveats）、行业最佳实践对照（Anthropic Building Effective Agents、GUI agent 可靠性综述、评估纪律）、以及 P0–P3 后续计划与实验模板。
+
+## P24：按 REVIEW 的 P0/P1 优化 + I vs G 交替基准（n=3）
+
+- P1 两处：checkpoint 被拒阈值 0.5→**0.25**（只有 JEV 强反对才拒绝）；同一动作重复无进展时 **清空 pending 强制换策略**。
+- P0：新增 `scripts/bench_long.py`（固定任务、每次新 profile、输出 JSONL）；本轮 `--runs 3 --configs I,G` 交替跑，
+  结果写入 `docs/bench-results.jsonl`。
+- 结果：I 成功 2/3（中位 279.8s / 41 步 / DS30 / JEV52）；G 成功 2/3（中位 **115.5s / 28 步 / DS20** / JEV58）。
+  **G 本轮中位指标更好**；两配置都创建了任务单。n=3 且网站负载不可控，仅作倾向性证据。
+
+## P25：G 方案机制优化（monitor 退避 / 去 wait / merged 自动推进 checkpoint）
+
+- monitor 退避：JEV 说 no_sheet 或置信度 <0.6 后，下次检查间隔 `monitor_interval*2`（减少无谓 JEV 调用）
+- 动作集合去掉 `wait`（SYSTEM prompt 写明 disabled；需要延时用 run_code 的 desk.wait）
+- `_merged_answers` 顺带一个 checkpoint Noul 问题（当前 checkpoint 是否完成）；≥0.85 时自动 `sheet_advance` 并写库
+- 实测（`docs/bench-results.jsonl` 第 10–12 行，n=3）：**3/3 done**，22/31/23 步，133.0/153.2/132.8s，DS 17/22/16，JEV 42/54/47
+  - 对比 G 基线（2/3，中位 28 步 / 115.5s / DS20 / JEV58）：成功率↑、步数与调用数↓，墙钟略高（在波动范围）
+  - 中间一轮只改了 state 重确认+重复 effect 时是 1/3（45 步/284s）→ 波动很大，n=3 不足以定论

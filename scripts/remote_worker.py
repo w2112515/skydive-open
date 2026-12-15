@@ -32,7 +32,7 @@ def process(claim: dict, store: RemoteStore) -> str:
     pstore.save(profile)
     return run_claimed_task(store, task, profile, assignment_id=claim["assignment_id"], pstore=pstore,
                             hb_store_factory=lambda: store,
-                            max_steps=int(limits.get("max_steps_per_task", 15)),
+                            max_steps=int(limits.get("max_steps_per_task", 30)),
                             risk_threshold=float(limits.get("risk_threshold", 0.7)),
                             step_budget=claim.get("step_budget"), upload_frames=True)
 

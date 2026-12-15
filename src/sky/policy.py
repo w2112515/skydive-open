@@ -15,7 +15,7 @@ class Policy:
     max_tasks_per_profile_per_day: int | None = None
     max_tasks_per_site_per_day: int | None = None
     max_steps_per_profile_per_day: int | None = None
-    max_steps_per_task: int = 15       # step cap of one task run (workers use it; daily budget may lower it)
+    max_steps_per_task: int = 30       # step cap of one task run (workers use it; daily budget may lower it)
     risk_threshold: float = 0.7        # JEV risk score at/above which an action needs a human review
 
     @classmethod
