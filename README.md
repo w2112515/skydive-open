@@ -363,3 +363,13 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
   依次执行，屏幕没变化时清空队列重新规划；`SKY_PLAN_BATCH` 默认 3（单步时为 1）。
 - 实测（form_fill）：4 步、**6.3s**、DeepSeek **2 次**调用（原来 4 次）、JEV **4 次**调用（原来约 9 次）。
   eval：form 9.9s（原 12.2s）、nav 8.8s、login_wall 5.5s（合并后先规划再查状态，blocked 页多一次规划调用）。
+
+## P6.1：effort 事实核查 + plan_batch=5 试跑
+
+- `GET /models`（deepseek-flash，1214）返回：`effort: {supported_levels: [low, high, max], default_level: high}` ——
+  **没有 none / off 档**。实测：`output_config.effort="none"` 被接口接受但仍产生 thinking tokens（11 个，等于没生效）；
+  `thinking: {type:"disabled"}` 接口接受且确实不产生 thinking（output 5 tokens），但这是 DSH 适配层的开关，不属于
+  `/models` 声明的 effort 档位。**默认用 low**（最低官方档），`SKY_DEEPSEEK_EFFORT` 可改 off/low/high/max。
+- `plan_batch=5` 试跑：单次 form 任务仍是 4 步 / 6.7s / DeepSeek 2 次 / JEV 4 次 —— 与 batch=3（6.3s / 2 次 / 4 次）
+  没有差别（画面变化后 pending 队列被清空重规划，模型实际仍分两批规划）。eval 3/3 通过但步数略多
+  （form 5 步 12.4s、nav 3 步 9.5s）。**默认回退为 3**：5 没有收益，只会增加过规划风险；需要时用 `SKY_PLAN_BATCH=5` 手动开。

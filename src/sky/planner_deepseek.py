@@ -72,7 +72,7 @@ class DeepSeekPlanner:
             }],
         }
         effort = (self.reasoning_effort or "").lower()
-        if effort == "off":
+        if effort in ("off", "none", "disabled"):
             body["thinking"] = {"type": "disabled"}
         elif effort in ("low", "high", "max"):
             body["thinking"] = {"type": "enabled"}
