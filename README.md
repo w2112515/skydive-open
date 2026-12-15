@@ -598,3 +598,12 @@ Skyvern 的 workflow blocks、OSWorld 的 checkpoint 评分。
 - 粗粒度 prompt 后：sheet = Fill in the login form / Submit login and verify inventory；
   第 6 步被拒（0.07），第 10 步通过（0.77），第 11 步被拒（0.37）—— 12 步内没有跑完（无 sheet 时同样登录只需 2 步）
 - 结论：机制工作正常，但**在短任务上增加了明显步数和调用成本**；默认关闭，只在长任务/多阶段任务开
+
+## P16.1：不预判长短，改为“跑长了才自动开任务单”
+
+- 事前判断长短不可靠（任务描述 vs 实际路径差异大）；改为**运行时触发**：
+  `auto_sheet=True, auto_sheet_after=8` —— 只有当任务跑到第 8 步还没完成、且还没任务单时，
+  才用当前截图调 `plan_sheet()` 生成粗粒度 checkpoint 并开始注入；短任务（2–4 步）完全零额外成本。
+- `use_sheet=True` 仍是“一开始就建任务单”（适合已知的长任务）；`SKY_USE_SHEET=1` 对应这个。
+- 只做一次尝试（`sheet_attempted`），失败不反复调用。
+- 回归：eval 3/3（form 10.6s/4 步、nav 9.0s/3 步、login_wall 6.0s blocked），无影响（eval 不带 store、且步数短）。

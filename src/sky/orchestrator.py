@@ -253,7 +253,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              run_code_timeout: float = 20.0, verify_effect: bool = True,
              verify_threshold: float = 0.1, verify_fail_limit: int = 3,
              parallel_state: bool = False, stream_plan: bool = False,
-             dry_run: bool = False, review_all: bool = False, use_sheet: bool = False) -> tuple[list, str]:
+             dry_run: bool = False, review_all: bool = False, use_sheet: bool = False,
+             auto_sheet: bool = True, auto_sheet_after: int = 8) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -284,6 +285,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
     last_sig = None
     repeat_count = 0
     focus_hint = ""
+    sheet_attempted = sheet is not None
 
     def record(step_no: int, action: dict, *, grounded=None, outcome=None,
                before_path=None, after_path=None, latency_ms=None):
@@ -343,6 +345,19 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             return history, "blocked"
 
         jev_frame = shrink_png(frame, jev_scale) if verify else frame
+
+        # lazy task-sheet activation: only for tasks that actually run long (no cost for short ones)
+        if (not sheet and auto_sheet and not sheet_attempted and verify
+                and step >= auto_sheet_after and store is not None and task_id is not None
+                and hasattr(planner, "plan_sheet")):
+            sheet_attempted = True
+            try:
+                cps = planner.plan_sheet(goal, to_jpeg(frame, planner_jpeg_quality))
+                if cps and cps.get("checkpoints"):
+                    sheet = new_sheet(goal, cps["checkpoints"])
+                    store.set_sheet(task_id, sheet)
+            except Exception:  # noqa: BLE001
+                sheet = None
 
         # ---- start the JEV screen-state check in parallel with planner call
         state_box: dict = {}
