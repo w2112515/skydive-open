@@ -99,6 +99,12 @@ def main() -> int:
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
         report = json.dumps({"status": status, "steps": len(history)}, ensure_ascii=False)
         store.finish(task["id"], final_status, report, assignment_id=args.assignment_id)
+        if final_status == "blocked":
+            from sky.notify import notify
+            q = (f"task {task['id']} ({task['profile']}) is blocked and needs a human: "
+                 f"{(task['goal'] or '')[:120]}")
+            store.raise_attention(task["id"], "blocked", q)
+            notify(q)
         print(f"task {task['id']} {status} display={desk.display} steps={len(history)}", flush=True)
     except Exception as exc:  # noqa: BLE001
         store.finish(task["id"], "failed", f"error: {exc}", assignment_id=args.assignment_id)

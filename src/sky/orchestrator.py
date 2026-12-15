@@ -125,7 +125,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              assignment_id: int | None = None, verify: bool = True, done_confidence: float = 0.8,
              blocked_confidence: float = 0.7, no_change_limit: int = 2,
              change_timeout: float = 6.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
-             ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5) -> tuple[list, str]:
+             ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
+             risk_gate: bool = True, risk_threshold: float = 0.7) -> tuple[list, str]:
     history: list = []
     no_change_streak = 0
     premature_done = 0
@@ -155,6 +156,22 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         kind = act.get("type")
         entry = {"step": step, "action": act}
 
+        risk = None
+        if verify and risk_gate and kind in ("click", "press"):
+            desc = act.get("target") or act.get("key") or "the action"
+            risk = round(float(jev.noul(
+                jev_frame,
+                f"The next action is high-risk or irreversible: {kind} {desc} "
+                "(deleting data, paying, sending messages, changing security settings, logging out).",
+            )), 3)
+            if risk >= risk_threshold:
+                outcome = {"risk": risk, "reason": "risk gate blocked"}
+                if state is not None:
+                    outcome["state"] = state
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                return history, "blocked"
+
         if kind == "done":
             p = 1.0
             if verify:
@@ -183,6 +200,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         latency_ms = int((time.time() - t0) * 1000)
         outcome = {"changed": changed, "wait_s": round(waited, 2),
                    "no_change_streak": no_change_streak, "latency_ms": latency_ms}
+        if risk is not None:
+            outcome["risk"] = risk
         if state is not None:
             outcome["state"] = state
         entry["grounded"] = grounded

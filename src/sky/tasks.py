@@ -25,6 +25,26 @@ CREATE TABLE IF NOT EXISTS site_state (
   site TEXT PRIMARY KEY,
   last_finished REAL
 );
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attention (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  question TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  answered_at TEXT,
+  answer TEXT
+);
+CREATE TABLE IF NOT EXISTS source_state (
+  source_id TEXT PRIMARY KEY,
+  last_fired REAL,
+  cursor TEXT
+);
 CREATE TABLE IF NOT EXISTS steps (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id INTEGER NOT NULL,
@@ -218,6 +238,69 @@ class TaskStore:
             )
         self.conn.commit()
         return len(rows)
+
+
+    # -- policy events / attention / sources --------------------------------
+    def add_event(self, type_: str, detail: str | None = None) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO events(type, detail, created_at) VALUES (?,?,?)", (type_, detail, _now()))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def list_events(self, limit: int = 100) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
+
+    def count_tasks_day(self, *, profile: str | None = None, site: str | None = None,
+                        day: str | None = None) -> int:
+        day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        sql = "SELECT COUNT(*) FROM tasks WHERE substr(created_at,1,10)=?"
+        args: list = [day]
+        if profile is not None:
+            sql += " AND profile=?"
+            args.append(profile)
+        if site is not None:
+            sql += " AND site=?"
+            args.append(site)
+        return int(self.conn.execute(sql, args).fetchone()[0])
+
+    def raise_attention(self, task_id: int, kind: str, question: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO attention(task_id, kind, question, created_at) VALUES (?,?,?,?)",
+            (task_id, kind, question, _now()))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def list_attention(self, open_only: bool = True) -> list[dict]:
+        q = "SELECT * FROM attention" + (" WHERE answered_at IS NULL" if open_only else "") + " ORDER BY id"
+        return [dict(r) for r in self.conn.execute(q)]
+
+    def answer_attention(self, attention_id: int, answer: str) -> dict:
+        row = self.conn.execute("SELECT * FROM attention WHERE id=?", (attention_id,)).fetchone()
+        if not row:
+            raise ValueError("attention not found")
+        now = _now()
+        self.conn.execute("UPDATE attention SET answered_at=?, answer=? WHERE id=?", (now, answer, attention_id))
+        self.conn.execute(
+            "UPDATE tasks SET status='queued', report=?, updated_at=? WHERE id=? AND status='blocked'",
+            (f"human answered: {answer}", now, row["task_id"]))
+        self.conn.commit()
+        return {"task_id": row["task_id"], "answer": answer}
+
+    def get_source_state(self, source_id: str) -> dict:
+        row = self.conn.execute("SELECT * FROM source_state WHERE source_id=?", (source_id,)).fetchone()
+        return dict(row) if row else {"source_id": source_id, "last_fired": None, "cursor": None}
+
+    def set_source_state(self, source_id: str, *, last_fired: float | None = None,
+                         cursor: str | None = None) -> None:
+        cur = self.get_source_state(source_id)
+        lf = cur["last_fired"] if last_fired is None else last_fired
+        c = cur["cursor"] if cursor is None else cursor
+        self.conn.execute(
+            "INSERT INTO source_state(source_id, last_fired, cursor) VALUES (?,?,?)"
+            " ON CONFLICT(source_id) DO UPDATE SET last_fired=excluded.last_fired, cursor=excluded.cursor",
+            (source_id, lf, c))
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()

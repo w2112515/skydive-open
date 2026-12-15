@@ -281,3 +281,23 @@ window title（`EVAL:FORM_OK` 等，经 X11 `_NET_WM_NAME` 读取），不依赖
   单测：`tests/test_site_limits.py`。
 - **worker 容器**：`Dockerfile`（python:3.12-slim + chromium + xvfb + fonts-noto-cjk）只带 worker 运行时
   （requirements-worker.txt：pillow / mss / python-xlib / requests，不需要 playwright）；scheduler 留在外部按容器派活。
+
+## P3：Policy 闸门 / blocked→人工 / Source-Trigger / always-on（已实现）
+
+- **Policy 闸门** `src/sky/policy.py`：`Policy(allowed_sites, max_tasks_per_profile_per_day,
+  max_tasks_per_site_per_day, risk_threshold)`；`admit()` / `enqueue_gated()` 在任务进入队列前检查，
+  拒绝会写 `events`（`policy_denied`）。白名单支持 `example.com` 与 `.example.com` 后缀匹配。
+- **风险判定**：执行 click/press 前用 JEV Noul 问"这一步是否高风险/不可逆（删数据、付款、发消息、改安全设置、登出）"，
+  ≥0.7 → `blocked`。实测 demo Submit 的风险分 0.01，正常通过。
+- **blocked → 人工**：`attention` 表 + `notify()`（写 `.state/attention.jsonl`，可选 `SKY_NOTIFY_WEBHOOK` POST）。
+  worker 在 blocked 时 raise attention + 通知；`scripts/attention_cli.py list|answer --id N --text ...`
+  回答后任务自动回到 `queued`，scheduler 会重新领取。
+- **Sources/Triggers** `src/sky/triggers.py`：`schedule`（`every_seconds`）与 `inbox`（JSONL 文件、按游标读新行，不重复）；
+  每个候选都过 policy 闸门后才入队。
+- **always-on** `scripts/daemon.py`：每 tick 评估 sources → 跑队列 → sleep；`--once` 用于测试。
+
+实测：
+- policy/triggers/attention 单测（白名单、预算、游标去重、回答恢复）通过；
+- login_wall 任务 → `blocked` → attention 行 + 通知日志生成；
+- daemon `--once`：schedule 触发 → 入队 → worker 完成（`task 1 done steps=5`）；
+- 开启风险闸门后 eval 复跑 **3/3**（12.7s / 7.9s / 4.3s blocked）。
