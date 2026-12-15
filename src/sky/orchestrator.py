@@ -195,7 +195,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              risk_review=None, initial_history: list | None = None,
              run_code_timeout: float = 20.0, verify_effect: bool = True,
              verify_threshold: float = 0.4, verify_fail_limit: int = 2,
-             parallel_state: bool = False) -> tuple[list, str]:
+             parallel_state: bool = False, stream_plan: bool = False) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -214,6 +214,39 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             store.add_step(task_id, step_no, action, assignment_id=assignment_id,
                            grounded=grounded, outcome=outcome,
                            before_path=before_path, after_path=after_path, latency_ms=latency_ms)
+
+    stream_q = None
+
+    def _drain_stream():
+        nonlocal stream_q
+        if stream_q is not None:
+            while True:
+                try:
+                    it = stream_q.get_nowait()
+                except Exception:  # noqa: BLE001
+                    break
+                if it is None:
+                    break
+            stream_q = None
+
+    def _sync_plan(img):
+        acts: list[dict] = []
+        if plan_batch > 1 and hasattr(planner, "plan_batch"):
+            try:
+                acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans)
+            except TypeError:
+                try:
+                    acts = planner.plan_batch(goal, img, history, plan_batch)
+                except Exception:  # noqa: BLE001
+                    acts = []
+            except Exception:  # noqa: BLE001
+                acts = []
+        if not acts:
+            try:
+                acts = [planner.plan(goal, img, history, recent_plans=recent_plans)]
+            except TypeError:
+                acts = [planner.plan(goal, img, history)]
+        return acts
 
     for step in range(max_steps):
         frame = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
@@ -242,27 +275,41 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             state_thread = _threading.Thread(target=_do_state, daemon=True)
             state_thread.start()
 
-        # ---- choose the next action: pending batch -> planner batch -> single plan
+        # ---- choose the next action: pending -> streaming planner -> sync planner
         if pending:
             act = pending.pop(0)
-        else:
-            img = to_jpeg(frame, planner_jpeg_quality)
-            acts: list[dict] = []
-            if plan_batch > 1 and hasattr(planner, "plan_batch"):
-                try:
-                    acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans)
-                except TypeError:
+        elif stream_plan and hasattr(planner, "plan_stream"):
+            if stream_q is None:
+                import queue as _queue
+                import threading as _threading
+                stream_q = _queue.Queue()
+                _img = to_jpeg(frame, planner_jpeg_quality)
+                _hist = list(history)
+                _rp = list(recent_plans)
+
+                def _stream_worker(q=stream_q, img=_img, hist=_hist, rp=_rp):
                     try:
-                        acts = planner.plan_batch(goal, img, history, plan_batch)
+                        for a in planner.plan_stream(goal, img, hist, plan_batch, recent_plans=rp):
+                            q.put(a)
                     except Exception:  # noqa: BLE001
-                        acts = []
-                except Exception:  # noqa: BLE001
-                    acts = []
-            if not acts:
-                try:
-                    acts = [planner.plan(goal, img, history, recent_plans=recent_plans)]
-                except TypeError:
-                    acts = [planner.plan(goal, img, history)]
+                        pass
+                    finally:
+                        q.put(None)
+
+                _threading.Thread(target=_stream_worker, daemon=True).start()
+            try:
+                item = stream_q.get(timeout=30)
+            except Exception:  # noqa: BLE001
+                item = None
+            if item is None:
+                stream_q = None
+                acts = _sync_plan(to_jpeg(frame, planner_jpeg_quality))
+                act = acts[0]
+                pending = list(acts[1:])
+            else:
+                act = item
+        else:
+            acts = _sync_plan(to_jpeg(frame, planner_jpeg_quality))
             act = acts[0]
             pending = list(acts[1:])
             if store is not None and task_id is not None:
@@ -370,6 +417,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             no_change_streak = 0 if changed else no_change_streak + 1
         if not changed:
             pending.clear()  # state changed less than expected -> re-plan from a fresh frame
+            _drain_stream()
         effect_p = None
         if verify and verify_effect and kind in ("click", "type", "press", "scroll"):
             try:
@@ -381,6 +429,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 if effect_p < verify_threshold:
                     verify_fail_streak += 1
                     pending.clear()
+                    _drain_stream()
                 else:
                     verify_fail_streak = 0
         after_path = _save(shots, f"step-{step:02d}-after.png", after, privacy)

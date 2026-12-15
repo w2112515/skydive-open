@@ -480,3 +480,13 @@ JEV Box 在真实门户页上定位到 English 链接并成功跳转、最终 JE
 
 2 步 ~4.6s 的分解：DeepSeek 2 次 ≈2.4s、JEV 3 次 ≈0.6s、动作+等画面+效果验证 ≈1.6s。
 能压的只剩“少调 DeepSeek”（run_code / plan_batch 已经在做）和“人化速度”；并行 JEV 收益在噪声里。
+
+## P13：流式规划 + 逐行执行（NDJSON over SSE）
+
+- `DeepSeekPlanner.plan_stream()`：`stream: true` 读 SSE，模型按 JSON Lines 输出动作，**每完成一行就 yield 一个动作**；
+  orchestrator 用后台线程 + Queue 接收，取到第一个动作就开始执行（Freefall 的做法）。
+- `stream_plan` 开关（默认 **False**）。实测：功能正常（debug 一次流式 5 步、`effect_p` 正常），但
+  **eval 反而变慢**：form 两次分别是 16.8s/6 步、23.5s/7 步（之前串行 10.2s/4 步、10.0s/4 步）。
+- 原因分析：流式动作是基于**旧画面**规划的，执行时画面已经变；加上我们的每步验证（等变化 + effect Noul）
+  是串行阻塞的，流的“边写边做”收益被吞掉，还多了重规划导致的额外步数。
+- 结论：保留 `plan_stream` 能力但默认关（`stream_plan=True` 可试）；真正要发挥流式，需要把验证也做并行/异步。

@@ -162,6 +162,93 @@ class DeepSeekPlanner:
         out = [x for x in steps if isinstance(x, dict) and x.get("type")]
         return out[:n]
 
+
+    def plan_stream(self, goal: str, frame: bytes, history: list, n: int = 3,
+                    recent_plans: list | None = None):
+        """Stream actions as JSON lines (NDJSON); yields each action as soon as its line is complete."""
+        recent = history[-8:]
+        plans_txt = ""
+        if recent_plans:
+            plans_txt = ("\nRECENT PLANS (oldest -> newest; historical, may be stale - if the current screen "
+                         "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
+        prompt = ("Return up to " + str(n) + " actions as JSON LINES: ONE JSON object per line, no array, "
+                  "no wrapping text, no code fence. Each line has this shape, e.g. "
+                  '{"type":"click","target":"..."} or {"type":"type","text":"..."} or {"type":"done"}.'
+                  "\nThe first action must be based on what you see now; later lines may assume earlier ones "
+                  "worked as expected. Use the same action rules as before."
+                  + "\nTASK: " + goal
+                  + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False) + plans_txt
+                  + "\nOutput one JSON object per line now.")
+        media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
+        body = {
+            "model": self.model,
+            "max_tokens": 1200,
+            "system": SYSTEM,
+            "stream": True,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": media,
+                                                 "data": base64.b64encode(frame).decode()}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+        }
+        effort = (self.reasoning_effort or "").lower()
+        if effort in ("off", "none", "disabled"):
+            body["thinking"] = {"type": "disabled"}
+        elif effort in ("low", "high", "max"):
+            body["thinking"] = {"type": "enabled"}
+            body["output_config"] = {"effort": effort}
+        headers = {"content-type": "application/json", "x-api-key": self.api_key,
+                   "anthropic-version": "2023-06-01"}
+        with self.session.post(API, headers=headers, json=body, timeout=self.timeout, stream=True) as r:
+            r.raise_for_status()
+            buf = ""
+            for raw in r.iter_lines():
+                if raw is None:
+                    continue
+                line = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else raw
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    ev = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                t = ev.get("type")
+                if t == "message_start":
+                    u = (ev.get("message") or {}).get("usage") or {}
+                    self.usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
+                elif t == "message_delta":
+                    u = ev.get("usage") or {}
+                    self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
+                elif t == "content_block_delta":
+                    d = ev.get("delta") or {}
+                    if d.get("type") == "text_delta":
+                        buf += d.get("text", "")
+                        while "\n" in buf:
+                            one, buf = buf.split("\n", 1)
+                            one = one.strip()
+                            if one:
+                                try:
+                                    a = json.loads(one)
+                                except json.JSONDecodeError:
+                                    continue
+                                if isinstance(a, dict) and a.get("type"):
+                                    self.usage["calls"] += 1
+                                    yield a
+                elif t == "message_stop":
+                    break
+            tail = buf.strip()
+            if tail:
+                try:
+                    a = json.loads(tail)
+                except json.JSONDecodeError:
+                    a = None
+                if isinstance(a, dict) and a.get("type"):
+                    self.usage["calls"] += 1
+                    yield a
+
     def locate(self, frame: bytes, target: str) -> dict | None:
         """Fallback grounding: ask DeepSeek directly for pixel coordinates of `target`."""
         text = ("Return ONLY JSON {\"x\":<int>,\"y\":<int>} giving the centre of: " + target +
