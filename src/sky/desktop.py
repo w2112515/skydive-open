@@ -171,6 +171,34 @@ class Desktop:
             img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         return self._encode(img, fmt, quality)
 
+    def window_titles(self) -> list[str]:
+        """Top-level window titles (X WM_NAME). Used by the eval harness for ground truth."""
+        out: list[str] = []
+        try:
+            root = self.xd.screen().root
+            net_atom = self.xd.intern_atom("_NET_WM_NAME")
+            utf8 = self.xd.intern_atom("UTF8_STRING")
+            for w in root.query_tree().children:
+                name = None
+                try:
+                    prop = w.get_full_property(net_atom, utf8)
+                    if prop and prop.value:
+                        name = bytes(prop.value).decode("utf-8", "ignore")
+                except Exception:  # noqa: BLE001
+                    pass
+                if not name:
+                    try:
+                        name = w.get_wm_name()
+                    except Exception:  # noqa: BLE001
+                        name = None
+                if isinstance(name, bytes):
+                    name = name.decode("utf-8", "ignore")
+                if name:
+                    out.append(str(name))
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
     # -- input (XTEST, real X events) ---------------------------------------
     def _sync(self) -> None:
         self.xd.sync()

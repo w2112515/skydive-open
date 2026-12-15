@@ -1,16 +1,20 @@
 """DeepSeek (planner) + JEV (grounding/verification) + XTEST executor.
 
-Each step: screenshot -> screen-state gate -> plan -> act -> wait for visual change ->
-record (before/after + action + outcome) -> loop. Planner 'done' must pass a JEV Noul check.
+Each step: screenshot -> screen-state gate -> plan -> ground (with fallback) -> act ->
+wait for visual change -> record (before/after + action + outcome + latency) -> loop.
+Planner 'done' must pass a JEV Noul check.
 """
 from __future__ import annotations
 
 import time
+from io import BytesIO
 from pathlib import Path
+
+from PIL import Image
 
 from .desktop import Desktop
 from .jev import Jev
-from .pixels import wait_for_change
+from .pixels import shrink_png, to_jpeg, wait_for_change
 from .planner_deepseek import DeepSeekPlanner
 
 
@@ -41,18 +45,64 @@ def _screen_state(jev: Jev, frame: bytes) -> dict:
     )
 
 
-def _perform(desk: Desktop, jev: Jev, frame: bytes, act: dict) -> dict | None:
+def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
+            low_conf: float = 0.75, accept_conf: float = 0.5) -> tuple[float, float, dict]:
+    """JEV Box -> (if low confidence) crop+zoom re-ask + second full ask -> DeepSeek locate."""
+    best = jev.box(frame, target)
+    tries = [{"stage": "full", "confidence": best.get("confidence")}]
+    if float(best.get("confidence", 0)) < low_conf:
+        img = Image.open(BytesIO(frame)).convert("RGB")
+        W, H = img.size
+        b = best["box"]
+        bw, bh = b["right"] - b["left"], b["bottom"] - b["top"]
+        pad_x, pad_y = max(bw * 0.5, 0.05), max(bh * 0.5, 0.05)
+        x0 = max(0, int((b["left"] - pad_x) * W))
+        x1 = min(W, int((b["right"] + pad_x) * W))
+        y0 = max(0, int((b["top"] - pad_y) * H))
+        y1 = min(H, int((b["bottom"] + pad_y) * H))
+        crop = img.crop((x0, y0, x1, y1))
+        crop = crop.resize((max(1, (x1 - x0) * 2), max(1, (y1 - y0) * 2)))
+        buf = BytesIO()
+        crop.save(buf, "PNG")
+        c = jev.box(buf.getvalue(), target)
+        cb = c["box"]
+        full = {
+            "left": (x0 + cb["left"] * (x1 - x0)) / W,
+            "right": (x0 + cb["right"] * (x1 - x0)) / W,
+            "top": (y0 + cb["top"] * (y1 - y0)) / H,
+            "bottom": (y0 + cb["bottom"] * (y1 - y0)) / H,
+        }
+        tries.append({"stage": "crop", "confidence": c.get("confidence"), "box": full})
+        if float(c.get("confidence", 0)) > float(best.get("confidence", 0)):
+            best = {"box": full, "confidence": c.get("confidence")}
+        again = jev.box(frame, target)
+        tries.append({"stage": "full2", "confidence": again.get("confidence")})
+        if float(again.get("confidence", 0)) > float(best.get("confidence", 0)):
+            best = again
+
+    if float(best.get("confidence", 0)) < accept_conf and planner is not None and hasattr(planner, "locate"):
+        loc = planner.locate(frame, target)
+        tries.append({"stage": "deepseek", "result": loc})
+        if loc:
+            return loc["x"], loc["y"], {"target": target, "confidence": best.get("confidence"),
+                                        "tries": tries, "source": "deepseek",
+                                        "x": round(loc["x"]), "y": round(loc["y"])}
+
+    x, y = _center(best["box"], desk.width, desk.height)
+    return x, y, {"target": target, "box": best["box"], "confidence": best.get("confidence"),
+                  "x": round(x), "y": round(y), "tries": tries}
+
+
+def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
+             planner=None, ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5) -> dict | None:
     kind = act.get("type")
     if kind == "click":
         target = act.get("target")
-        if target:
-            ans = jev.box(frame, target)
-            box = ans["box"]
-            x, y = _center(box, desk.width, desk.height)
-            grounded = {"target": target, "box": box, "confidence": ans.get("confidence"),
-                        "x": round(x), "y": round(y)}
+        if target and jev is not None:
+            x, y, info = _ground(desk, jev, jev_frame, target, planner=planner,
+                                 low_conf=ground_low_conf, accept_conf=ground_accept_conf)
             desk.click(x, y)
-            return grounded
+            return info
         desk.click(float(act["x"]), float(act["y"]))
         return None
     if kind == "type":
@@ -70,11 +120,12 @@ def _perform(desk: Desktop, jev: Jev, frame: bytes, act: dict) -> dict | None:
     raise ValueError(f"unknown action: {act}")
 
 
-def run_task(desk: Desktop, planner: DeepSeekPlanner, jev: Jev, goal: str, *,
+def run_task(desk: Desktop, planner, jev, goal: str, *,
              max_steps: int = 15, shots: Path | None = None, store=None, task_id: int | None = None,
              assignment_id: int | None = None, verify: bool = True, done_confidence: float = 0.8,
              blocked_confidence: float = 0.7, no_change_limit: int = 2,
-             change_timeout: float = 6.0) -> tuple[list, str]:
+             change_timeout: float = 6.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
+             ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5) -> tuple[list, str]:
     history: list = []
     no_change_streak = 0
     premature_done = 0
@@ -89,24 +140,25 @@ def run_task(desk: Desktop, planner: DeepSeekPlanner, jev: Jev, goal: str, *,
     for step in range(max_steps):
         frame = desk.grab(fmt="png")
         before_path = _save(shots, f"step-{step:02d}-before.png", frame)
+        jev_frame = shrink_png(frame, jev_scale) if verify else frame
 
         state = None
         if verify:
-            state = _screen_state(jev, frame)
+            state = _screen_state(jev, jev_frame)
             if state.get("choice") != "normal" and float(state.get("confidence", 0)) >= blocked_confidence:
                 outcome = {"state": state, "reason": "screen requires a human"}
                 history.append({"step": step, "action": {"type": "blocked"}, "outcome": outcome})
                 record(step, {"type": "blocked"}, outcome=outcome, before_path=before_path)
                 return history, "blocked"
 
-        act = planner.plan(goal, frame, history)
+        act = planner.plan(goal, to_jpeg(frame, planner_jpeg_quality), history)
         kind = act.get("type")
         entry = {"step": step, "action": act}
 
         if kind == "done":
             p = 1.0
             if verify:
-                p = float(jev.noul(frame, f"The screenshot shows the task is complete: {goal}"))
+                p = float(jev.noul(jev_frame, f"The screenshot shows the task is complete: {goal}"))
             outcome = {"done_check": round(p, 3)}
             entry["outcome"] = outcome
             history.append(entry)
@@ -119,8 +171,8 @@ def run_task(desk: Desktop, planner: DeepSeekPlanner, jev: Jev, goal: str, *,
             continue
 
         t0 = time.time()
-        grounded = _perform(desk, jev, frame, act) if kind in ("click", "type", "press", "scroll", "wait") \
-            else _raise_unknown(kind)
+        grounded = _perform(desk, jev, jev_frame, act, planner=planner,
+                            ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf)
         if kind == "wait":
             after = desk.grab(fmt="png")
             changed, waited = False, float(act.get("ms", 500)) / 1000.0
@@ -128,20 +180,18 @@ def run_task(desk: Desktop, planner: DeepSeekPlanner, jev: Jev, goal: str, *,
             after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
             no_change_streak = 0 if changed else no_change_streak + 1
         after_path = _save(shots, f"step-{step:02d}-after.png", after)
-        outcome = {"changed": changed, "wait_s": round(waited, 2), "no_change_streak": no_change_streak}
+        latency_ms = int((time.time() - t0) * 1000)
+        outcome = {"changed": changed, "wait_s": round(waited, 2),
+                   "no_change_streak": no_change_streak, "latency_ms": latency_ms}
         if state is not None:
             outcome["state"] = state
         entry["grounded"] = grounded
         entry["outcome"] = outcome
         history.append(entry)
         record(step, act, grounded=grounded, outcome=outcome, before_path=before_path,
-               after_path=after_path, latency_ms=int((time.time() - t0) * 1000))
+               after_path=after_path, latency_ms=latency_ms)
 
         if no_change_streak >= no_change_limit:
             return history, "blocked"
 
     return history, "max_steps"
-
-
-def _raise_unknown(kind):
-    raise ValueError(f"unknown action type: {kind}")

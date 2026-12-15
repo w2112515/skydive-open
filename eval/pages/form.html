@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>EVAL form</title>
+<style>
+body{margin:0;font-family:sans-serif;background:#fff}
+h1{position:absolute;left:40px;top:40px}
+#name{position:absolute;left:200px;top:300px;width:500px;height:60px;font-size:22px;padding:0 10px}
+#go{position:absolute;left:200px;top:400px;width:200px;height:60px;font-size:20px}
+#out{position:absolute;left:200px;top:500px;font-size:20px}
+</style></head><body>
+<h1>Eval: form</h1>
+<input id="name" placeholder="Full name">
+<button id="go" onclick="document.getElementById('out').textContent='submitted:'+document.getElementById('name').value;document.title='EVAL:FORM_OK'">Submit</button>
+<p id="out"></p>
+</body></html>

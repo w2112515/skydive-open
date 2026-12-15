@@ -29,3 +29,24 @@ def wait_for_change(desk, before: bytes, *, timeout: float = 6.0, interval: floa
         if diff_ratio(before, cur) >= min_ratio:
             return cur, True, time.time() - t0
     return last, False, time.time() - t0
+
+
+def to_jpeg(data: bytes, quality: int = 80) -> bytes:
+    """Re-encode a screenshot as JPEG (smaller upload, same pixel dimensions)."""
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def shrink_png(data: bytes, scale: float = 0.75) -> bytes:
+    """Downscale a screenshot (JEV returns normalised boxes, so coordinates stay valid)."""
+    if scale >= 1.0:
+        return data
+    img = Image.open(io.BytesIO(data))
+    w = max(1, int(img.width * scale))
+    h = max(1, int(img.height * scale))
+    img = img.resize((w, h))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()

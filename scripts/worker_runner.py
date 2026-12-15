@@ -68,11 +68,11 @@ def main() -> int:
     if args.assignment_id is not None:
         threading.Thread(target=beat, daemon=True).start()
 
-    desk = Desktop(1366, 800).start()
+    pstore = ProfileStore(ROOT / ".profiles")
+    profile = pstore.load(task["profile"])
+    pstore.save(profile)
+    desk = Desktop(1366, 800, speed=profile.speed).start()
     try:
-        pstore = ProfileStore(ROOT / ".profiles")
-        profile = pstore.load(task["profile"])
-        pstore.save(profile)
         url = profile.start_url or (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
         desk.launch_browser(
             str(pstore.dir_for(profile.name)), url=url, proxy=profile.proxy,

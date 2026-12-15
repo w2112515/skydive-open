@@ -53,13 +53,14 @@ class DeepSeekPlanner:
         return None
 
     def _chat(self, frame: bytes, text: str) -> str:
+        media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
         body = {
             "model": self.model,
             "max_tokens": 1200,
             "messages": [{
                 "role": "user",
                 "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    {"type": "image", "source": {"type": "base64", "media_type": media,
                                                  "data": base64.b64encode(frame).decode()}},
                     {"type": "text", "text": text},
                 ],
@@ -86,3 +87,17 @@ class DeepSeekPlanner:
         if not m:
             raise ValueError("no JSON in planner reply: " + text[:200])
         return json.loads(m.group(0))
+
+    def locate(self, frame: bytes, target: str) -> dict | None:
+        """Fallback grounding: ask DeepSeek directly for pixel coordinates of `target`."""
+        text = ("Return ONLY JSON {\"x\":<int>,\"y\":<int>} giving the centre of: " + target +
+                " in this screenshot of a 1366x800 screen (coordinates in screen pixels).")
+        raw = self._chat(frame, text)
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return None
+        try:
+            d = json.loads(m.group(0))
+            return {"x": float(d["x"]), "y": float(d["y"])}
+        except Exception:  # noqa: BLE001
+            return None

@@ -244,3 +244,23 @@ task 1 done display=:0 steps=4
 ```
 
 离线调度器 3 并发复测同样通过，每任务 5 条步骤记录（含耗时与 before/after 截图路径）。
+
+## P1：评测集 + 定位兜底 + 提速（已实现）
+
+**评测集** `scripts/eval_runner.py` + `eval/pages/{form,nav,login_wall}.html`。ground truth 用页面完成时设置的
+window title（`EVAL:FORM_OK` 等，经 X11 `_NET_WM_NAME` 读取），不依赖模型自评。实跑 DeepSeek + JEV：
+
+| 任务 | 结果 | 步数 | 耗时 | 步均 | ground conf |
+|---|---|---|---|---|---|
+| form_fill（填名字提交） | done ✔ | 4 | 13.0s | 1174ms | 0.90 |
+| nav_click（点链接到下一页） | done ✔ | 2 | 7.8s | 1031ms | 0.87 |
+| login_wall（假验证码页） | blocked ✔ | 1 | 4.3s | — | — |
+
+**定位兜底** `_ground()`：JEV Box 置信度 <0.75 → 以首答框为中心裁剪并放大 2 倍再问一次 → 再问一次全图取高置信度 →
+仍 <0.5 时回退 DeepSeek `locate()` 直接给像素坐标。每次的 stage/置信度都写进 `grounded.tries`。
+单测：`tests/test_grounding.py`（假 JEV，不走 API）。
+
+**提速**：
+- JEV 输入图片缩到 0.75（1024×600）：同一张图输入 token 3147 → 1956（约 −38%），坐标结果不变（451,476 / 307,572）。
+- DeepSeek planner 输入用 JPEG q80（自动识别 media type）；planner 只看语义目标，不依赖 PNG。
+- `Profile.speed` 控制人化输入速度（默认 1.0）。
