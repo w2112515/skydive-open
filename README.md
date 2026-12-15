@@ -698,3 +698,13 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
 - 结论：架构可组合（G 当策略层，JEV 当执行层），但 **JEV Choice 在当前候选设计下不可靠**：
   它无法区分“先点框再输入”与“直接输入”。需要给候选加状态前提（焦点判断 / 只在点击文本框后提供 type），
   这也说明 “JEV 自己玩” 目前还做不到开箱即用。
+
+
+## P22：I 为底 + G 的困难情景 high 攻略（组合实验 K）与 G 复跑
+
+- 组合配置：`use_sheet=False, auto_sheet=False, monitor_sheet=True, on_demand_sheet=True, plan_batch=3, effort=low`
+  （平时 I；JEV monitor 判断困难时用 high-effort `plan_sheet`）。
+- K 实测：**done 32 步 / 178.0s / DS 26 / JEV 39**，4 个 checkpoint 全过（0.89/0.91/0.96/0.67），done 0.89。
+- G 复跑（仅 monitor + high sheet）：**done 20 步 / 89.1s / DS 14 / JEV 27**（5 个 checkpoint，最后一个 0.17 被拒，done 0.95）。
+- 对比：I 19 步 / 104.8s / DS 17 / JEV 20。**组合 K 没有更好**；I 的 JEV 调用最低（性价比），G2 墙钟最快（89s）。
+  单次样本、网络/网站负载波动大，这些差异不能当定论；需要多次重复（≥3 次/配置）才能比较。

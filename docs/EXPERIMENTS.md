@@ -16,6 +16,8 @@
 | H | “攻略模式”：DeepSeek **effort=high** 一次出大 guide（plan_batch=8），JEV 只看/做/验证，不建任务单 | **done** 11 步 / 187.4s / DS 7 / JEV 21 | 步数明显最少；但 high effort 单次更慢，总时长反而比 G 长 |
 | I | JEV-first：默认无 sheet，只有卡住（no-change/重复动作/effect 低）才向 DeepSeek(low) 要一次 sheet（on_demand_sheet） | **done** 19 步 / 104.8s / DS 17 / JEV 20 | 全程没卡住 → sheet 从未创建；DS 仍按 batch 规划 17 次；JEV 调用最少 |
 | J | JEV 自主原型：OCR 生成候选 → JEV Choice 选下一步 → JEV Box/Noul 验证（SauceDemo 登录，max_steps=15） | **fail** 第 4 步 blocked / 38s / JEV 12 / DS 0 | JEV 连续 4 次选 “type standard_user” 而没先点 Username 框（choice 置信度 0.83–0.9）；no-change 3 次后 blocked |
+| K | I 为底 + G 的“困难情景 high 攻略”：`monitor_sheet=True, on_demand_sheet=True`（I 主，G 兜底） | **done** 32 步 / 178.0s / DS 26 / JEV 39 | 4 个 checkpoint（0.89/0.91/0.96/0.67 全通过），done 0.89；比 I 和 G 单跑都慢 |
+| G2 | G 配置复跑（仅 monitor + high sheet，新 profile） | **done** 20 步 / 89.1s / DS 14 / JEV 27 | 5 个 checkpoint；与 G 的 27 步/77.5s 有差异 → 噪声大 |
 
 ## 结论与 caveats
 
@@ -29,5 +31,7 @@
 - 仍未根治：模型绕路/重复点击、checkpoint 判分噪声（0.22–0.5 区间）、网站慢加载导致 wait_for_change 等到 8s。
 - J（JEV 自主原型）：`src/sky/candidates.py`（OCR 文字块 + `type '<引号内容>'` + scroll/press/done 候选）+ `autonomous.py`（JEV choice → box 坐标 → XTEST → Noul，DeepSeek 只在选不出时写 sheet）。
   首次实测失败原因：JEV Choice 不能可靠区分“先点输入框”还是“直接输入”（它选了 type 4 次，且置信度很高）。要修：候选加前置条件/状态（当前是否有输入框聚焦）、让 JEV 先判断“焦点在哪”，或者只在刚点击文本框后提供 type 候选。
+- 后续对照（均为单次）：I 19 步/104.8s/DS17/JEV20；G2 20 步/89.1s/DS14/JEV27；K（I+G 组合）32 步/178s/DS26/JEV39。
+  **K 没有比 I 或 G2 更好**；I 的性价比（JEV 调用最少）仍是最优，G2 墙钟最快。差异可能来自单次样本与网络/网站负载，需多次重复才能下结论。
 - G vs I（单次）：G 的 sheet 让 DS 调用从 17→12、步数 19→27 但总耗时 77.5s 少于 104.8s；差异里混有网络/网站负载因素，
   不能下强结论。但“JEV 主力、卡住才问 DS 一次 low effort 攻略”在 I 中根本没触发（因为没卡住）——说明这个触发条件本身太窄。
