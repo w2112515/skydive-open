@@ -438,3 +438,13 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
 | 并行工具调用 | ⚠️ 部分 | JEV 多题合并成一次请求已做（state+risk+box）；与 planner 并行未做 |
 | 可选 a11y 提示 | ❌ 未做 | 保持纯视觉路线，未接 AT-SPI |
 | 后台输入优先 | ❌ 未做 | 仍是 XTEST 前台输入 |
+
+## P11：PTC 真正被模型使用 + 动作效果级 JEV 验证
+
+- **动作效果验证**：动作 + 等画面变化之后，再发一次 JEV Noul（`_expectation_text(act)`：点击/输入/按键/滚动的预期效果），
+  结果写入 `outcome.effect_p`；<0.4 时清空 pending 并累计 `verify_fail_streak`，连续 2 次 → blocked；
+  开关 `verify_effect=True`、`verify_threshold=0.4`、`verify_fail_limit=2`。代价约 +0.2s/步。
+- **PTC 引导**：SYSTEM prompt 明确“能一次规划 2+ 确定性 UI 步骤时优先用 run_code”。
+- 实测（真实 DeepSeek 1214 + JEV）：模型主动输出了 `run_code`，一段脚本完成 click 输入框 → type → click Submit，
+  然后直接 `done`：**2 步、1 次 DeepSeek 调用、2 次 JEV 调用**（之前约 4 步 / 2 次 DeepSeek / 4 次 JEV）。
+- eval 3/3 回归通过：form 10.2s / 4 步；nav 8.9s / 3 步；login_wall 6.0s blocked。

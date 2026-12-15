@@ -39,7 +39,9 @@ run_code: a python snippet runs in one model turn with the `desk` API (no import
   desk.click(x, y) / desk.move(x, y) / desk.type_text(text) / desk.press(key)
   desk.scroll(dy) / desk.wait(ms) / desk.wait_change(timeout=6.0) -> bool / desk.size() -> (w, h)
   Set `result = <something small>` to report back. Use it for multi-step sequences, loops or
-  conditionals (e.g. scroll until something appears). Plain actions remain fine for a single step.
+  conditionals (e.g. scroll until something appears). Prefer run_code when you can already plan
+  2+ deterministic UI steps in one go (e.g. click a field then type); use single actions when the
+  next step depends on seeing the result. Plain actions remain fine for a single step.
 `reset` clears the pending plan and streak counters when you are stuck.
 
 Rules:

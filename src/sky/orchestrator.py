@@ -62,6 +62,21 @@ def _save(shots: Path | None, name: str, data: bytes, privacy: str = "full") -> 
     return str(p)
 
 
+def _expectation_text(act: dict) -> str:
+    """Natural-language expectation for the JEV Noul effect check after an action."""
+    kind = act.get("type")
+    if kind == "click":
+        target = act.get("target") or f"({act.get('x')},{act.get('y')})"
+        return f"After clicking {target}, the click took effect and the expected change happened on screen."
+    if kind == "type":
+        return f"The text '{act.get('text', '')}' has been typed in and is visible in the focused field."
+    if kind == "press":
+        return f"Pressing {act.get('key', '')} had the expected effect on the screen."
+    if kind == "scroll":
+        return "The page scrolled in the requested direction."
+    return "The action had the expected effect on the screen."
+
+
 def _screen_state(jev: Jev, frame: bytes) -> dict:
     return jev.choice(frame, "What state is this screen in?", STATE_CRITERIA)
 
@@ -178,11 +193,13 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              risk_gate: bool = True, risk_threshold: float = 0.7,
              should_stop=None, plan_batch: int = 1, privacy: str = "full",
              risk_review=None, initial_history: list | None = None,
-             run_code_timeout: float = 20.0) -> tuple[list, str]:
+             run_code_timeout: float = 20.0, verify_effect: bool = True,
+             verify_threshold: float = 0.4, verify_fail_limit: int = 2) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
     premature_done = 0
+    verify_fail_streak = 0
     recent_plans: list = []
     if store is not None and task_id is not None and hasattr(store, "recent_plans"):
         try:
@@ -245,6 +262,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             pending.clear()
             no_change_streak = 0
             premature_done = 0
+            verify_fail_streak = 0
             outcome = {"reset": True}
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
@@ -325,10 +343,25 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             no_change_streak = 0 if changed else no_change_streak + 1
         if not changed:
             pending.clear()  # state changed less than expected -> re-plan from a fresh frame
+        effect_p = None
+        if verify and verify_effect and kind in ("click", "type", "press", "scroll"):
+            try:
+                after_jev = shrink_png(after, jev_scale)
+                effect_p = round(float(jev.noul(after_jev, _expectation_text(act))), 3)
+            except Exception:  # noqa: BLE001
+                effect_p = None
+            if effect_p is not None:
+                if effect_p < verify_threshold:
+                    verify_fail_streak += 1
+                    pending.clear()
+                else:
+                    verify_fail_streak = 0
         after_path = _save(shots, f"step-{step:02d}-after.png", after, privacy)
         latency_ms = int((time.time() - t0) * 1000)
         outcome = {"changed": changed, "wait_s": round(waited, 2),
                    "no_change_streak": no_change_streak, "latency_ms": latency_ms}
+        if effect_p is not None:
+            outcome["effect_p"] = effect_p
         if rc_res is not None:
             outcome["run_code"] = rc_res
         if risk is not None:
@@ -341,7 +374,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         record(step, act, grounded=grounded, outcome=outcome, before_path=before_path,
                after_path=after_path, latency_ms=latency_ms)
 
-        if no_change_streak >= no_change_limit:
+        if no_change_streak >= no_change_limit or verify_fail_streak >= verify_fail_limit:
             return history, "blocked"
 
     return history, "max_steps"
