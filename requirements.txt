@@ -1,0 +1,4 @@
+playwright>=1.49
+pillow>=10
+mss>=9
+python-xlib>=0.33

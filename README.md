@@ -1,0 +1,179 @@
+# skydive-open（Linux 优先的多浏览器 Agent 执行层）
+
+开源版 Skydive 的工程底座，优先服务一个目标：**在 Linux 上同时开很多浏览器，让 agent 像人一样操作社交网站**。
+
+关键取舍：**浏览器级（Playwright / CDP）为主，像素级（截图 + 坐标）只做兜底。**
+像素级 CUA 适合"操作任意桌面软件"；而"多开浏览器 + 社交站"这类任务里，DOM/ARIA 树能给出准确的元素、文本和状态，比逐帧看视频更快、更准、也更省算力。
+
+## 已跑通（本机实测）
+
+```
+$ PYTHONPATH=src python3 scripts/demo.py
+snapshot: {"url": "about:blank", "title": "Sky Demo", "viewport": {"width": 1366, "height": 768}}
+elements: [[0, "input", "Your name"], [1, "button", "Submit"]]
+steps: 5 status: done
+result: submitted:Ada Lovelace
+display: :90
+```
+
+两个浏览器同时跑：分别拿到 `:90` / `:91` 私有 Xvfb 显示，独立 profile 目录，退出干净。
+
+## 目录
+
+```
+src/sky/
+  profiles.py   每个「身份」一个 profile（独立 Chromium user-data-dir + 代理/时区/视口/UA）
+  display.py    Xvfb 私有显示管理（每个 worker 一个，自动找空闲 display）
+  browser.py    launch_persistent_context 封装：默认 headful + Xvfb，profile 隔离
+  observe.py    快照：给可交互元素打 data-sky-idx，输出 idx/tag/text/aria/坐标/视口/滚动
+  humanize.py   人化输入：贝塞尔鼠标轨迹、随机停留、逐字输入抖动、分段滚轮
+  agent.py      observe → plan → act 循环；planner 是可插拔回调
+scripts/demo.py 自测：快照 → 点击 → 输入 → 提交
+requirements.txt
+```
+
+## 下一步（按优先级）
+
+1. **Planner（LLM）**：把 `snapshot()` 的 JSON 作为观察，planner 输出 JSON 动作；先支持 OpenAI 兼容的 chat/completions 接口，本地 vLLM/Ollama 同样走这个接口。动作集已有：`goto / click / click_xy / type / type_into / press / scroll / wait / done`。
+2. **多开调度**：账号任务队列（SQLite），每账号一个 worker：独立 profile + 代理 + 独立 Xvfb；单站并发限流、账号冷却、失败重试与登录态检查。
+3. **风控与拟人**：站点级节流、会话作息（工作/休息/夜间停）、阅读停留、滚动深度分布、每账号每日动作预算；异常页（验证码/登录墙）暂停并转人工。
+4. **指纹层**：代理真实出站校验（WebRTC 防泄漏）、locale/timezone 与代理地域一致、字体与 WebGL/Canvas 一致性检查；需要时接 camoufox / patchright。
+5. **视觉兜底**：canvas 或强反爬页面退回截图 + 视觉模型（grounding）；这也是后续接上 Skydive 式流式视觉的入口。
+6. **交互界面**：多浏览器网格 + 实时截图/VNC 预览 + 一键急停（Esc Esc 语义）+ 人工接管。
+
+## 隔离清单（每个身份一份）
+
+| 维度 | 手段 |
+|---|---|
+| 存储 | `ProfileStore.dir_for(name)` → 独立 `user-data-dir` |
+| 显示 | 每 worker 一个 Xvfb（真 headful，避免 headless 特征） |
+| 网络 | `Profile.proxy`（HTTP/SOCKS5），一个身份固定一个出口 |
+| 地域 | `locale` + `timezone_id` 跟随出口地区 |
+| 视口/窗口 | 1366×768 等常见值，按身份随机但不冲突 |
+| 行为 | 鼠标轨迹、按键间隔、滚动节奏都带随机种子，可复现调试 |
+
+## 资源估算
+
+当前这台机器：3 核 / 2.9 GB 内存。一个 headful Chromium + Xvfb 大约 300–500 MB，**单机建议先跑 2–4 个并发**；要几十上百个并发，按 Docker/多台 worker 横向扩（每个容器一个 Xvfb + 一个 profile 目录），控制面单独跑调度和 LLM 规划。
+
+## 运行
+
+```bash
+cd /home/ctf/job/skydive-open
+python3 -m pip install -r requirements.txt     # 当前环境已装 playwright 1.64
+PYTHONPATH=src python3 scripts/demo.py
+```
+
+## 纯视觉模式（当前主线）
+
+不读 DOM/ARIA/HTML，planner 只收到**截图字节**，输出的全是坐标动作：
+
+```
+src/sky/vision.py        capture(page) -> JPEG/PNG bytes; capture_data_url(page); viewport()
+src/sky/agent_vision.py  run_vision_agent(page, planner, goal)：
+                         planner(goal, image_bytes, history) -> {"type":"click","x":...,"y":...}
+                         动作：click / move / type / press / scroll / wait / goto / done
+scripts/demo_vision.py   纯视觉自测（脚本 planner 模拟模型给出坐标）
+```
+
+实测：
+
+```
+$ PYTHONPATH=src python3 scripts/demo_vision.py
+frames (bytes): [11512, 11512, ...]
+steps: 5 status: done
+result: submitted:Ada Lovelace
+display: :90
+```
+
+多开时每个浏览器一个 Xvfb + 一个页面，**每路 agent 只截自己的 viewport（1366×768），坐标 1:1 对应鼠标位置**，不做"整块桌面视频流共享"——这是纯视觉方案在 Linux 上能多开的关键。
+
+注意两点：
+
+1. **纯视觉只是"看"的方式**。浏览器和站点仍然能通过 JS、指纹、Cookie 判断是不是自动化——profile 隔离、代理、locale/timezone 一致性照样要做。
+2. 截图偶尔会在刚导航后失败一次（`Unable to capture screenshot`），`capture()` 里已带重试 + 让窗口置前。
+
+### 接视觉模型
+
+planner 里把 `image_bytes` 转 base64 data URL，跟任务一起送模型，解析回 JSON 动作即可。可选路线：
+
+- **流式/实时 API**：OpenAI Realtime（computer use）、Gemini Live / Computer Use、Qwen Omni（DashScope）；
+- **本地 VLM**：Qwen3-VL / UI-TARS 一类 GUI grounding 模型（vLLM / Ollama，OpenAI 兼容接口）；
+- **两层组合**：小模型做 grounding（点哪儿），大模型做规划（下一步干什么）。
+
+流式优化（后续）：画面变化才截帧（帧差分/感知哈希）、只截活动标签页、按任务节奏 1–5 fps。
+
+## 桌面级纯视觉（Skydive 式主方案）
+
+上面那套 `agent_vision` 是“页面级”（截 viewport、Playwright 输入）；这一套是真正的
+**桌面级**：浏览器只是桌面上一个普通窗口，agent 只拿到整屏帧，只通过 XTEST 发真实鼠标/键盘事件。
+**不读 DOM、不读 ARIA、不用 CDP、不注入 JS、不调 page.*。**
+
+```
+src/sky/desktop.py        Desktop(w,h).start() → 私有 Xvfb
+                          launch_browser(profile_dir, url) 以普通进程启动 Chrome/Chromium
+                          grab() 用 mss 截整屏(JPEG/PNG); click/move/type/press/scroll 全走 XTEST
+src/sky/agent_desktop.py  run_desktop_agent(desk, planner, goal)：
+                          planner(goal, frame_bytes, history) -> {"type":"click","x":..,"y":..}
+scripts/demo_desktop.py   自测：启动 Chromium → 截图 → 点输入框 → 打字 → 点 Submit
+scripts/demo_page.html    自测页面
+```
+
+实测（1366×800 桌面，Chrome for Testing 窗口）：
+
+```
+$ PYTHONPATH=src python3 scripts/demo_desktop.py
+frames (bytes): [33653, 33798, 34602, 34492, 38332]
+steps: 5 status: done
+display: :90
+```
+
+最终截图里输入框是 `Ada Lovelace`，页面下方出现 `submitted:Ada Lovelace`——全程只有截图和鼠标键盘。
+
+多开：**一个浏览器一个 Desktop（一个 Xvfb）**，每个 agent 只看自己那块屏幕，坐标就是那块屏幕的坐标；
+几十个并发就横向加 worker 进程/容器。
+
+注意：
+- 自测用的是 Playwright 自带的 Chrome for Testing，界面上会有一条 "Chrome for Testing" 提示条；
+  换系统自带的 `google-chrome` / `chromium` 就没有，`find_browser()` 会优先选它们。
+- 启动浏览器时没有加任何自动化开关（不需要 `--enable-automation`），`navigator.webdriver` 保持 false。
+
+### 接入视觉模型
+
+`planner(goal, frame_bytes, history)` 里把 `frame_bytes` 作为图片输入，拿回 JSON 动作即可：
+
+- 实时流式：OpenAI Realtime / Gemini Live / Qwen Omni（适合 Skydive 式的连续画面）
+- 本地 VLM：Qwen3-VL / UI-TARS 一类 GUI grounding 模型（vLLM / Ollama，OpenAI 兼容接口）
+- 两层：小模型 grounding（点哪儿） + 大模型规划（下一步干什么）
+
+流式优化（后续）：帧差分只送变化的画面、1–5 fps、光标绘制开关、语音走流式 ASR。
+
+## DeepSeek + JEV 全自动闭环（已实测）
+
+```
+DeepSeek deepseek-flash 看整屏 → 语义动作(click target / type / press / done)
+JEV (jev-1.14.0) Box     → 把 target 落成归一化框,换算像素坐标
+XTEST (desktop.py)       → 真实鼠标/键盘
+再截图 → 循环;最终用 JEV Noul 确认结果
+```
+
+模块：`src/sky/jev.py`（Box / Noul / Choice）、`src/sky/planner_deepseek.py`（带 system prompt 的规划器）、
+`src/sky/orchestrator.py`（闭环）、`scripts/demo_auto.py`（自测）。
+
+实测（demo_page.html，任务：把 Ada Lovelace 填进 Your name 输入框并点 Submit）：
+
+```
+0 {'type': 'click', 'target': 'text input with placeholder Your name'}
+   → JEV Box conf 0.87 → (451, 480)
+1 {'type': 'type', 'text': 'Ada Lovelace'}
+2 {'type': 'click', 'target': 'Submit button'}
+   → JEV Box conf 0.91 → (307, 572)
+3 {'type': 'done'}
+status: done
+JEV final check (P(submitted)): 0.99
+```
+
+截图确认页面显示了 `submitted:Ada Lovelace`。全程 0 条 DOM/CDP/JS 指令；每步只有整屏帧。
+
+环境变量：`DEEPSEEK_API_KEY`（默认会自动从 ~/.dsh/.credentials.yaml 读）、`TYPESAFE_API_KEY`。
+JEV 的图片/Box 属 "Dreamer-ready"（实验性），需要用 `TypeSafe-Danger-Zone-Images: true` 请求头。

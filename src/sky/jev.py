@@ -1,0 +1,54 @@
+"""TypeSafe JEV (System One) client: Box grounding + Noul/Choice decisions over a screenshot."""
+from __future__ import annotations
+
+import json
+import os
+
+import requests
+
+API = "https://api.typesafe.ai/v1/systemone"
+
+
+class Jev:
+    def __init__(self, api_key: str | None = None, model: str = "jev-latest", timeout: float = 60.0):
+        self.api_key = api_key or os.environ.get("TYPESAFE_API_KEY")
+        if not self.api_key:
+            raise RuntimeError("TYPESAFE_API_KEY not set")
+        self.model = model
+        self.timeout = timeout
+
+    def ask(self, image: bytes, questions: dict, *, part: str = "frame") -> dict:
+        request = {
+            "model": self.model,
+            "state": {"shot": "frame-1"},
+            "assets": {"frame-1": {"type": "image", "part": part}},
+            "questions": questions,
+        }
+        r = requests.post(
+            API,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "TypeSafe-Danger-Zone-Images": "true",
+            },
+            files={
+                "request": (None, json.dumps(request), "application/json"),
+                part: ("frame.png", image, "image/png"),
+            },
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def box(self, image: bytes, instructions: str) -> dict:
+        """Find an element: returns {'box': {top,bottom,left,right}, 'confidence': float}."""
+        data = self.ask(image, {"target": {"type": "box", "instructions": instructions}})
+        return data["answers"]["target"]
+
+    def noul(self, image: bytes, instructions: str) -> float:
+        """Yes/no probability for a statement."""
+        data = self.ask(image, {"q": {"type": "noul", "instructions": instructions}})
+        return float(data["answers"]["q"]["noul"])
+
+    def choice(self, image: bytes, instructions: str, criteria: dict) -> dict:
+        data = self.ask(image, {"q": {"type": "choice", "instructions": instructions, "criteria": criteria}})
+        return data["answers"]["q"]
