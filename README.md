@@ -521,3 +521,24 @@ JEV Box 在真实门户页上定位到 English 链接并成功跳转、最终 JE
   `mode=assist`（要人工确认就用 `review`，只看不动用 `guide`）。
 - **多开**：coordinator + remote workers + `policy.json`（站点白名单/每日预算）；`max_per_site=1`、`site_cooldown>0`。
 - **实测基线**：eval 3/3；4 步简单任务 ~10–12s（含 4s 启动）；Wikipedia 门户 2 步 4.6s。
+
+## 真实站点测试 2：SauceDemo 登录（公开 QA 测试账号）
+
+站点：https://www.saucedemo.com/（Sauce Labs 的公开自动化测试站，账号 `standard_user` / `secret_sauce` 文档公开）。
+
+任务：填入用户名/密码并点击 Login，到达 Products 库存页。
+第一次跑被我们自己的状态闸门挡住（JEV 把普通登录页判为 `captcha_or_login` → blocked）——说明闸门对登录页太严。
+修复：`STATE_CRITERIA` 新增 `login_form`（普通用户名/密码表单），只有 CAPTCHA/2FA/安全拦截才 blocked。
+
+修复后：
+
+```
+status: done steps: 2 elapsed 7.0s
+deepseek calls: 1 | jev calls: 2
+0 run_code desk.click(680, 260); desk.type_text('standard_user'); ... | changed True
+1 done | done_check 0.9
+titles: ['Swag Labs - Chromium']
+```
+
+最终截图确认 URL 为 `saucedemo.com/inventory.html`，页面显示 Products 列表（Sauce Labs Backpack 等）。
+整个过程：DeepSeek 一次 `run_code` 完成 点击用户名→输入→点击密码→输入→点击 Login，然后 done。

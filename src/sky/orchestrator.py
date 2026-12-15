@@ -19,7 +19,8 @@ from .pixels import shrink_png, to_jpeg, wait_for_change
 
 STATE_CRITERIA = {
     "normal": "an ordinary usable page or application",
-    "captcha_or_login": "a CAPTCHA, human verification, login wall, or two-factor prompt",
+    "login_form": "an ordinary username/password sign-in form that the task may ask the agent to fill in",
+    "captcha_or_login": "a CAPTCHA, human-verification challenge, two-factor prompt, or security/blocked screen",
     "error": "an error page, access denied page, or browser crash/error",
 }
 
@@ -414,7 +415,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             pass
         if not parallel_state:
             state = answers.get("state")
-        if state and state.get("choice") != "normal" and float(state.get("confidence", 0)) >= blocked_confidence:
+        if (state and state.get("choice") not in ("normal", "login_form")
+                and float(state.get("confidence", 0)) >= blocked_confidence):
             outcome = {"state": state, "reason": "screen requires a human"}
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
