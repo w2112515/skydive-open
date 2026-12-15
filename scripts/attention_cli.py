@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""List or answer human-attention items (blocked tasks). Answering re-queues the task."""
+"""Human-attention items and stop switches from the command line.
+
+  attention_cli.py list                         open items (blocked tasks, risk reviews)
+  attention_cli.py answer --id N --text approve answer an item: 'approve'/'reject' for a risk
+                                                review; any text re-queues a blocked task
+  attention_cli.py stop --task N | --all        ask running task(s) to stop (seen via heartbeat)
+  attention_cli.py resume --task N              clear a stop request
+"""
 from __future__ import annotations
 
 import argparse
@@ -21,13 +28,31 @@ def main() -> int:
     a = sub.add_parser("answer")
     a.add_argument("--id", type=int, required=True)
     a.add_argument("--text", required=True)
+    s = sub.add_parser("stop")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--task", type=int)
+    g.add_argument("--all", action="store_true")
+    r = sub.add_parser("resume")
+    r.add_argument("--task", type=int, required=True)
     args = ap.parse_args()
     st = TaskStore(args.db)
-    if args.cmd == "list":
-        print(json.dumps(st.list_attention(open_only=True), ensure_ascii=False, indent=2))
-    else:
-        print(json.dumps(st.answer_attention(args.id, args.text), ensure_ascii=False))
-    st.close()
+    try:
+        if args.cmd == "list":
+            print(json.dumps(st.list_attention(open_only=True), ensure_ascii=False, indent=2))
+        elif args.cmd == "answer":
+            try:
+                print(json.dumps(st.answer_attention(args.id, args.text), ensure_ascii=False))
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+        elif args.cmd == "stop":
+            n = st.request_stop(None if args.all else args.task)
+            print(f"stop requested for {n} task(s)")
+        else:
+            n = st.request_stop(args.task, stop=False)
+            print(f"stop cleared for {n} task(s)")
+    finally:
+        st.close()
     return 0
 
 

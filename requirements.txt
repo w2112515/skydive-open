@@ -1,4 +1,2 @@
-playwright>=1.49
-pillow>=10
-mss>=9
-python-xlib>=0.33
+# everything runs on the worker dependencies (the Playwright path was removed)
+-r requirements-worker.txt

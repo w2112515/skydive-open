@@ -27,14 +27,15 @@ def main() -> int:
     ap.add_argument("--goal", required=True)
     ap.add_argument("--profile", default="live-test")
     ap.add_argument("--max-steps", type=int, default=8)
-    ap.add_argument("--wait", type=float, default=7.0)
+    ap.add_argument("--wait", type=float, default=0.0, help="extra seconds after the page settled")
     args = ap.parse_args()
 
     ps = ProfileStore(Path(ROOT / ".profiles"))
     ps.save(Profile(name=args.profile))
     d = Desktop(1366, 800).start()
     try:
-        d.launch_browser(str(ps.dir_for(args.profile)), url=args.url)
+        proc = d.launch_browser(str(ps.dir_for(args.profile)), url=args.url)
+        d.wait_browser_ready(proc)
         time.sleep(args.wait)
         p = DeepSeekPlanner(reasoning_effort="low")
         j = Jev()
@@ -46,9 +47,9 @@ def main() -> int:
         for x in h:
             a, o = x.get("action", {}), x.get("outcome", {})
             print(x["step"], a.get("type"),
-                  (a.get("target") or a.get("text") or a.get("code") or "")[:60].replace("\n", "; "),
+                  (a.get("target") or a.get("text") or a.get("key") or "")[:60].replace("\n", "; "),
                   "| changed", o.get("changed"), "| effect", o.get("effect_p"),
-                  "| done", o.get("done_check"))
+                  "| done", o.get("done_check"), "| error", o.get("error"))
         print("titles:", d.window_titles())
         (Path(ROOT / ".screenshots") / f"{args.profile}-final.png").write_bytes(d.grab(fmt="png"))
     finally:

@@ -1,12 +1,19 @@
 """DeepSeek (planner) + JEV (grounding/verification) + XTEST executor.
 
-Per step: latest frame -> (batched plan) -> ONE merged JEV request (state + risk + box)
+Per step: latest frame -> (batched) plan -> ONE merged JEV request (state + risk + box)
 -> act -> wait for visual change -> record -> loop. Planner 'done' must pass a JEV Noul check.
+
+A failed action (target not found, unknown key, app not allowed, paste refused, ...) is not
+performed blindly and does not end the task: the error is recorded and shown to the planner,
+which gets to try something else. `error_limit` consecutive errors end the task as "error".
 """
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import os
+import re
 import time
 from io import BytesIO
 from pathlib import Path
@@ -15,7 +22,7 @@ from PIL import Image
 
 from .desktop import Desktop
 from .jev import Jev
-from .pixels import shrink_png, to_jpeg, wait_for_change
+from .pixels import diff_mask, masked_ratio, shrink_png, to_jpeg, wait_for_change
 
 STATE_CRITERIA = {
     "normal": "an ordinary usable page or application",
@@ -23,6 +30,17 @@ STATE_CRITERIA = {
     "captcha_or_login": "a CAPTCHA, human-verification challenge, two-factor prompt, or security/blocked screen",
     "error": "an error page, access denied page, or browser crash/error",
 }
+ACTION_TYPES = ("click", "type", "press", "scroll", "wait", "reset", "done")
+MAX_WAIT_MS = 10_000
+CHANGE_RATIO = 0.001  # same threshold as the capture thread (fraction of 64x64 thumbnail pixels)
+
+
+class ActionError(Exception):
+    """An action could not be carried out; the message is shown to the planner."""
+
+    def __init__(self, message: str, info: dict | None = None):
+        super().__init__(message)
+        self.info = info
 
 
 def history_from_steps(steps: list[dict], limit: int = 8) -> list[dict]:
@@ -42,6 +60,32 @@ def history_from_steps(steps: list[dict], limit: int = 8) -> list[dict]:
             continue
         out.append({"step": st.get("step_no"), "action": action, "outcome": outcome, "resumed": True})
     return out
+
+
+def next_step_no(steps: list[dict]) -> int:
+    """First free step number of a task (a resumed run continues the numbering, so its
+    screenshots do not overwrite the earlier run's)."""
+    nums = [int(s["step_no"]) for s in steps if s.get("step_no") is not None]
+    return max(nums) + 1 if nums else 0
+
+
+_SECRET_RE = re.compile(r"\{\{secret:([A-Za-z0-9_.-]+)\}\}")
+
+
+def resolve_secrets(text: str, secrets: dict | None) -> str:
+    """Replace {{secret:NAME}} placeholders with the real value, at type time only.
+
+    Values come from the profile's `secrets` or the SKY_SECRET_<NAME> environment variable.
+    The planner, the step log and the plan history only ever see the placeholder."""
+    def sub(m: re.Match) -> str:
+        name = m.group(1)
+        if secrets and name in secrets:
+            return str(secrets[name])
+        env_name = "SKY_SECRET_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper()
+        if env_name in os.environ:
+            return os.environ[env_name]
+        raise ActionError(f"unknown secret {name!r} (not in the profile's secrets, {env_name} not set)")
+    return _SECRET_RE.sub(sub, text)
 
 
 def _center(box: dict, w: int, h: int) -> tuple[float, float]:
@@ -70,48 +114,15 @@ def _expectation_text(act: dict) -> str:
         target = act.get("target") or f"({act.get('x')},{act.get('y')})"
         return f"After clicking {target}, the click took effect and the expected change happened on screen."
     if kind == "type":
-        return f"The text '{act.get('text', '')}' has been typed in and is visible in the focused field."
+        text = str(act.get("text", ""))
+        if _SECRET_RE.search(text):
+            return "Text has been typed into the focused field (it may be shown masked)."
+        return f"The text '{text}' has been typed in and is visible in the focused field."
     if kind == "press":
         return f"Pressing {act.get('key', '')} had the expected effect on the screen."
     if kind == "scroll":
         return "The page scrolled in the requested direction."
     return "The action had the expected effect on the screen."
-
-
-def _screen_state(jev: Jev, frame: bytes) -> dict:
-    return jev.choice(frame, "What state is this screen in?", STATE_CRITERIA)
-
-
-_BOX_MEM: dict = {}
-
-
-def _box_key(frame: bytes, target: str) -> str:
-    return hashlib.sha1(frame).hexdigest()[:20] + "|" + target.strip().lower()
-
-
-def _box_cache_get(store, key: str) -> dict | None:
-    if store is not None and hasattr(store, "get_box_cache"):
-        try:
-            v = store.get_box_cache(key)
-            if v:
-                return v
-        except Exception:  # noqa: BLE001
-            pass
-    return _BOX_MEM.get(key)
-
-
-def _box_cache_put(store, key: str, box: dict | None) -> None:
-    if not box:
-        return
-    if store is not None and hasattr(store, "put_box_cache"):
-        try:
-            store.put_box_cache(key, box.get("box") or {}, box.get("confidence"))
-            return
-        except Exception:  # noqa: BLE001
-            pass
-    if len(_BOX_MEM) > 500:
-        _BOX_MEM.clear()
-    _BOX_MEM[key] = box
 
 
 def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = True,
@@ -136,14 +147,22 @@ def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = Tru
 
 
 def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
-            low_conf: float = 0.75, accept_conf: float = 0.5) -> tuple[float, float, dict]:
-    """JEV Box -> (if low confidence) crop+zoom re-ask + second full ask -> DeepSeek locate."""
-    try:
-        best = jev.box(frame, target)
-    except Exception:  # noqa: BLE001
-        best = {"box": None, "confidence": 0.0}
-    tries = [{"stage": "full", "confidence": best.get("confidence")}]
-    if float(best.get("confidence", 0)) < low_conf and best.get("box"):
+            low_conf: float = 0.75, accept_conf: float = 0.5,
+            initial: dict | None = None) -> tuple[float, float, dict]:
+    """JEV Box -> (if low confidence) crop+zoom re-ask + second full ask -> DeepSeek locate.
+
+    `initial` is a box answer already obtained (the merged request), so it is not asked again.
+    Raises ActionError when no location reaches `accept_conf`: no blind clicks."""
+    if initial and initial.get("box"):
+        best, first_stage = initial, "merged"
+    else:
+        first_stage = "full"
+        try:
+            best = jev.box(frame, target)
+        except Exception:  # noqa: BLE001
+            best = {"box": None, "confidence": 0.0}
+    tries = [{"stage": first_stage, "confidence": best.get("confidence")}]
+    if float(best.get("confidence") or 0) < low_conf and best.get("box"):
         img = Image.open(BytesIO(frame)).convert("RGB")
         W, H = img.size
         b = best["box"]
@@ -179,7 +198,7 @@ def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
                     "bottom": (y0 + cb["bottom"] * (y1 - y0)) / H,
                 }
                 tries.append({"stage": "crop", "confidence": c.get("confidence"), "box": full})
-                if float(c.get("confidence", 0)) > float(best.get("confidence", 0)):
+                if float(c.get("confidence") or 0) > float(best.get("confidence") or 0):
                     best = {"box": full, "confidence": c.get("confidence")}
         try:
             again = jev.box(frame, target)
@@ -187,31 +206,65 @@ def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
             again = None
         if again and again.get("box"):
             tries.append({"stage": "full2", "confidence": again.get("confidence")})
-            if float(again.get("confidence", 0)) > float(best.get("confidence", 0)):
+            if float(again.get("confidence") or 0) > float(best.get("confidence") or 0):
                 best = again
 
-    if float(best.get("confidence", 0)) < accept_conf and planner is not None and hasattr(planner, "locate"):
-        loc = planner.locate(frame, target)
-        tries.append({"stage": "deepseek", "result": loc})
-        if loc:
-            return loc["x"], loc["y"], {"target": target, "confidence": best.get("confidence"),
-                                        "tries": tries, "source": "deepseek",
-                                        "x": round(loc["x"]), "y": round(loc["y"])}
+    conf = float(best.get("confidence") or 0)
+    if conf < accept_conf or not best.get("box"):
+        if planner is not None and hasattr(planner, "locate"):
+            try:
+                loc = planner.locate(frame, target)
+            except Exception as exc:  # noqa: BLE001
+                loc = None
+                tries.append({"stage": "deepseek", "error": f"{type(exc).__name__}: {exc}"[:200]})
+            else:
+                tries.append({"stage": "deepseek", "result": loc})
+            if loc and 0 <= loc["x"] < desk.width and 0 <= loc["y"] < desk.height:
+                return loc["x"], loc["y"], {"target": target, "confidence": best.get("confidence"),
+                                            "tries": tries, "source": "deepseek",
+                                            "x": round(loc["x"]), "y": round(loc["y"])}
+        raise ActionError(f"target not found with enough confidence (best {conf:.2f}): {target}",
+                          {"target": target, "confidence": best.get("confidence"), "tries": tries})
 
-    box = best.get("box") or {"left": 0.4, "right": 0.6, "top": 0.45, "bottom": 0.55}
+    box = best["box"]
     x, y = _center(box, desk.width, desk.height)
     return x, y, {"target": target, "box": box, "confidence": best.get("confidence"),
                   "x": round(x), "y": round(y), "tries": tries}
 
 
+def _check_action(act: dict, *, allow_xy: bool) -> str | None:
+    """Reject malformed planner output before spending a JEV call on it."""
+    kind = act.get("type")
+    if kind not in ACTION_TYPES:
+        return f"unsupported action type {kind!r}; allowed: {', '.join(ACTION_TYPES)}"
+    try:
+        if kind == "click" and not act.get("target"):
+            if not allow_xy:
+                return "click needs a 'target' description (coordinates are not accepted)"
+            float(act["x"]), float(act["y"])
+        if kind == "type" and not isinstance(act.get("text"), str):
+            return "type needs a 'text' string"
+        if kind == "press" and not str(act.get("key") or "").strip():
+            return "press needs a 'key'"
+        if kind == "scroll":
+            float(act.get("dy", 400))
+        if kind == "wait":
+            float(act.get("ms", 500))
+    except (KeyError, TypeError, ValueError):
+        return f"malformed {kind} action: {json.dumps(act, ensure_ascii=False)[:200]}"
+    return None
+
+
 def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
              planner=None, ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
-             pre_box: dict | None = None) -> dict | None:
+             pre_box: dict | None = None, secrets: dict | None = None) -> dict | None:
     kind = act.get("type")
     if kind == "click":
         target = act.get("target")
-        if target and jev is not None:
-            if pre_box and float(pre_box.get("confidence", 0)) >= ground_low_conf:
+        if target:
+            if jev is None:
+                raise ActionError("click by target description needs the grounding model")
+            if pre_box and float(pre_box.get("confidence") or 0) >= ground_low_conf:
                 box = pre_box["box"]
                 x, y = _center(box, desk.width, desk.height)
                 info = {"target": target, "box": box, "confidence": pre_box.get("confidence"),
@@ -219,13 +272,14 @@ def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
                         "tries": [{"stage": "merged", "confidence": pre_box.get("confidence")}]}
             else:
                 x, y, info = _ground(desk, jev, jev_frame, target, planner=planner,
-                                     low_conf=ground_low_conf, accept_conf=ground_accept_conf)
+                                     low_conf=ground_low_conf, accept_conf=ground_accept_conf,
+                                     initial=pre_box)
             desk.click(x, y)
             return info
         desk.click(float(act["x"]), float(act["y"]))
         return None
     if kind == "type":
-        desk.type_text(str(act.get("text", "")))
+        desk.type_text(resolve_secrets(str(act.get("text", "")), secrets))
         return None
     if kind == "press":
         desk.press(str(act.get("key", "Enter")))
@@ -234,9 +288,25 @@ def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
         desk.scroll(float(act.get("dy", 400)))
         return None
     if kind == "wait":
-        time.sleep(max(0.0, float(act.get("ms", 500)) / 1000.0))
+        time.sleep(min(MAX_WAIT_MS, max(0.0, float(act.get("ms", 500)))) / 1000.0)
         return None
-    raise ValueError(f"unknown action: {act}")
+    raise ActionError(f"unsupported action type: {kind!r}")
+
+
+def _frame_and_seq(desk) -> tuple[bytes, int | None]:
+    if hasattr(desk, "frame_and_seq"):
+        return desk.frame_and_seq()
+    if hasattr(desk, "get_frame"):
+        return desk.get_frame(), None
+    return desk.grab(fmt="png"), None
+
+
+def _accepts_kw(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def run_task(desk: Desktop, planner, jev, goal: str, *,
@@ -248,21 +318,33 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              risk_gate: bool = True, risk_threshold: float = 0.7,
              should_stop=None, plan_batch: int = 1, privacy: str = "full",
              risk_review=None, initial_history: list | None = None,
-             run_code_timeout: float = 20.0, verify_effect: bool = True,
+             verify_effect: bool = True, verify_effect_always: bool = False,
              verify_threshold: float = 0.1, verify_fail_limit: int = 3,
-             parallel_state: bool = False, stream_plan: bool = False,
-             dry_run: bool = False, review_all: bool = False) -> tuple[list, str]:
+             dry_run: bool = False, review_all: bool = False, step_offset: int = 0,
+             secrets: dict | None = None, error_limit: int = 3, on_frame=None,
+             allow_xy: bool | None = None) -> tuple[list, str]:
+    """Returns (history, status); status is done | blocked | max_steps | error.
+
+    should_stop() -> falsy, True or a reason string; risk_review(info) -> bool (approved).
+    The effect check (JEV Noul after an action) runs only when the screen showed no pixel
+    change, unless verify_effect_always. on_frame(name, png) receives saved frames
+    (privacy 'full' only), e.g. to forward them to a coordinator."""
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
     premature_done = 0
     verify_fail_streak = 0
+    error_streak = 0
+    if allow_xy is None:
+        allow_xy = jev is None  # coordinates only from offline scripted planners
     recent_plans: list = []
     if store is not None and task_id is not None and hasattr(store, "recent_plans"):
-        try:
-            recent_plans = store.recent_plans(task_id, 3)
-        except Exception:  # noqa: BLE001
-            recent_plans = []
+        recent_plans = store.recent_plans(task_id, 3)
+    track_activity = hasattr(desk, "reset_activity") and hasattr(desk, "activity_mask")
+    if track_activity:
+        desk.reset_activity()
+    plan_kw = _accepts_kw(planner.plan, "recent_plans")
+    batch_kw = hasattr(planner, "plan_batch") and _accepts_kw(planner.plan_batch, "recent_plans")
 
     def record(step_no: int, action: dict, *, grounded=None, outcome=None,
                before_path=None, after_path=None, latency_ms=None):
@@ -271,130 +353,100 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                            grounded=grounded, outcome=outcome,
                            before_path=before_path, after_path=after_path, latency_ms=latency_ms)
 
-    stream_q = None
+    def save(name: str, data: bytes) -> str | None:
+        path = _save(shots, name, data, privacy)
+        if on_frame is not None and privacy == "full":
+            on_frame(name, data)
+        return path
 
-    def _drain_stream():
-        nonlocal stream_q
-        if stream_q is not None:
-            while True:
-                try:
-                    it = stream_q.get_nowait()
-                except Exception:  # noqa: BLE001
-                    break
-                if it is None:
-                    break
-            stream_q = None
+    def stop_reason() -> str | None:
+        if should_stop is None:
+            return None
+        r = should_stop()
+        if not r:
+            return None
+        return r if isinstance(r, str) else "operator stop switch"
 
-    def _sync_plan(img):
+    def end_step(step_no: int, act: dict, outcome: dict, before_path, grounded=None) -> None:
+        entry = {"step": step_no, "action": act, "outcome": outcome}
+        if grounded is not None:
+            entry["grounded"] = grounded
+        history.append(entry)
+        record(step_no, act, grounded=grounded, outcome=outcome, before_path=before_path)
+
+    def plan(img: bytes) -> list[dict]:
         acts: list[dict] = []
         if plan_batch > 1 and hasattr(planner, "plan_batch"):
-            try:
-                acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans)
-            except TypeError:
-                try:
-                    acts = planner.plan_batch(goal, img, history, plan_batch)
-                except Exception:  # noqa: BLE001
-                    acts = []
-            except Exception:  # noqa: BLE001
-                acts = []
-        if not acts:
-            try:
-                acts = [planner.plan(goal, img, history, recent_plans=recent_plans)]
-            except TypeError:
-                acts = [planner.plan(goal, img, history)]
+            kw = {"recent_plans": recent_plans} if batch_kw else {}
+            acts = planner.plan_batch(goal, img, history, plan_batch, **kw)
+        if not acts:  # no batch support, or the batch reply had no usable list
+            kw = {"recent_plans": recent_plans} if plan_kw else {}
+            acts = [planner.plan(goal, img, history, **kw)]
+        bad = [a for a in acts if not isinstance(a, dict)]
+        if bad or not acts:
+            raise ValueError(f"planner returned no action objects: {str(acts)[:200]}")
         return acts
 
-    for step in range(max_steps):
-        frame = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
-        before_path = _save(shots, f"step-{step:02d}-before.png", frame, privacy)
+    for i in range(max_steps):
+        step = step_offset + i
+        frame, frame_seq = _frame_and_seq(desk)
+        before_path = save(f"step-{step:03d}-before.png", frame)
 
-        if should_stop is not None and should_stop():
-            outcome = {"reason": "operator stop switch", "stopped": True}
-            history.append({"step": step, "action": {"type": "stopped"}, "outcome": outcome})
-            record(step, {"type": "stopped"}, outcome=outcome, before_path=before_path)
+        reason = stop_reason()
+        if reason:
+            end_step(step, {"type": "stopped"}, {"reason": reason, "stopped": True}, before_path)
             return history, "blocked"
 
         jev_frame = shrink_png(frame, jev_scale) if verify else frame
 
-        # ---- start the JEV screen-state check in parallel with planner call
-        state_box: dict = {}
-        state_thread = None
-        if verify and jev is not None and parallel_state:
-            import threading as _threading
-
-            def _do_state(fr=jev_frame):
-                try:
-                    state_box["v"] = _screen_state(jev, fr)
-                except Exception:  # noqa: BLE001
-                    state_box["v"] = None
-
-            state_thread = _threading.Thread(target=_do_state, daemon=True)
-            state_thread.start()
-
-        # ---- choose the next action: pending -> streaming planner -> sync planner
+        # ---- next action: pending plan first, otherwise ask the planner
         if pending:
             act = pending.pop(0)
-        elif stream_plan and hasattr(planner, "plan_stream"):
-            if stream_q is None:
-                import queue as _queue
-                import threading as _threading
-                stream_q = _queue.Queue()
-                _img = to_jpeg(frame, planner_jpeg_quality)
-                _hist = list(history)
-                _rp = list(recent_plans)
-
-                def _stream_worker(q=stream_q, img=_img, hist=_hist, rp=_rp):
-                    try:
-                        for a in planner.plan_stream(goal, img, hist, plan_batch, recent_plans=rp):
-                            q.put(a)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    finally:
-                        q.put(None)
-
-                _threading.Thread(target=_stream_worker, daemon=True).start()
-            try:
-                item = stream_q.get(timeout=30)
-            except Exception:  # noqa: BLE001
-                item = None
-            if item is None:
-                stream_q = None
-                acts = _sync_plan(to_jpeg(frame, planner_jpeg_quality))
-                act = acts[0]
-                pending = list(acts[1:])
-            else:
-                act = item
         else:
-            acts = _sync_plan(to_jpeg(frame, planner_jpeg_quality))
-            act = acts[0]
-            pending = list(acts[1:])
-            if store is not None and task_id is not None:
-                try:
-                    store.add_plan(task_id, acts)
-                except Exception:  # noqa: BLE001
-                    pass
-                recent_plans = (recent_plans + [{"steps": acts}])[-3:]
+            try:
+                acts = plan(to_jpeg(frame, planner_jpeg_quality))
+            except Exception as exc:  # noqa: BLE001  (network, non-JSON reply, ...)
+                error_streak += 1
+                end_step(step, {"type": "plan_error"},
+                         {"error": f"planner failed: {type(exc).__name__}: {exc}"[:500]}, before_path)
+                if error_streak >= error_limit:
+                    return history, "error"
+                continue
+            act, pending = acts[0], list(acts[1:])
+            if store is not None and task_id is not None and hasattr(store, "add_plan"):
+                store.add_plan(task_id, acts)
+            recent_plans = (recent_plans + [{"steps": acts}])[-3:]
         kind = act.get("type")
-        entry = {"step": step, "action": act}
+
+        problem = _check_action(act, allow_xy=allow_xy)
+        if problem:
+            error_streak += 1
+            pending.clear()
+            end_step(step, act, {"error": problem}, before_path)
+            if error_streak >= error_limit:
+                return history, "error"
+            continue
 
         if kind == "reset":
             pending.clear()
-            no_change_streak = 0
-            premature_done = 0
-            verify_fail_streak = 0
-            outcome = {"reset": True}
-            history.append({"step": step, "action": act, "outcome": outcome})
-            record(step, act, outcome=outcome, before_path=before_path)
+            no_change_streak = premature_done = verify_fail_streak = error_streak = 0
+            end_step(step, act, {"reset": True}, before_path)
             continue
 
         if kind == "done":
             p = 1.0
             if verify:
-                p = float(jev.noul(jev_frame, f"The screenshot shows the task is complete: {goal}"))
-            outcome = {"done_check": round(p, 3)}
-            entry["outcome"] = outcome
-            history.append(entry)
-            record(step, act, outcome=outcome, before_path=before_path)
+                try:
+                    p = float(jev.noul(jev_frame, f"The screenshot shows the task is complete: {goal}"))
+                except Exception as exc:  # noqa: BLE001
+                    error_streak += 1
+                    pending.clear()
+                    end_step(step, act, {"error": f"done check failed: {type(exc).__name__}: {exc}"[:500]},
+                             before_path)
+                    if error_streak >= error_limit:
+                        return history, "error"
+                    continue
+            end_step(step, act, {"done_check": round(p, 3)}, before_path)
             if p >= done_confidence or not verify:
                 return history, "done"
             premature_done += 1
@@ -403,145 +455,144 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 return history, "blocked"
             continue
 
-        # ---- state result (from the parallel thread when enabled)
-        state = None
-        if parallel_state and state_thread is not None:
-            state_thread.join(timeout=20)
-            state = state_box.get("v")
-            if state is None and verify and jev is not None:
-                try:
-                    state = _screen_state(jev, jev_frame)
-                except Exception:  # noqa: BLE001
-                    state = None
-
-        # ---- grounding cache: (jev_frame hash, target) -> box
-        box_cache_key = None
-        cached_box = None
-        if kind == "click" and act.get("target"):
-            box_cache_key = _box_key(jev_frame, str(act["target"]))
-            cached_box = _box_cache_get(store, box_cache_key)
-
-        # ---- merged JEV request for risk + box (state included only in the serial path)
+        # ---- one merged JEV request: screen state + risk + target box
         answers: dict = {}
         if verify and jev is not None:
             try:
-                answers = _merged_answers(jev, jev_frame, act, include_state=not parallel_state,
-                                          ask_box=cached_box is None)
-            except Exception:  # noqa: BLE001
-                answers = {}
-        if (cached_box is None and box_cache_key is not None
-                and isinstance(answers.get("box"), dict)):
-            _box_cache_put(store, box_cache_key, answers["box"])
-        if box_cache_key is not None and cached_box is None and "box" in answers:
-            pass
-        if not parallel_state:
-            state = answers.get("state")
+                answers = _merged_answers(jev, jev_frame, act)
+            except Exception as exc:  # noqa: BLE001
+                # the state/risk gates could not run: do not act unchecked
+                error_streak += 1
+                pending.clear()
+                end_step(step, act, {"error": f"state/risk check failed, action not performed: "
+                                              f"{type(exc).__name__}: {exc}"[:500]}, before_path)
+                if error_streak >= error_limit:
+                    return history, "error"
+                continue
+        state = answers.get("state")
         if (state and state.get("choice") not in ("normal", "login_form")
                 and float(state.get("confidence", 0)) >= blocked_confidence):
-            outcome = {"state": state, "reason": "screen requires a human"}
-            history.append({"step": step, "action": act, "outcome": outcome})
-            record(step, act, outcome=outcome, before_path=before_path)
+            end_step(step, act, {"state": state, "reason": "screen requires a human"}, before_path)
             return history, "blocked"
 
-        reviewed = False
-        if verify and review_all and kind in ("click", "press") and risk_review is not None:
-            approved = bool(risk_review({"type": kind, "target": act.get("target") or act.get("key"),
-                                         "risk": answers.get("risk", {}).get("noul"), "review": "all"}))
-            reviewed = True
+        # ---- risk gate / review mode: one human decision, bound to this step's action
+        risk = round(float(answers["risk"].get("noul", 0.0)), 3) if "risk" in answers else None
+        review = None
+        if verify and review_all and kind in ("click", "press"):
+            review = "all"
+        elif risk_gate and risk is not None and risk >= risk_threshold:
+            review = "risk"
+        review_info = None
+        if review:
+            approved = False
+            review_error = None
+            if risk_review is not None:
+                try:
+                    approved = bool(risk_review({"step": step, "type": kind,
+                                                 "target": act.get("target") or act.get("key"),
+                                                 "risk": risk, "review": review, "action": act}))
+                except Exception as exc:  # noqa: BLE001
+                    review_error = f"{type(exc).__name__}: {exc}"[:300]
+            review_info = {"review": review, "approved": approved}
             if not approved:
-                outcome = {"reason": "review not approved", "review": "all"}
-                history.append({"step": step, "action": act, "outcome": outcome})
-                record(step, act, outcome=outcome, before_path=before_path)
-                return history, "blocked"
-
-        risk = None
-        if risk_gate and "risk" in answers:
-            risk = round(float(answers["risk"].get("noul", 0.0)), 3)
-            if risk >= risk_threshold:
-                approved = reviewed
-                if not approved and risk_review is not None:
-                    try:
-                        approved = bool(risk_review({"type": kind,
-                                                     "target": act.get("target") or act.get("key"),
-                                                     "risk": risk}))
-                    except Exception:  # noqa: BLE001
-                        approved = False
-                outcome = {"risk": risk, "reason": "risk gate approved" if approved else "risk gate blocked"}
+                # a stop that ended the wait for the reviewer is the real reason
+                outcome = {"risk": risk, **review_info,
+                           "reason": stop_reason() or ("risk gate blocked" if review == "risk"
+                                                       else "review not approved")}
+                if review_error:
+                    outcome["review_error"] = review_error
                 if state is not None:
                     outcome["state"] = state
-                if not approved:
-                    history.append({"step": step, "action": act, "outcome": outcome})
-                    record(step, act, outcome=outcome, before_path=before_path)
-                    return history, "blocked"
-                risk = None  # approved: proceed; keep the outcome risk recorded below only if failed
+                end_step(step, act, outcome, before_path)
+                return history, "blocked"
+
+        reason = stop_reason()  # planning/review can take a while: check again before acting
+        if reason:
+            end_step(step, act, {"reason": reason, "stopped": True}, before_path)
+            return history, "blocked"
+
+        if dry_run:
+            end_step(step, act, {"dry_run": True, "planned": act, "grounded": answers.get("box")}, before_path)
+            continue
 
         # ---- act
         t0 = time.time()
-        base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
-        if dry_run:
-            outcome = {"dry_run": True, "planned": act, "grounded": answers.get("box")}
-            history.append({"step": step, "action": act, "outcome": outcome})
-            record(step, act, outcome=outcome, before_path=before_path)
-            continue
-
-        rc_res = None
-        if kind == "run_code":
-            from .ptc import run_code as _run_code
-            rc_res = _run_code(desk, str(act.get("code", "")), timeout=run_code_timeout)
-            grounded = None
+        seq_before_act = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
+        # did the screen change by itself since the last action settled (animation / video /
+        # late loading)? Then the action's effect is judged outside those regions.
+        activity = desk.activity_mask() if track_activity else None
+        if activity is not None:
+            animated = any(activity)
         else:
+            animated = frame_seq is not None and seq_before_act is not None and seq_before_act != frame_seq
+        pre_frame = desk.get_frame() if animated else None
+        try:
             grounded = _perform(desk, jev, jev_frame, act, planner=planner,
                                 ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf,
-                                pre_box=(cached_box or answers.get("box")))
+                                pre_box=answers.get("box"), secrets=secrets)
+        except Exception as exc:  # noqa: BLE001  (ActionError, unknown key, app not allowed, ...)
+            error_streak += 1
+            pending.clear()
+            outcome = {"error": f"{type(exc).__name__}: {exc}"[:500], "changed": False}
+            if review_info:
+                outcome.update(review_info)
+            end_step(step, act, outcome, before_path, grounded=getattr(exc, "info", None))
+            if error_streak >= error_limit:
+                return history, "error"
+            continue
+        error_streak = 0
+
+        extra: dict = {}
         if kind == "wait":
             after = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
-            changed, waited = False, float(act.get("ms", 500)) / 1000.0
-        elif hasattr(desk, "wait_for_change"):
-            after, changed, waited = desk.wait_for_change(timeout=change_timeout, since=base_seq)
-            no_change_streak = 0 if changed else no_change_streak + 1
+            changed, waited = False, min(MAX_WAIT_MS, float(act.get("ms", 500))) / 1000.0
         else:
-            after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
-            no_change_streak = 0 if changed else no_change_streak + 1
-        if not changed:
-            pending.clear()  # state changed less than expected -> re-plan from a fresh frame
-            _drain_stream()
+            if hasattr(desk, "wait_for_change"):
+                after, changed, waited = desk.wait_for_change(timeout=change_timeout, since=seq_before_act)
+            else:
+                after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
+            if track_activity:
+                desk.reset_activity()  # the next action's observation window starts now
+            if animated and changed:
+                # judge the action's effect outside the regions that were changing anyway
+                exclude = [a or b for a, b in zip(activity or [False] * 4096, diff_mask(frame, pre_frame))]
+                ratio = masked_ratio(pre_frame, after, exclude)
+                changed = ratio >= CHANGE_RATIO
+                extra = {"animated": True, "masked_change": round(ratio, 4)}
+
         effect_p = None
-        outcome_effect_override = False
-        if verify and verify_effect and kind in ("click", "type", "press", "scroll"):
+        effect_override = False
+        if (verify and verify_effect and kind in ("click", "type", "press", "scroll")
+                and (verify_effect_always or not changed)):
+            # small effects (radio/checkbox dots) can stay below the pixel threshold
             try:
-                after_jev = shrink_png(after, jev_scale)
-                effect_p = round(float(jev.noul(after_jev, _expectation_text(act))), 3)
-            except Exception:  # noqa: BLE001
-                effect_p = None
+                effect_p = round(float(jev.noul(shrink_png(after, jev_scale), _expectation_text(act))), 3)
+            except Exception as exc:  # noqa: BLE001
+                extra["effect_error"] = f"{type(exc).__name__}: {exc}"[:200]
             if effect_p is not None:
-                if effect_p < verify_threshold:
-                    verify_fail_streak += 1
-                    pending.clear()
-                    _drain_stream()
-                else:
-                    verify_fail_streak = 0
-                # tiny UI changes (radio/checkbox dots) can be below the pixel-diff threshold:
-                # if the effect check is confident, treat the action as effective.
+                verify_fail_streak = verify_fail_streak + 1 if effect_p < verify_threshold else 0
                 if not changed and effect_p >= 0.2:
-                    changed = True
-                    no_change_streak = 0
-                    outcome_effect_override = True
-        after_path = _save(shots, f"step-{step:02d}-after.png", after, privacy)
+                    changed = effect_override = True
+        if kind != "wait":
+            no_change_streak = 0 if changed else no_change_streak + 1
+        if not changed or (effect_p is not None and effect_p < verify_threshold):
+            pending.clear()  # less happened than planned -> re-plan from a fresh frame
+
+        after_path = save(f"step-{step:03d}-after.png", after)
         latency_ms = int((time.time() - t0) * 1000)
         outcome = {"changed": changed, "wait_s": round(waited, 2),
-                   "no_change_streak": no_change_streak, "latency_ms": latency_ms}
+                   "no_change_streak": no_change_streak, "latency_ms": latency_ms, **extra}
         if effect_p is not None:
             outcome["effect_p"] = effect_p
-        if outcome_effect_override:
+        if effect_override:
             outcome["changed_by_effect"] = True
-        if rc_res is not None:
-            outcome["run_code"] = rc_res
         if risk is not None:
             outcome["risk"] = risk
+        if review_info:
+            outcome.update(review_info)
         if state is not None:
             outcome["state"] = state
-        entry["grounded"] = grounded
-        entry["outcome"] = outcome
+        entry = {"step": step, "action": act, "grounded": grounded, "outcome": outcome}
         history.append(entry)
         record(step, act, grounded=grounded, outcome=outcome, before_path=before_path,
                after_path=after_path, latency_ms=latency_ms)

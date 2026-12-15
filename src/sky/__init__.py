@@ -1,3 +1,4 @@
-"""skydive-open: Linux-first multi-browser agent execution layer."""
+"""skydive-open: Linux-first, pixel-only multi-browser agent execution layer."""
 
-__all__ = ["profiles", "display", "browser", "humanize", "observe", "agent"]
+__all__ = ["desktop", "display", "orchestrator", "planner_deepseek", "jev", "tasks",
+           "scheduler", "worker", "api", "policy", "profiles", "proxy"]

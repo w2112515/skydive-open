@@ -15,6 +15,7 @@ from sky.policy import Policy  # noqa: E402
 from sky.scheduler import run_queue  # noqa: E402
 from sky.tasks import TaskStore  # noqa: E402
 from sky.triggers import evaluate_sources  # noqa: E402
+from sky.worker import browser_preflight  # noqa: E402
 
 
 def main() -> int:
@@ -27,15 +28,25 @@ def main() -> int:
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
 
+    try:
+        browser_preflight()
+    except Exception as exc:  # noqa: BLE001  (would fail every task it starts)
+        print(f"[daemon] the browser cannot start here: {exc}", file=sys.stderr, flush=True)
+        return 3
     sources_path = Path(args.sources)
-    policy = Policy.load(args.policy)
-    last_source_mtime = None
+    last_error = None
     while True:
+        policy = Policy.load(args.policy)  # re-read every tick: edits apply without a restart
         sources = []
         if sources_path.exists():
             try:
                 sources = json.loads(sources_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+                last_error = None
+            except json.JSONDecodeError as exc:
+                if str(exc) != last_error:  # say it once per distinct error, not every tick
+                    print(f"[daemon] {sources_path} is not valid JSON ({exc}); no sources are evaluated "
+                          "until it is fixed", file=sys.stderr, flush=True)
+                last_error = str(exc)
                 sources = []
         store = TaskStore(args.db)
         created = evaluate_sources(store, policy, sources)
@@ -43,7 +54,7 @@ def main() -> int:
         store.close()
         if created or queued:
             print(f"[daemon] triggered={created} queued={queued}", flush=True)
-            run_queue(args.db, max_workers=args.max_workers)
+            run_queue(args.db, max_workers=args.max_workers, policy_path=args.policy)
         if args.once:
             break
         time.sleep(args.interval)

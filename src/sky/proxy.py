@@ -1,6 +1,11 @@
 """Local HTTP proxy bridge: a per-worker 127.0.0.1 port that forwards via an upstream
-HTTP proxy (including Basic auth). Chrome gets --proxy-server=http://127.0.0.1:<port>,
-so authenticated residential proxies work without browser extensions.
+HTTP(S) proxy (including Basic auth). Chrome gets --proxy-server=http://127.0.0.1:<port>,
+so authenticated proxies work without browser extensions.
+
+- https:// upstream: the bridge talks TLS to the proxy (certificate verified).
+- Plain-HTTP requests are sent with "Connection: close", one request per connection, so the
+  Proxy-Authorization header is added to every request (the bridge does not parse responses).
+- Established tunnels stay open while idle for up to IDLE_TIMEOUT (long-poll / websockets).
 
 For SOCKS5 upstreams run gost/3proxy and point this bridge at the local HTTP side.
 """
@@ -9,6 +14,7 @@ from __future__ import annotations
 import base64
 import select
 import socket
+import ssl
 import threading
 import time
 from urllib.parse import unquote, urlsplit
@@ -25,12 +31,18 @@ def _parse_upstream(url: str):
     port = u.port or (443 if u.scheme == "https" else 80)
     user = unquote(u.username) if u.username else None
     pwd = unquote(u.password) if u.password else None
-    return host, port, user, pwd
+    return u.scheme, host, port, user, pwd
+
+
+IDLE_TIMEOUT = 900.0  # seconds a connection may sit idle before the bridge closes it
+_HOP_HEADERS = (b"proxy-authorization:", b"proxy-connection:", b"connection:", b"keep-alive:")
 
 
 class LocalProxyBridge:
     def __init__(self, upstream: str):
-        self.upstream_host, self.upstream_port, self.user, self.pwd = _parse_upstream(upstream)
+        (self.upstream_scheme, self.upstream_host, self.upstream_port,
+         self.user, self.pwd) = _parse_upstream(upstream)
+        self._tls = ssl.create_default_context() if self.upstream_scheme == "https" else None
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -96,20 +108,24 @@ class LocalProxyBridge:
             return head, rest
         return data, b""
 
-    @staticmethod
-    def _pipe(a: socket.socket, b: socket.socket) -> None:
-        a.setblocking(False)
-        b.setblocking(False)
-        while True:
-            r, _, _ = select.select([a, b], [], [], 60)
-            if not r:
-                break
-            for s in r:
+    def _connect_upstream(self) -> socket.socket:
+        sock = socket.create_connection((self.upstream_host, self.upstream_port), timeout=20)
+        if self._tls is not None:
+            sock = self._tls.wrap_socket(sock, server_hostname=self.upstream_host)
+        return sock
+
+    def _pipe(self, a: socket.socket, b: socket.socket) -> None:
+        a.settimeout(None)
+        b.settimeout(None)
+        last = time.time()
+        while not self._stop.is_set() and time.time() - last < IDLE_TIMEOUT:
+            ready = [s for s in (a, b) if isinstance(s, ssl.SSLSocket) and s.pending()]
+            if not ready:
+                ready, _, _ = select.select([a, b], [], [], 1.0)
+            for s in ready:
                 other = b if s is a else a
                 try:
                     chunk = s.recv(65536)
-                except BlockingIOError:
-                    continue
                 except OSError:
                     return
                 if not chunk:
@@ -118,6 +134,7 @@ class LocalProxyBridge:
                     other.sendall(chunk)
                 except OSError:
                     return
+                last = time.time()
 
     def _handle(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
@@ -131,7 +148,7 @@ class LocalProxyBridge:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                 return
             method, target = first[0], first[1]
-            upstream = socket.create_connection((self.upstream_host, self.upstream_port), timeout=20)
+            upstream = self._connect_upstream()
             auth = self._auth()
             if method.upper() == b"CONNECT":
                 req = b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n" + auth + b"\r\n"
@@ -145,11 +162,12 @@ class LocalProxyBridge:
             else:
                 out = lines[0] + b"\r\n"
                 for ln in lines[1:]:
-                    low = ln.lower()
-                    if low.startswith(b"proxy-authorization:") or low.startswith(b"proxy-connection:"):
+                    if ln.lower().startswith(_HOP_HEADERS):
                         continue
                     out += ln + b"\r\n"
-                out += auth + b"\r\n" + rest
+                # one request per connection: the next request comes on a new connection,
+                # which gets the auth header again (keep-alive would reuse this one without it)
+                out += auth + b"Connection: close\r\n\r\n" + rest
                 upstream.sendall(out)
                 self._pipe(client, upstream)
         except Exception:  # noqa: BLE001

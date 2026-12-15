@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,8 +21,8 @@ def main(name: str) -> int:
     desk = Desktop(1366, 800).start()
     try:
         html = (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
-        desk.launch_browser(str((ROOT / ".profiles" / f"multi-{name}").resolve()), url=html)
-        time.sleep(4)
+        proc = desk.launch_browser(str((ROOT / ".profiles" / f"multi-{name}").resolve()), url=html)
+        desk.wait_browser_ready(proc)
 
         def planner(goal, frame, history):
             n = len(history)

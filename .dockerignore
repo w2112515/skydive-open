@@ -1,0 +1,11 @@
+# keep logins, secrets, local state and history out of the build context
+.git
+.env
+.profiles/
+.screenshots/
+.state/
+**/__pycache__
+*.pyc
+eval/
+docs/
+tests/

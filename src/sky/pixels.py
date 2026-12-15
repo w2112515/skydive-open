@@ -7,13 +7,31 @@ import time
 from PIL import Image
 
 
+def _thumb(data: bytes, size: int = 64) -> bytes:
+    return Image.open(io.BytesIO(data)).convert("L").resize((size, size)).tobytes()
+
+
 def diff_ratio(a: bytes, b: bytes, *, size: int = 64, threshold: int = 12) -> float:
     """Fraction of downscaled pixels whose luminance changed by more than `threshold`."""
-    pa = Image.open(io.BytesIO(a)).convert("L").resize((size, size)).tobytes()
-    pb = Image.open(io.BytesIO(b)).convert("L").resize((size, size)).tobytes()
+    pa, pb = _thumb(a, size), _thumb(b, size)
     if len(pa) != len(pb):
         return 1.0
     changed = sum(1 for x, y in zip(pa, pb) if abs(x - y) > threshold)
+    return changed / max(1, len(pa))
+
+
+def diff_mask(a: bytes, b: bytes, *, size: int = 64, threshold: int = 12) -> list[bool]:
+    """Per downscaled pixel: did it change between frames `a` and `b`?"""
+    pa, pb = _thumb(a, size), _thumb(b, size)
+    return [abs(x - y) > threshold for x, y in zip(pa, pb)]
+
+
+def masked_ratio(a: bytes, b: bytes, exclude: list[bool], *, size: int = 64,
+                 threshold: int = 12) -> float:
+    """Like diff_ratio, ignoring pixels marked in `exclude` (regions that were already
+    changing by themselves - animation, video, spinners - before the action)."""
+    pa, pb = _thumb(a, size), _thumb(b, size)
+    changed = sum(1 for x, y, skip in zip(pa, pb, exclude) if not skip and abs(x - y) > threshold)
     return changed / max(1, len(pa))
 
 

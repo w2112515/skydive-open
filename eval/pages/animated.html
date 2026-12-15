@@ -1,0 +1,22 @@
+<!doctype html><html><head><meta charset="utf-8"><title>EVAL animated</title>
+<style>
+body{margin:0;font-family:sans-serif;background:#fff}
+h1{position:absolute;left:40px;top:40px}
+.spin{position:absolute;left:900px;top:140px;width:120px;height:120px;border:12px solid #39f;
+      border-top-color:transparent;border-radius:50%;animation:s 1s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+#slide{position:absolute;left:760px;top:360px;width:420px;height:220px;font-size:40px;color:#fff;
+       display:flex;align-items:center;justify-content:center;border-radius:8px}
+#go{position:absolute;left:200px;top:300px;width:220px;height:60px;font-size:20px}
+#out{position:absolute;left:200px;top:420px;font-size:22px}
+</style></head><body>
+<h1>Eval: page with animation</h1>
+<div class="spin"></div>
+<div id="slide">Slide 1</div>
+<button id="go" onclick="document.getElementById('out').textContent='result: shown';document.title='EVAL:ANIM_OK'">Show result</button>
+<p id="out"></p>
+<script>
+var colors = ['#c33', '#3a3', '#33c', '#c93'], i = 0, el = document.getElementById('slide');
+function next() { el.style.background = colors[i % 4]; el.textContent = 'Slide ' + (i % 4 + 1); i++; }
+next(); setInterval(next, 1500);  // carousel that never stops
+</script></body></html>

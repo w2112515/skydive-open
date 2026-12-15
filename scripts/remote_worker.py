@@ -1,160 +1,69 @@
 #!/usr/bin/env python3
 """Remote worker: polls the coordinator for a task, runs it in a local Xvfb desktop,
-reports steps/heartbeat/finish over HTTP. Runs anywhere that can reach the coordinator."""
+reports steps/heartbeat/finish over HTTP. Runs anywhere that can reach the coordinator.
+
+  python3 scripts/remote_worker.py --coordinator https://coord:8770 --ca coord-ca.pem
+  (token from --token or SKY_API_TOKEN)"""
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import socket
 import sys
-import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from sky.desktop import Desktop  # noqa: E402
-from sky.orchestrator import history_from_steps, run_task  # noqa: E402
 from sky.profiles import Profile, ProfileStore  # noqa: E402
 from sky.remote_store import RemoteStore  # noqa: E402
-
-INPUT_XY = (460, 419)
-SUBMIT_XY = (300, 516)
+from sky.worker import browser_preflight, run_claimed_task  # noqa: E402
 
 
-class ScriptedPlanner:
-    def __init__(self, name: str):
-        self.name = name
-
-    def plan(self, goal, frame, history):
-        n = len(history)
-        if n == 0:
-            return {"type": "click", "x": INPUT_XY[0], "y": INPUT_XY[1]}
-        if n == 1:
-            return {"type": "type", "text": f"User {self.name}"}
-        if n == 2:
-            return {"type": "click", "x": SUBMIT_XY[0], "y": SUBMIT_XY[1]}
-        if n == 3:
-            return {"type": "wait", "ms": 200}
-        return {"type": "done"}
-
-
-def process(claim: dict, store: RemoteStore) -> None:
+def process(claim: dict, store: RemoteStore) -> str:
     task = claim["task"]
-    aid = claim["assignment_id"]
     profile = Profile.from_dict(claim.get("profile") or {"name": task["profile"]})
-    budget = claim.get("step_budget")
+    if claim.get("secrets_withheld"):
+        print(f"task {task['id']}: the coordinator withheld the profile secrets (no TLS); "
+              "{{secret:...}} placeholders need SKY_SECRET_<NAME> on this machine", flush=True)
+    limits = claim.get("limits") or {}
     pstore = ProfileStore(ROOT / ".profiles")
     pstore.save(profile)
-
-    stop_hb = threading.Event()
-
-    def beat():
-        while not stop_hb.wait(10):
-            try:
-                store.heartbeat(aid)
-            except Exception:  # noqa: BLE001
-                pass
-
-    if aid is not None:
-        threading.Thread(target=beat, daemon=True).start()
-
-    desk = Desktop(1366, 800, speed=profile.speed, allowed_apps=profile.allowed_apps).start()
-    try:
-        url = profile.start_url or (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
-        desk.launch_browser(str(pstore.dir_for(profile.name)), url=url, proxy=profile.proxy,
-                            locale=profile.locale, timezone_id=profile.timezone_id)
-        time.sleep(4)
-
-        mode = (task.get("planner") or "auto").lower()
-        max_steps = 12 if mode == "auto" else 8
-        if budget is not None:
-            max_steps = min(max_steps, int(budget))
-        if max_steps <= 0:
-            store.finish(task["id"], "blocked", "daily step budget exhausted", assignment_id=aid)
-            return
-
-        esc_ev = desk.start_esc2_stop()
-
-        def should_stop() -> bool:
-            return (esc_ev.is_set() or desk.human_moved()
-                    or (ROOT / ".state" / "STOP").exists()
-                    or (ROOT / ".state" / f"STOP-{task['id']}").exists())
-
-        def risk_review(info) -> bool:
-            from sky.notify import notify
-            q = f"task {task['id']} risk review: {info}"
-            store.raise_attention(task["id"], "risk_review", q)
-            notify(q, kind="risk_review")
-            p = ROOT / ".state" / f"APPROVE-{task['id']}"
-            deadline = time.time() + float(os.environ.get("SKY_REVIEW_TIMEOUT", "10"))
-            while time.time() < deadline:
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-                    return True
-                time.sleep(0.25)
-            return False
-
-        shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
-        try:
-            prior = store.list_steps(task["id"]) if hasattr(store, "list_steps") else []
-        except Exception:  # noqa: BLE001
-            prior = []
-        initial_history = history_from_steps(prior[-8:])
-        usage = None
-        if mode == "auto":
-            from sky.jev import Jev
-            from sky.planner_deepseek import DeepSeekPlanner
-            planner = DeepSeekPlanner()
-            jev = Jev()
-            history, status = run_task(desk, planner, jev, task["goal"], max_steps=max_steps,
-                                       shots=shots, store=store, task_id=task["id"], assignment_id=aid,
-                                       should_stop=should_stop, privacy=profile.privacy_mode,
-                                       risk_review=risk_review, initial_history=initial_history,
-                                       dry_run=(profile.mode == "guide"),
-                                       review_all=(profile.mode == "review"))
-            usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
-        else:
-            history, status = run_task(desk, ScriptedPlanner(profile.name), None, task["goal"],
-                                       max_steps=max_steps, shots=shots, store=store, task_id=task["id"],
-                                       assignment_id=aid, verify=False, should_stop=should_stop,
-                                       privacy=profile.privacy_mode, initial_history=initial_history)
-
-        final = {"done": "done", "blocked": "blocked"}.get(status, "failed")
-        store.finish(task["id"], final,
-                     json.dumps({"status": status, "steps": len(history), "usage": usage}, ensure_ascii=False),
-                     assignment_id=aid)
-        if final == "blocked":
-            from sky.notify import notify
-            q = f"task {task['id']} ({task['profile']}) blocked: needs a human"
-            store.raise_attention(task["id"], "blocked", q)
-            notify(q)
-        print(f"task {task['id']} {status} steps={len(history)}", flush=True)
-    except Exception as exc:  # noqa: BLE001
-        store.finish(task["id"], "failed", f"error: {exc}", assignment_id=aid)
-        print(f"task {task['id']} failed: {exc}", flush=True)
-    finally:
-        stop_hb.set()
-        desk.stop()
+    return run_claimed_task(store, task, profile, assignment_id=claim["assignment_id"], pstore=pstore,
+                            hb_store_factory=lambda: store,
+                            max_steps=int(limits.get("max_steps_per_task", 15)),
+                            risk_threshold=float(limits.get("risk_threshold", 0.7)),
+                            step_budget=claim.get("step_budget"), upload_frames=True)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--coordinator", required=True)
-    ap.add_argument("--token", default=None)
+    ap.add_argument("--token", default=os.environ.get("SKY_API_TOKEN"))
+    ap.add_argument("--ca", default=None, help="CA/cert file to trust for an https coordinator")
     ap.add_argument("--worker-id", default=None)
     ap.add_argument("--poll", type=float, default=2.0)
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
     worker = args.worker_id or f"remote-{socket.gethostname()}-{os.getpid()}"
-    store = RemoteStore(args.coordinator, args.token)
+    try:
+        browser_preflight()
+    except Exception as exc:  # noqa: BLE001
+        print(f"remote worker: the browser cannot start here, not claiming tasks: {exc}\n"
+              "  (in a container see README 'Docker': Chrome's sandbox needs user namespaces)",
+              file=sys.stderr, flush=True)
+        return 3
+    store = RemoteStore(args.coordinator, args.token, cafile=args.ca)
     while True:
-        claim = store.claim(worker)
+        try:
+            claim = store.claim(worker)
+        except Exception as exc:  # noqa: BLE001  (coordinator down / network): retry, say why
+            print(f"claim failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            if args.once:
+                return 1
+            time.sleep(max(args.poll, 5.0))
+            continue
         if claim:
             process(claim, store)
             if args.once:

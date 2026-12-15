@@ -1,7 +1,8 @@
 """Queue runner: claims queued tasks, spawns one worker process per task, reaps and recovers.
 
 From dsh-superagent: state lives in the store (transactional writes); workers are replaceable
-executors; an interrupted Assignment is detected by heartbeat and requeued on startup.
+executors; an interrupted Assignment is detected by its missing heartbeat and requeued (on
+startup and every `stale_check` seconds while running).
 """
 from __future__ import annotations
 
@@ -19,12 +20,13 @@ DEFAULT_WORKER = ROOT / "scripts" / "worker_runner.py"
 
 
 def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None = None,
-              worker_script: str | Path | None = None, stale_after: float = 600.0,
+              worker_script: str | Path | None = None, stale_after: float = 120.0,
               poll: float = 0.5, env: dict | None = None, verbose: bool = True,
               max_per_site: int | None = 1, site_cooldown: float = 0.0,
-              policy_path: str | Path | None = None) -> dict:
+              policy_path: str | Path | None = None, stale_check: float = 30.0) -> dict:
     store = TaskStore(db_path)
     requeued = store.requeue_stale(stale_after)
+    last_stale_check = time.time()
     policy = Policy.load(policy_path)
 
     def accept(t):
@@ -42,6 +44,9 @@ def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None 
     procs: dict[int, tuple[subprocess.Popen, dict]] = {}
     seq = 0
     while True:
+        if time.time() - last_stale_check >= stale_check:
+            requeued += store.requeue_stale(stale_after)
+            last_stale_check = time.time()
         while len(procs) < max_workers:
             seq += 1
             task = store.claim_next(f"worker-{os.getpid()}-{seq}",
@@ -62,9 +67,10 @@ def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None 
             if rc is None:
                 continue
             del procs[pid]
-            t = store.get(task["id"])
-            if t and t["status"] == "running":
-                store.finish(task["id"], "failed", f"worker exited rc={rc} without finishing")
+            # fenced by the assignment: a no-op if the worker finished, or if the lease was
+            # already recovered and the task requeued / claimed again meanwhile
+            store.finish(task["id"], "failed", f"worker exited rc={rc} without finishing",
+                         assignment_id=task["assignment_id"])
             if verbose:
                 print(f"[scheduler] task {task['id']} exit rc={rc}", flush=True)
         if not procs and store.count("queued") == 0:

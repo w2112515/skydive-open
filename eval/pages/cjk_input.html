@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>EVAL cjk input</title>
+<style>
+body{margin:0;font-family:sans-serif;background:#fff}
+h1{position:absolute;left:40px;top:40px}
+#msg{position:absolute;left:200px;top:300px;width:500px;height:60px;font-size:22px;padding:0 10px}
+#go{position:absolute;left:200px;top:400px;width:200px;height:60px;font-size:20px}
+#out{position:absolute;left:200px;top:500px;font-size:20px}
+</style></head><body>
+<h1>Eval: non-ASCII input</h1>
+<input id="msg" placeholder="Note">
+<button id="go" onclick="var v=document.getElementById('msg').value;document.getElementById('out').textContent='saved:'+v;document.title=(v==='你好，世界 café')?'EVAL:CJK_OK':'EVAL:CJK_WRONG'">Save</button>
+<p id="out"></p>
+</body></html>

@@ -1,4 +1,5 @@
 pillow>=10
-mss>=9
+mss>=10.2          # the code uses mss.MSS (10.2 API)
 python-xlib>=0.33
 requests>=2.31
+PySocks>=1.7       # socks5:// profile proxies in the egress check (requests' SOCKS support)

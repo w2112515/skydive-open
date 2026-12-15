@@ -3,9 +3,10 @@ trigger becomes an authorized task before it ever reaches a worker."""
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 @dataclass
@@ -14,8 +15,8 @@ class Policy:
     max_tasks_per_profile_per_day: int | None = None
     max_tasks_per_site_per_day: int | None = None
     max_steps_per_profile_per_day: int | None = None
-    max_steps_per_task: int = 15
-    risk_threshold: float = 0.7
+    max_steps_per_task: int = 15       # step cap of one task run (workers use it; daily budget may lower it)
+    risk_threshold: float = 0.7        # JEV risk score at/above which an action needs a human review
 
     @classmethod
     def load(cls, path: str | Path | None) -> "Policy":
@@ -40,6 +41,24 @@ class Policy:
             elif s == r or s.endswith("." + r):
                 return True
         return False
+
+    def url_allowed(self, url: str | None) -> bool:
+        """A profile's start URL must point at an allowed site when an allowlist is set
+        (the allowlist would otherwise only check the task's `site` label). No URL = the
+        bundled local demo page, which is always allowed."""
+        if self.allowed_sites is None or not url:
+            return True
+        u = urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return False
+        return self.site_allowed(u.hostname)
+
+    def task_allowed(self, task: dict, start_url: str | None) -> tuple[bool, str]:
+        if not self.site_allowed(task.get("site") or ""):
+            return False, "site not allowed by current policy"
+        if not self.url_allowed(start_url):
+            return False, f"profile start_url not allowed by current policy: {start_url}"
+        return True, ""
 
 
 def admit(store, policy: Policy, goal: str, profile: str, site: str = "", planner: str = "auto") -> tuple[bool, str]:

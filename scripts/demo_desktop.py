@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,8 +33,8 @@ def main() -> int:
     try:
         html = (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
         profile = (ROOT / ".profiles" / "desktop-demo").resolve()
-        desk.launch_browser(str(profile), url=html)
-        time.sleep(4)
+        proc = desk.launch_browser(str(profile), url=html)
+        desk.wait_browser_ready(proc)
 
         seq = []
 

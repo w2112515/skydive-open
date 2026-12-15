@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><title>EVAL esc modal</title>
+<style>
+body{margin:0;font-family:sans-serif;padding:40px}
+#go{position:absolute;left:200px;top:300px;width:220px;height:60px;font-size:20px}
+#overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center}
+#dlg{background:#fff;padding:40px;border-radius:8px;font-size:22px;width:520px}
+</style></head><body>
+<h1>Eval: dialog</h1>
+<button id="go" onclick="if(!document.getElementById('overlay'))document.title='EVAL:ESC_OK'">Continue</button>
+<!-- no close button on purpose: only the Escape key closes it -->
+<div id="overlay"><div id="dlg"><b>Newsletter</b><p>Press the Esc key on your keyboard to close this dialog.</p></div></div>
+<script>
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') { var o = document.getElementById('overlay'); if (o) o.remove(); }
+});
+</script></body></html>
