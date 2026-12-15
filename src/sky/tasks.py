@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS attention (
   answered_at TEXT,
   answer TEXT
 );
+CREATE TABLE IF NOT EXISTS workers (
+  worker_id TEXT PRIMARY KEY,
+  last_seen REAL,
+  current_assignment INTEGER,
+  tasks_done INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS plans (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id INTEGER NOT NULL,
@@ -344,6 +350,34 @@ class TaskStore:
             except (ValueError, TypeError):
                 steps = []
             out.append({"id": r["id"], "steps": steps, "created_at": r["created_at"]})
+        return out
+
+    # -- worker registry -----------------------------------------------------
+    def touch_worker(self, worker_id: str, assignment_id: int | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO workers(worker_id, last_seen, current_assignment) VALUES (?,?,?)"
+            " ON CONFLICT(worker_id) DO UPDATE SET last_seen=excluded.last_seen,"
+            " current_assignment=excluded.current_assignment",
+            (worker_id, time.time(), assignment_id))
+        self.conn.commit()
+
+    def clear_assignment(self, assignment_id: int, *, done: bool = False) -> None:
+        if done:
+            self.conn.execute("UPDATE workers SET current_assignment=NULL, last_seen=?, tasks_done=tasks_done+1"
+                              " WHERE current_assignment=?", (time.time(), assignment_id))
+        else:
+            self.conn.execute("UPDATE workers SET current_assignment=NULL, last_seen=?"
+                              " WHERE current_assignment=?", (time.time(), assignment_id))
+        self.conn.commit()
+
+    def list_workers(self, *, alive_within: float = 30.0) -> list[dict]:
+        now = time.time()
+        rows = self.conn.execute("SELECT * FROM workers ORDER BY worker_id").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["alive"] = bool(d.get("last_seen") and now - float(d["last_seen"]) <= alive_within)
+            out.append(d)
         return out
 
     def close(self) -> None:

@@ -58,6 +58,8 @@ def make_handler(db_path: str, *, policy_path: str | None = None, token: str | N
                     return self._json(200, {"ok": True})
                 if u.path == "/api/tasks":
                     return self._json(200, {"tasks": st.list()})
+                if u.path == "/api/workers":
+                    return self._json(200, {"workers": st.list_workers()})
                 if u.path == "/api/steps_day":
                     profile = (parse_qs(u.query).get("profile") or [""])[0]
                     return self._json(200, {"count": st.count_steps_day(profile)})
@@ -86,6 +88,7 @@ def make_handler(db_path: str, *, policy_path: str | None = None, token: str | N
                                          accept=accept)
                     if task is None:
                         return self._json(204, None)
+                    st.touch_worker(str(body.get("worker") or "remote"), task["assignment_id"])
                     profile_store = ProfileStore(ROOT / ".profiles")
                     prof = profile_store.load(task["profile"]).to_dict()
                     budget = None
@@ -94,11 +97,18 @@ def make_handler(db_path: str, *, policy_path: str | None = None, token: str | N
                     return self._json(200, {"task": task, "assignment_id": task["assignment_id"],
                                             "profile": prof, "step_budget": budget})
                 if u.path == "/api/heartbeat":
-                    st.heartbeat(int(body["assignment_id"]))
+                    aid = int(body["assignment_id"])
+                    st.heartbeat(aid)
+                    row = st.conn.execute("SELECT worker FROM assignments WHERE id=?", (aid,)).fetchone()
+                    if row:
+                        st.touch_worker(str(row["worker"]), aid)
                     return self._json(200, {"ok": True})
                 if u.path == "/api/finish":
                     st.finish(int(body["task_id"]), str(body.get("status", "failed")),
                               body.get("report"), assignment_id=body.get("assignment_id"))
+                    if body.get("assignment_id") is not None:
+                        st.clear_assignment(int(body["assignment_id"]),
+                                            done=body.get("status") == "done")
                     return self._json(200, {"ok": True})
                 if u.path == "/api/step":
                     sid = st.add_step(int(body["task_id"]), int(body["step_no"]), body.get("action") or {},

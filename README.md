@@ -395,3 +395,21 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
   任务 4 步 done，DeepSeek 2 次调用。计划内容示例可查 `.state/plan.db` 的 plans 表。
 
 用途：模型记住"上次打算做什么"减少重复/摇摆；worker 重排后能续上意图；评测时对比 plan 与实际步骤、发现死循环；审计。
+
+## P8.1：worker 注册表（多节点可见性）
+
+- `workers` 表：`worker_id, last_seen, current_assignment, tasks_done`；`/api/claim` 领取时登记，
+  `/api/heartbeat` 刷新 `last_seen`，`/api/finish` 清空 `current_assignment` 并累加 `tasks_done`。
+- `GET /api/workers` 返回所有 worker，`alive` = 30s 内有心跳。
+- 实测：coordinator + `--worker-id kali-worker-1` 的 remote worker 跑完一个任务后：
+  `{"worker_id":"kali-worker-1","current_assignment":null,"tasks_done":1,"alive":true}`。
+
+## 当前延迟（eval 复测，batch=3 / effort=low / 合并 JEV）
+
+| 任务 | 结果 | 步数 | 总耗时 | 步均(动作+等变化) |
+|---|---|---|---|---|
+| form_fill | done | 4 | 9.7s | 963ms |
+| nav_click | done | 2 | 6.4s | 1037ms |
+| login_wall | blocked | 1 | 5.5s | — |
+
+（总耗时含约 4s 浏览器启动；任务段 ≈ 1.2–1.5s/步，已把 DeepSeek 调用算进去。）
