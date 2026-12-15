@@ -607,3 +607,23 @@ Skyvern 的 workflow blocks、OSWorld 的 checkpoint 评分。
 - `use_sheet=True` 仍是“一开始就建任务单”（适合已知的长任务）；`SKY_USE_SHEET=1` 对应这个。
 - 只做一次尝试（`sheet_attempted`），失败不反复调用。
 - 回归：eval 3/3（form 10.6s/4 步、nav 9.0s/3 步、login_wall 6.0s blocked），无影响（eval 不带 store、且步数短）。
+
+## P16.2：长任务 + auto sheet 实测（登录态已保存的 profile，经 VLESS）
+
+同一任务（Products → 搜 Blue Top → 加购 → Cart → Checkout），`use_sheet=False`, `auto_sheet=True`，`max_steps=45`，
+带 TaskStore（`.state/sheet-long.db`）：
+
+```
+status: done  steps: 28  elapsed 107.9s
+deepseek calls: 17 | jev calls: 50 | reviews: 1
+```
+
+- 第 8 步后自动建了 5 个粗粒度 checkpoint：确认登录态 / Products 搜索 / 加购 / 打开购物车 / Proceed to Checkout
+- 模型在第 9、10、20、23、26 步发 checkpoint，JEV 确认 0.99 / 0.84 / 0.95 / 0.98 / 0.69 全部通过，最终 done 0.95
+- 截图确认 `/checkout`、`Logged in as Skydive Tester`、Address Details
+- 对比上次无任务单：43 步 / 414.5s / 29 DS / 63 JEV。**但注意**：这次 profile 已保存登录态（checkpoint 1 是
+  “确认登录态”），没有重复登录，所以不是完全同条件对比；步数/耗时下降有任务单与登录态两方面的因素。
+
+观察：
+- 仍出现 wait 后重复动作（11–17 步来回滚/加购两次），说明提示有效但模型仍会冗余
+- checkpoint 全部通过说明粗粒度 prompt 工作正常；验证在 0.69–0.99，未出现误拒
