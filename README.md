@@ -660,3 +660,14 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
   - 两次 monitor 试验：第一次因 effect_p 误 block（第 4 步，52.1s）；修复后 **done 27 步 / 77.5s / DS 12 / JEV 48**，
     JEV 判定需要 sheet 后 high-effort 生成 4 个 checkpoint（Open Products 搜索 / 加购 / 打开 Cart / Proceed to Checkout）。
 - 全部实验（A–G）连同失败原因、caveats 记在 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)。
+
+
+## P19：攻略模式实验（DeepSeek high-effort 写长 guide，JEV 负责看/做/验证）
+
+- 做法：`plan_batch=8` + `DeepSeekPlanner(reasoning_effort="high")`，不建任务单；orchestrator 按 pending 顺序执行，
+  每步仍由 JEV 做 state/risk/box/effect 验证，失败则清空 guide 重新规划。JEV 不自由产出动作——它只能回答
+  typed questions（choice/noul/box），所以“JEV 自己玩”实际是“controller 出候选 + JEV 判定/定位”。
+- 实测（row H）：**done 11 步 / 187.4s / DS 7 / JEV 21**。步数、DS/JEV 调用都是目前最少；
+  但 high-effort 每次调用更慢（约 25s/次），总时长 187s，比 G 的 77.5s 慢。
+- 结论：攻略模式减少调用与步数，但 effort=high 把时间花在思考上；如果要“JEV 主导 + DS 偶尔当军师”，
+  下一步应是：DS 用 low effort 写短攻略（或只在卡住时给建议），JEV 用 choice 在候选动作里选、noul 判进展。

@@ -13,6 +13,7 @@
 | E | D + blocked_confidence 0.9 | **done** 37 步 / 233.8s / DS 28 / JEV 48 | 5 个 checkpoint：0.93/0.93/0.81/0.99 过，第 5 个 0.2 拒绝，最后 done Noul 0.95 通过 |
 | F | 新：JEV 并行判定“是否需要 checkpoint 单” + DeepSeek **effort=high** 设计 sheet；effect_p 仍参与 blocked | **fail** 第 4 步 blocked / 52.1s | effect_p 连续 3 次低（0.03/0.06/0.03）触发 verify_fail_streak；实际动作成功 → 改为 effect_p 仅作信息、不再 blocked |
 | G | F + effect_p 不再 blocked，其余同 F | **done** 27 步 / 77.5s / DS 12 / JEV 48 | JEV 判定需要 sheet，high-effort 生成 4 个 checkpoint；0.86/0.95/0.97 过，第 4 个 0.22 拒绝，done Noul 0.96 |
+| H | “攻略模式”：DeepSeek **effort=high** 一次出大 guide（plan_batch=8），JEV 只看/做/验证，不建任务单 | **done** 11 步 / 187.4s / DS 7 / JEV 21 | 步数明显最少；但 high effort 单次更慢，总时长反而比 G 长 |
 
 ## 结论与 caveats
 
