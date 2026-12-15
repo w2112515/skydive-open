@@ -1,560 +1,201 @@
-# skydive-open（Linux 优先的多浏览器 Agent 执行层）
+# skydive-open
 
-开源版 Skydive 的工程底座，优先服务一个目标：**在 Linux 上同时开很多浏览器，让 agent 像人一样操作社交网站**。
+Linux 上的纯视觉浏览器 Agent 执行层。每个任务一个私有 Xvfb 桌面 + 一个真实的 Chrome/Chromium（独立 profile 目录）；
+模型只看截图：DeepSeek 规划语义动作，TypeSafe JEV 负责定位（Box）和判断（Noul / Choice），动作用 XTEST 注入鼠标键盘。
+多个任务由 SQLite 任务库调度，可在本机并发，也可通过 coordinator API 分给其他机器上的 worker。
 
-关键取舍：**浏览器级（Playwright / CDP）为主，像素级（截图 + 坐标）只做兜底。**
-像素级 CUA 适合"操作任意桌面软件"；而"多开浏览器 + 社交站"这类任务里，DOM/ARIA 树能给出准确的元素、文本和状态，比逐帧看视频更快、更准、也更省算力。
+早期的逐阶段开发记录（含已删除的 Playwright / PTC 路线和当时的实测数字）在 [docs/DEVLOG.md](docs/DEVLOG.md)，
+架构对照在 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
-## 已跑通（本机实测）
-
-```
-$ PYTHONPATH=src python3 scripts/demo.py
-snapshot: {"url": "about:blank", "title": "Sky Demo", "viewport": {"width": 1366, "height": 768}}
-elements: [[0, "input", "Your name"], [1, "button", "Submit"]]
-steps: 5 status: done
-result: submitted:Ada Lovelace
-display: :90
-```
-
-两个浏览器同时跑：分别拿到 `:90` / `:91` 私有 Xvfb 显示，独立 profile 目录，退出干净。
-
-## 目录
+## 一个任务怎么跑
 
 ```
-src/sky/
-  profiles.py   每个「身份」一个 profile（独立 Chromium user-data-dir + 代理/时区/视口/UA）
-  display.py    Xvfb 私有显示管理（每个 worker 一个，自动找空闲 display）
-  browser.py    launch_persistent_context 封装：默认 headful + Xvfb，profile 隔离
-  observe.py    快照：给可交互元素打 data-sky-idx，输出 idx/tag/text/aria/坐标/视口/滚动
-  humanize.py   人化输入：贝塞尔鼠标轨迹、随机停留、逐字输入抖动、分段滚轮
-  agent.py      observe → plan → act 循环；planner 是可插拔回调
-scripts/demo.py 自测：快照 → 点击 → 输入 → 提交
-requirements.txt
+任务 (goal, profile) ──claim：原子领取 + 租约──▶ worker
+  Xvfb(-displayfd) → Chrome(--user-data-dir=profile 目录, 代理 / 时区 / 语言)
+  循环：
+    截图 → DeepSeek 规划 1–3 个语义动作（plan_batch）
+         → JEV 一次合并请求：页面状态(Choice) + 风险(Noul) + 目标框(Box)
+         → 需要人的页面（验证码 / 登录确认…）→ blocked
+         → 风险 ≥ policy.risk_threshold → 发 attention 等人批准；拒绝 / 超时 / 停止 → blocked
+         → XTEST 执行 → 等画面变化（排除动作前就在动的区域）→ 没变化时再让 JEV 判断效果
+    结束：done（JEV 复核完成画面）/ blocked / error（连续出错）/ max_steps
+  心跳（5 s）：续租约，同时取回控制信号：租约已被回收 → 立即停手且不再上报；人工 STOP → 停
 ```
 
-## 下一步（按优先级）
+动作集是固定的：`click`（语义目标，坐标不接受）、`type`、`press`、`scroll`、`wait`（≤ 10 s）、`reset`、`done`。
+执行失败（定位不到、按键无效…）不会瞎点，而是把错误写进历史交给 planner 换个办法；连续 3 次出错任务以 error 结束。
 
-1. **Planner（LLM）**：把 `snapshot()` 的 JSON 作为观察，planner 输出 JSON 动作；先支持 OpenAI 兼容的 chat/completions 接口，本地 vLLM/Ollama 同样走这个接口。动作集已有：`goto / click / click_xy / type / type_into / press / scroll / wait / done`。
-2. **多开调度**：账号任务队列（SQLite），每账号一个 worker：独立 profile + 代理 + 独立 Xvfb；单站并发限流、账号冷却、失败重试与登录态检查。
-3. **风控与拟人**：站点级节流、会话作息（工作/休息/夜间停）、阅读停留、滚动深度分布、每账号每日动作预算；异常页（验证码/登录墙）暂停并转人工。
-4. **指纹层**：代理真实出站校验（WebRTC 防泄漏）、locale/timezone 与代理地域一致、字体与 WebGL/Canvas 一致性检查；需要时接 camoufox / patchright。
-5. **视觉兜底**：canvas 或强反爬页面退回截图 + 视觉模型（grounding）；这也是后续接上 Skydive 式流式视觉的入口。
-6. **交互界面**：多浏览器网格 + 实时截图/VNC 预览 + 一键急停（Esc Esc 语义）+ 人工接管。
+## 快速开始
 
-## 隔离清单（每个身份一份）
-
-| 维度 | 手段 |
-|---|---|
-| 存储 | `ProfileStore.dir_for(name)` → 独立 `user-data-dir` |
-| 显示 | 每 worker 一个 Xvfb（真 headful，避免 headless 特征） |
-| 网络 | `Profile.proxy`（HTTP/SOCKS5），一个身份固定一个出口 |
-| 地域 | `locale` + `timezone_id` 跟随出口地区 |
-| 视口/窗口 | 1366×768 等常见值，按身份随机但不冲突 |
-| 行为 | 鼠标轨迹、按键间隔、滚动节奏都带随机种子，可复现调试 |
-
-## 资源估算
-
-当前这台机器：3 核 / 2.9 GB 内存。一个 headful Chromium + Xvfb 大约 300–500 MB，**单机建议先跑 2–4 个并发**；要几十上百个并发，按 Docker/多台 worker 横向扩（每个容器一个 Xvfb + 一个 profile 目录），控制面单独跑调度和 LLM 规划。
-
-## 运行
+需要：Linux、`Xvfb`、Google Chrome 或 Chromium、Python 3.11+（本次在 3.11 上验证），中文页面建议装 CJK 字体（如 `fonts-noto-cjk`）。
 
 ```bash
-cd /home/ctf/job/skydive-open
-python3 -m pip install -r requirements.txt     # 当前环境已装 playwright 1.64
-PYTHONPATH=src python3 scripts/demo.py
+python3 -m pip install -r requirements.txt
+
+# 离线演示：脚本 planner，不调用任何模型
+python3 scripts/demo_scheduler.py        # 3 个任务、3 个 worker 并发
+python3 scripts/demo_desktop.py          # 单个桌面 + Chrome 自测
+
+# 全自动：会调用 DeepSeek + JEV（产生费用）
+cp .env.example .env                     # 填 DEEPSEEK_API_KEY / TYPESAFE_API_KEY
+set -a; . ./.env; set +a                 # 代码不会自动读 .env
+python3 scripts/demo_auto.py
+python3 scripts/test_live.py --url https://www.wikipedia.org/ --goal "..."
 ```
 
-## 纯视觉模式（当前主线）
+常驻运行：`scripts/daemon.py` 每个周期重读 `policy.json` 和 `sources.json`，按来源入队后用本地调度器执行：
 
-不读 DOM/ARIA/HTML，planner 只收到**截图字节**，输出的全是坐标动作：
-
-```
-src/sky/vision.py        capture(page) -> JPEG/PNG bytes; capture_data_url(page); viewport()
-src/sky/agent_vision.py  run_vision_agent(page, planner, goal)：
-                         planner(goal, image_bytes, history) -> {"type":"click","x":...,"y":...}
-                         动作：click / move / type / press / scroll / wait / goto / done
-scripts/demo_vision.py   纯视觉自测（脚本 planner 模拟模型给出坐标）
+```bash
+python3 scripts/daemon.py --max-workers 2          # 默认 .state/skydive.db / policy.json / sources.json
 ```
 
-实测：
-
-```
-$ PYTHONPATH=src python3 scripts/demo_vision.py
-frames (bytes): [11512, 11512, ...]
-steps: 5 status: done
-result: submitted:Ada Lovelace
-display: :90
-```
-
-多开时每个浏览器一个 Xvfb + 一个页面，**每路 agent 只截自己的 viewport（1366×768），坐标 1:1 对应鼠标位置**，不做"整块桌面视频流共享"——这是纯视觉方案在 Linux 上能多开的关键。
-
-注意两点：
-
-1. **纯视觉只是"看"的方式**。浏览器和站点仍然能通过 JS、指纹、Cookie 判断是不是自动化——profile 隔离、代理、locale/timezone 一致性照样要做。
-2. 截图偶尔会在刚导航后失败一次（`Unable to capture screenshot`），`capture()` 里已带重试 + 让窗口置前。
-
-### 接视觉模型
-
-planner 里把 `image_bytes` 转 base64 data URL，跟任务一起送模型，解析回 JSON 动作即可。可选路线：
-
-- **流式/实时 API**：OpenAI Realtime（computer use）、Gemini Live / Computer Use、Qwen Omni（DashScope）；
-- **本地 VLM**：Qwen3-VL / UI-TARS 一类 GUI grounding 模型（vLLM / Ollama，OpenAI 兼容接口）；
-- **两层组合**：小模型做 grounding（点哪儿），大模型做规划（下一步干什么）。
-
-流式优化（后续）：画面变化才截帧（帧差分/感知哈希）、只截活动标签页、按任务节奏 1–5 fps。
-
-## 桌面级纯视觉（Skydive 式主方案）
-
-上面那套 `agent_vision` 是“页面级”（截 viewport、Playwright 输入）；这一套是真正的
-**桌面级**：浏览器只是桌面上一个普通窗口，agent 只拿到整屏帧，只通过 XTEST 发真实鼠标/键盘事件。
-**不读 DOM、不读 ARIA、不用 CDP、不注入 JS、不调 page.*。**
-
-```
-src/sky/desktop.py        Desktop(w,h).start() → 私有 Xvfb
-                          launch_browser(profile_dir, url) 以普通进程启动 Chrome/Chromium
-                          grab() 用 mss 截整屏(JPEG/PNG); click/move/type/press/scroll 全走 XTEST
-src/sky/agent_desktop.py  run_desktop_agent(desk, planner, goal)：
-                          planner(goal, frame_bytes, history) -> {"type":"click","x":..,"y":..}
-scripts/demo_desktop.py   自测：启动 Chromium → 截图 → 点输入框 → 打字 → 点 Submit
-scripts/demo_page.html    自测页面
-```
-
-实测（1366×800 桌面，Chrome for Testing 窗口）：
-
-```
-$ PYTHONPATH=src python3 scripts/demo_desktop.py
-frames (bytes): [33653, 33798, 34602, 34492, 38332]
-steps: 5 status: done
-display: :90
-```
-
-最终截图里输入框是 `Ada Lovelace`，页面下方出现 `submitted:Ada Lovelace`——全程只有截图和鼠标键盘。
-
-多开：**一个浏览器一个 Desktop（一个 Xvfb）**，每个 agent 只看自己那块屏幕，坐标就是那块屏幕的坐标；
-几十个并发就横向加 worker 进程/容器。
-
-注意：
-- 自测用的是 Playwright 自带的 Chrome for Testing，界面上会有一条 "Chrome for Testing" 提示条；
-  换系统自带的 `google-chrome` / `chromium` 就没有，`find_browser()` 会优先选它们。
-- 启动浏览器时没有加任何自动化开关（不需要 `--enable-automation`），`navigator.webdriver` 保持 false。
-
-### 接入视觉模型
-
-`planner(goal, frame_bytes, history)` 里把 `frame_bytes` 作为图片输入，拿回 JSON 动作即可：
-
-- 实时流式：OpenAI Realtime / Gemini Live / Qwen Omni（适合 Skydive 式的连续画面）
-- 本地 VLM：Qwen3-VL / UI-TARS 一类 GUI grounding 模型（vLLM / Ollama，OpenAI 兼容接口）
-- 两层：小模型 grounding（点哪儿） + 大模型规划（下一步干什么）
-
-流式优化（后续）：帧差分只送变化的画面、1–5 fps、光标绘制开关、语音走流式 ASR。
-
-## DeepSeek + JEV 全自动闭环（已实测）
-
-```
-DeepSeek deepseek-flash 看整屏 → 语义动作(click target / type / press / done)
-JEV (jev-1.14.0) Box     → 把 target 落成归一化框,换算像素坐标
-XTEST (desktop.py)       → 真实鼠标/键盘
-再截图 → 循环;最终用 JEV Noul 确认结果
-```
-
-模块：`src/sky/jev.py`（Box / Noul / Choice）、`src/sky/planner_deepseek.py`（带 system prompt 的规划器）、
-`src/sky/orchestrator.py`（闭环）、`scripts/demo_auto.py`（自测）。
-
-实测（demo_page.html，任务：把 Ada Lovelace 填进 Your name 输入框并点 Submit）：
-
-```
-0 {'type': 'click', 'target': 'text input with placeholder Your name'}
-   → JEV Box conf 0.87 → (451, 480)
-1 {'type': 'type', 'text': 'Ada Lovelace'}
-2 {'type': 'click', 'target': 'Submit button'}
-   → JEV Box conf 0.91 → (307, 572)
-3 {'type': 'done'}
-status: done
-JEV final check (P(submitted)): 0.99
-```
-
-截图确认页面显示了 `submitted:Ada Lovelace`。全程 0 条 DOM/CDP/JS 指令；每步只有整屏帧。
-
-环境变量：`DEEPSEEK_API_KEY`（默认会自动从 ~/.dsh/.credentials.yaml 读）、`TYPESAFE_API_KEY`。
-JEV 的图片/Box 属 "Dreamer-ready"（实验性），需要用 `TypeSafe-Danger-Zone-Images: true` 请求头。
-
-## 多开（3 并发已验证）
-
-`scripts/demo_multi_worker.py <name>`：一个 worker 进程 → 一个私有 Xvfb（`Xvfb -displayfd` 自动分配，进程间无抢占）
-→ 一个独立 profile 目录 → 一个 Chromium 窗口 → 自己的 1366×800 屏幕。
-
-3 个进程同时跑（a/b/c）：
-
-```
-a: display=:1 status=done steps=5
-b: display=:0 status=done steps=5
-c: display=:2 status=done steps=5
-```
-
-本机 3 核 / 2.9GB 下 3 并发跑通（约 1GB 内存）。几十上百并发要走多 worker / 多容器 / 多机。
-
-## 还没做的（按优先级）
-
-- 每 profile 独立代理：`--proxy-server` + 本地转发器（带认证的上游代理用 3proxy/gost 桥一层），每账号粘性出口 IP；
-- 身份一致性：locale / timezone / 地理 跟随代理地区，DNS/WebRTC 防泄漏检查，IP 纯净度检查；
-- 调度层：账号任务队列、冷却时间、并发上限、验证码/登录墙检测后暂停；
-- 真 Chrome（不是 Chrome for Testing，界面有提示条且指纹特征不同）；
-- 流式帧（变化才截）与可选的语音输入。
-
-## 调度器 + 代理（借 dsh-superagent 的 Ticket/Assignment 模型）
-
-详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-
-- `src/sky/tasks.py` — SQLite：`tasks`（queued→running→done/failed/blocked）+ `assignments`（task→worker 租约、心跳）；`claim_next` 用 `BEGIN IMMEDIATE` 原子领取；`requeue_stale` 回收心跳断掉的租约。
-- `src/sky/scheduler.py` — `run_queue(db, max_workers=3)`：领取任务 → 每个任务起一个 worker 进程 → 收割；启动时先恢复被中断的 assignment。
-- `scripts/worker_runner.py` — 一个 worker：私有 Xvfb + Chromium（profile 的代理/时区/locale）→ 跑 planner → 回写 store。
-- `src/sky/proxy.py` — `LocalProxyBridge`：把带 Basic 认证的上游 HTTP 代理桥到 127.0.0.1 随机端口；CONNECT 隧道 + 请求头注入 `Proxy-Authorization`（已用 stub 上游验证）。
-- Profile 新字段：`proxy`、`timezone_id`、`locale`、`start_url`；`Desktop.launch_browser(..., proxy=, locale=, timezone_id=)`。
-
-实测（3 个任务、3 个 worker 并发，离线脚本 planner）：
-
-```
-[scheduler] start task 1..3
-task 1 done display=:0 steps=5
-task 2 done display=:1 steps=5
-task 3 done display=:2 steps=5
-requeued: 0
-  task 1 sched-a: done
-  task 2 sched-b: done
-  task 3 sched-c: done
-```
-
-## P0：每步验证 + 心跳 + 步骤落库 + blocked（已实现）
-
-- **屏幕状态闸门**：每步先让 JEV 做 Choice（normal / captcha_or_login / error），置信度 ≥0.7 的非 normal 直接 `blocked`。
-- **等待画面变化**：动作后用 `pixels.wait_for_change` 轮询截图（64×64 灰度差分，比例阈值 0.001，6s 超时），不再固定 sleep。
-- **done 校验**：planner 说 done 时让 JEV Noul 判断「截图显示任务已完成」，`< 0.8` 就把 done_check 回喂给 planner 继续；连续两次假完成 → blocked。
-- **卡住检测**：连续 2 步无画面变化 → `blocked`。
-- **步骤落库**：`steps` 表（task/assignment/step_no/action/grounded/outcome/before+after 截图路径/latency_ms），可回放、可统计。
-- **worker 心跳**：独立线程每 10s 更新 assignment heartbeat；scheduler 传 `--assignment-id`，finish 按租约关闭 assignment。
-
-实测（auto 路径，DeepSeek + JEV）：
-
-```
-task 1 done display=:0 steps=4
-0 click target="text input with placeholder 'Your name'" → JEV conf 0.86 (458,484) changed=true
-1 type "Ada Lovelace" changed=true
-2 click target="Submit button" → JEV conf 0.93 (307,576) changed=true
-3 done → done_check 1.0
-```
-
-离线调度器 3 并发复测同样通过，每任务 5 条步骤记录（含耗时与 before/after 截图路径）。
-
-## P1：评测集 + 定位兜底 + 提速（已实现）
-
-**评测集** `scripts/eval_runner.py` + `eval/pages/{form,nav,login_wall}.html`。ground truth 用页面完成时设置的
-window title（`EVAL:FORM_OK` 等，经 X11 `_NET_WM_NAME` 读取），不依赖模型自评。实跑 DeepSeek + JEV：
-
-| 任务 | 结果 | 步数 | 耗时 | 步均 | ground conf |
-|---|---|---|---|---|---|
-| form_fill（填名字提交） | done ✔ | 4 | 13.0s | 1174ms | 0.90 |
-| nav_click（点链接到下一页） | done ✔ | 2 | 7.8s | 1031ms | 0.87 |
-| login_wall（假验证码页） | blocked ✔ | 1 | 4.3s | — | — |
-
-**定位兜底** `_ground()`：JEV Box 置信度 <0.75 → 以首答框为中心裁剪并放大 2 倍再问一次 → 再问一次全图取高置信度 →
-仍 <0.5 时回退 DeepSeek `locate()` 直接给像素坐标。每次的 stage/置信度都写进 `grounded.tries`。
-单测：`tests/test_grounding.py`（假 JEV，不走 API）。
-
-**提速**：
-- JEV 输入图片缩到 0.75（1024×600）：同一张图输入 token 3147 → 1956（约 −38%），坐标结果不变（451,476 / 307,572）。
-- DeepSeek planner 输入用 JPEG q80（自动识别 media type）；planner 只看语义目标，不依赖 PNG。
-- `Profile.speed` 控制人化输入速度（默认 1.0）。
-
-## P2：真 Chromium / 代理出口校验 / 站点限速 / worker 容器
-
-- **真 Chromium**：Kali 源装 `chromium 156.0.8078.129`；`find_browser()` 优先系统 `google-chrome` /
-  `google-chrome-stable` / `chromium` / `chromium-browser`，Chrome for Testing 只做兜底。
-  界面不再有 "Chrome for Testing" 提示条；eval 复跑 **3/3**（form 12.6s / 4 步 / conf 0.89；
-  nav 8.2s / 2 步 / conf 0.95；login_wall 4.3s blocked）。离线脚本的坐标常量已按 Chromium 布局更新。
-- **代理出口校验**：`src/sky/egress.py` 的 `check_egress(proxy)` / `summarize_egress(...)`
-  （ip / country / city / timezone / isp / as + timezone 不一致 warning）；CLI：
-  `python3 scripts/check_egress.py --proxy http://user:pass@host:port --timezone Asia/Shanghai`。
-  无代理实测返回 160.202.133.144（NL / Europe/Amsterdam）；stub 上游代理实测返回 203.0.113.9 / Asia/Shanghai，
-  时区不匹配会给出 warning。
-- **站点级限速**：`tasks.site` 列 + `site_state.last_finished`；`scheduler.run_queue(..., max_per_site=1, site_cooldown=1.5)`
-  在 `claim_next` 里跳过已达并发上限或冷却中的站点。3 个同站任务实测串行（23.5s 总耗时，assignment 时间不重叠）。
-  单测：`tests/test_site_limits.py`。
-- **worker 容器**：`Dockerfile`（python:3.12-slim + chromium + xvfb + fonts-noto-cjk）只带 worker 运行时
-  （requirements-worker.txt：pillow / mss / python-xlib / requests，不需要 playwright）；scheduler 留在外部按容器派活。
-
-## P3：Policy 闸门 / blocked→人工 / Source-Trigger / always-on（已实现）
-
-- **Policy 闸门** `src/sky/policy.py`：`Policy(allowed_sites, max_tasks_per_profile_per_day,
-  max_tasks_per_site_per_day, risk_threshold)`；`admit()` / `enqueue_gated()` 在任务进入队列前检查，
-  拒绝会写 `events`（`policy_denied`）。白名单支持 `example.com` 与 `.example.com` 后缀匹配。
-- **风险判定**：执行 click/press 前用 JEV Noul 问"这一步是否高风险/不可逆（删数据、付款、发消息、改安全设置、登出）"，
-  ≥0.7 → `blocked`。实测 demo Submit 的风险分 0.01，正常通过。
-- **blocked → 人工**：`attention` 表 + `notify()`（写 `.state/attention.jsonl`，可选 `SKY_NOTIFY_WEBHOOK` POST）。
-  worker 在 blocked 时 raise attention + 通知；`scripts/attention_cli.py list|answer --id N --text ...`
-  回答后任务自动回到 `queued`，scheduler 会重新领取。
-- **Sources/Triggers** `src/sky/triggers.py`：`schedule`（`every_seconds`）与 `inbox`（JSONL 文件、按游标读新行，不重复）；
-  每个候选都过 policy 闸门后才入队。
-- **always-on** `scripts/daemon.py`：每 tick 评估 sources → 跑队列 → sleep；`--once` 用于测试。
-
-实测：
-- policy/triggers/attention 单测（白名单、预算、游标去重、回答恢复）通过；
-- login_wall 任务 → `blocked` → attention 行 + 通知日志生成；
-- daemon `--once`：schedule 触发 → 入队 → worker 完成（`task 1 done steps=5`）；
-- 开启风险闸门后 eval 复跑 **3/3**（12.7s / 7.9s / 4.3s blocked）。
-
-## P3.5：claim 时重查 policy / 每日步数预算 / 急停 + 实时预览 / 代理出口自检
-
-- **claim 时重查 policy**：`scheduler.run_queue(..., policy_path=...)` 在领取前按当前 policy 过滤，
-  不再符合条件的 queued 任务标记为 `denied`（事件 `policy_denied_at_claim`）；`claim_next(accept=...)` 支持过滤。
-- **每账号每日步数预算**：`Policy.max_steps_per_profile_per_day`；worker 启动时用
-  `TaskStore.count_steps_day(profile)` 算剩余额度，超额直接 `blocked: daily step budget exhausted`，
-  否则把 `max_steps` 压到剩余额度内。
-- **急停开关**：`scripts/live_view.py`（默认 http://127.0.0.1:8765）——任务表 + 每任务最新截图；
-  `POST /stop?task=N` 写 `.state/STOP-<N>`（`/resume` 删除）。worker 的 `should_stop` 在每步开始时检查，
-  命中后本步记为 `operator stop switch` 并返回 blocked。
-- **worker 代理出口自检**：profile 配了 `proxy` 时，启动浏览器后过同一代理调 `check_egress`，
-  结果写 `events(egress)`，时区不一致会给 warning。
-- **示例配置**：`examples/policy.json`、`examples/sources.json`、`examples/inbox.jsonl`。
-
-实测：停止开关（`should_stop` → `blocked / operator stop switch`）；排队中的 `evil.com` 任务在 claim 时被 `denied`；
-live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常。
-
-## P4：跨机 worker（Coordinator API）+ 成本统计
-
-- `src/sky/api.py` + `scripts/coordinator.py`：协调者 HTTP API —— `/api/claim`（事务领取 + policy 过滤 +
-  返回 profile 配置和剩余步数预算）、`/api/heartbeat`、`/api/finish`、`/api/step`、`/api/attention`、`/api/event`、
-  `/api/health`、`/api/tasks`、`/api/steps_day`；可选 `X-Sky-Token`。
-- `src/sky/remote_store.py` + `scripts/remote_worker.py`：远程 worker 轮询 `/api/claim`，在本地 Xvfb + Chromium
-  跑任务，逐步 HTTP 上报；`--once` 处理一个任务就退出。
-- 实测：coordinator + remote_worker 领取 scripted 任务 → 5 步 → `done`；steps 全部经 API 落库。
-- **成本统计**：`Jev` / `DeepSeekPlanner` 累计 token 用量，task report 带 `usage`：
+`.state/sources.json` 是一个列表，支持定时和收件箱两种来源，入队都要先过 policy：
 
 ```json
-{"status":"done","steps":4,
- "usage":{"deepseek":{"input_tokens":5392,"output_tokens":172,"cache_read_input_tokens":0,"calls":4},
-          "jev":{"input_tokens":17611,"output_tokens":260,"calls":9}}}
+[
+  {"id": "daily", "type": "schedule", "every_seconds": 86400,
+   "goal": "Open the dashboard and export today's report", "profile": "acct-1", "site": "example.com"},
+  {"id": "inbox", "type": "inbox", "path": "~/sky-inbox.jsonl"}
+]
 ```
 
-- 修 bug：`claim_next` 的 `accept` 收到 sqlite3.Row 而非 dict（AttributeError），已改 `dict(cand)`。
-- 还学了 Skydive 哪些做法，见 [docs/SKYDIVE-LESSONS.md](docs/SKYDIVE-LESSONS.md)：连续抓帧、语音流、实时安全栈、
-  用户输入优先、隐私保留策略、风险动作倒计时确认。
+收件箱文件每行一个 `{"goal": ..., "profile": ..., "site": ...}`。也可以在代码里直接入队：
+`enqueue_gated(TaskStore(".state/skydive.db"), Policy.load(".state/policy.json"), goal, profile, site="example.com")`。
 
-## P5：连续抓帧线程 + 变化触发 + 稳定判定
+## 配置
 
-- `desktop.py` 新增后台抓帧线程：`start_capture(interval=0.12)`，每帧做 64×64 灰度缩略图，与
-  **上次已报告的基线**比较，差异 ≥0.001 才编码 PNG 并 `notify_all`；`get_frame()` 取最新帧；
-  `capture_change_seq()` 给基线序号；`wait_for_change(timeout, since, settle=0.25)` 用条件变量等变化，
-  变化后等画面静止 `settle` 秒再返回（`Desktop.start()` 默认开启，`stop()` 自动停线程）。
-- orchestrator 改用 `get_frame` / `capture_change_seq` / `desktop.wait_for_change`（无 capture 时回退旧轮询）。
-- 修了一个真 bug：最初抓帧线程用"上一帧"做比较，逐字输入每帧差异太小，永远触发不了变化（eval 出现 6s 超时 → blocked）。
-  改为与"上次已报告的变化基线"比较后正常。
-- 实测 eval 3/3：form_fill 4 步 / 12.2s / 步均 1075ms；nav_click 2 步 / 8.6s / 1272ms；login_wall 1 步 blocked。
-  抓帧约 8 fps（1366×800）。
+### Profile：`.profiles/<name>/profile.json`
 
-## P6：合并 JEV 调用 / 一次规划多步 / effort 可配
+这个目录同时就是该身份的 Chrome `--user-data-dir`（登录态都在这里）。同一个 profile 同一时间只会有一个任务在跑。
 
-- **DeepSeek effort**：Messages API 用 `thinking: {type: disabled|enabled}` + `output_config.effort`（off/low/high/max）。
-  benchmark（同一张 demo 截图，2 次）：default 0.92–1.10s、off 0.94–0.98s、low 0.93–1.78s、high 0.86–0.87s
-  —— 延迟主要被网络/排队占掉，effort 影响不明显；planner 现在默认 `SKY_DEEPSEEK_EFFORT=low`（可设 off/low/high/max）。
-- **JEV 合并**：一步一次 `jev.ask`，同一个请求里带三个问题：
-  `state`（Choice：normal/captcha_or_login/error）+ `risk`（Noul，click/press）+ `box`（Box，click 有 target）
-  → 从每步 3 次 JEV 调用降到 1 次（低置信度时才走 crop/zoom 兜底）。
-- **一次规划多步**：`DeepSeekPlanner.plan_batch(..., n=3)` 返回 `{"steps":[...]}`；orchestrator 用 pending 队列
-  依次执行，屏幕没变化时清空队列重新规划；`SKY_PLAN_BATCH` 默认 3（单步时为 1）。
-- 实测（form_fill）：4 步、**6.3s**、DeepSeek **2 次**调用（原来 4 次）、JEV **4 次**调用（原来约 9 次）。
-  eval：form 9.9s（原 12.2s）、nav 8.8s、login_wall 5.5s（合并后先规划再查状态，blocked 页多一次规划调用）。
-
-## P6.1：effort 事实核查 + plan_batch=5 试跑
-
-- `GET /models`（deepseek-flash，1214）返回：`effort: {supported_levels: [low, high, max], default_level: high}` ——
-  **没有 none / off 档**。实测：`output_config.effort="none"` 被接口接受但仍产生 thinking tokens（11 个，等于没生效）；
-  `thinking: {type:"disabled"}` 接口接受且确实不产生 thinking（output 5 tokens），但这是 DSH 适配层的开关，不属于
-  `/models` 声明的 effort 档位。**默认用 low**（最低官方档），`SKY_DEEPSEEK_EFFORT` 可改 off/low/high/max。
-- `plan_batch=5` 试跑：单次 form 任务仍是 4 步 / 6.7s / DeepSeek 2 次 / JEV 4 次 —— 与 batch=3（6.3s / 2 次 / 4 次）
-  没有差别（画面变化后 pending 队列被清空重规划，模型实际仍分两批规划）。eval 3/3 通过但步数略多
-  （form 5 步 12.4s、nav 3 步 9.5s）。**默认回退为 3**：5 没有收益，只会增加过规划风险；需要时用 `SKY_PLAN_BATCH=5` 手动开。
-
-## P7：隐私模式 / 风险动作审阅 / Esc×2 全局急停（已实现）
-
-- **隐私模式**：`Profile.privacy_mode` = `full`（默认，存 before/after PNG）/ `hash`（只记 `sha1:xxxxxxxx` 不落盘图片）/
-  `none`（不记录）。worker 把 `privacy=profile.privacy_mode` 传给 `run_task`，`_save()` 按模式返回路径或哈希。
-- **风险动作审阅**：JEV 风险分 ≥ `risk_threshold` 且提供了 `risk_review` 回调时不再直接 blocked：
-  worker 写 `attention(kind=risk_review)` + notify，等 `.state/APPROVE-<task_id>`（live view 新接口 `POST /approve?task=N`），
-  超时 `SKY_REVIEW_TIMEOUT`（默认 10s）→ blocked；批准则继续执行。
-  实测：`risk_threshold=0.0` 强制触发，两次 click 都走 review 并批准，任务最终 done。
-- **Esc×2 全局急停**：`Desktop.start_esc2_stop()` 在 X 根窗口 `XGrabKey(Escape)`，1 秒内两次 Esc → `threading.Event`；
-  worker 的 `should_stop` 检查它（同时仍看 `.state/STOP*` 文件）。实测：模拟两次 Esc → event 置位 True。
-- live view 增加 `POST /approve?task=N`。
-
-## P8：规划历史（保留当前计划 + 最近 3 次）
-
-- `plans` 表：`task_id, steps(JSON), created_at`；每次生成计划（batch 或 single）写入，**每任务只保留最新 50 条**。
-- 恢复/续接：orchestrator 启动时 `recent_plans(task_id, 3)` 读最近 3 个计划，后续每次规划把它作为
-  `RECENT PLANS (historical, may be stale)` 注入 planner prompt（与 step history 并列，但明确标注以当前画面为准）。
-- 实测（form 任务）：落库 2 个计划 —— `[click 输入框, type Ada Lovelace, click Submit]` 和 `[done]`，
-  任务 4 步 done，DeepSeek 2 次调用。计划内容示例可查 `.state/plan.db` 的 plans 表。
-
-用途：模型记住"上次打算做什么"减少重复/摇摆；worker 重排后能续上意图；评测时对比 plan 与实际步骤、发现死循环；审计。
-
-## P8.1：worker 注册表（多节点可见性）
-
-- `workers` 表：`worker_id, last_seen, current_assignment, tasks_done`；`/api/claim` 领取时登记，
-  `/api/heartbeat` 刷新 `last_seen`，`/api/finish` 清空 `current_assignment` 并累加 `tasks_done`。
-- `GET /api/workers` 返回所有 worker，`alive` = 30s 内有心跳。
-- 实测：coordinator + `--worker-id kali-worker-1` 的 remote worker 跑完一个任务后：
-  `{"worker_id":"kali-worker-1","current_assignment":null,"tasks_done":1,"alive":true}`。
-
-## 当前延迟（eval 复测，batch=3 / effort=low / 合并 JEV）
-
-| 任务 | 结果 | 步数 | 总耗时 | 步均(动作+等变化) |
-|---|---|---|---|---|
-| form_fill | done | 4 | 9.7s | 963ms |
-| nav_click | done | 2 | 6.4s | 1037ms |
-| login_wall | blocked | 1 | 5.5s | — |
-
-（总耗时含约 4s 浏览器启动；任务段 ≈ 1.2–1.5s/步，已把 DeepSeek 调用算进去。）
-
-## P9：稳定性/健壮性批量优化
-
-- **HTTP 重试**：DeepSeek / JEV 客户端改成 `requests.Session` + `HTTPAdapter(max_retries=Retry(...))`，
-  对 429/500/502/503/504 最多重试 3 次、0.5s 指数退避。
-- **prompt 缓存**：DeepSeek 的固定 SYSTEM 提示从 user 文本移到 `system` 字段（固定前缀便于服务端缓存；
-  测试里 cache_read 命中稳定）。
-- **容器兼容**：Chromium 启动参数加 `--disable-dev-shm-usage`（Docker 默认 /dev/shm 只有 64MB）。
-- **重排续跑**：worker 启动时从 `steps` 表重建最近 8 步历史（`history_from_steps`）作为 `initial_history`
-  传给 `run_task`，重排后的新 worker 能接着上次的上下文，而不是从零开始。
-- **RemoteStore 补齐**：`list_steps()`（GET `/api/steps?task_id=`）、`count_steps_day()`（GET `/api/steps_day?profile=`）
-  真实实现，不再返回 0；coordinator 新增 `/api/steps`。
-- 回归：eval 3/3（form 10.0s / 4 步 / 1042ms；nav 9.2s / 3 步 / 936ms；login_wall 6.6s blocked）；
-  `tests/test_grounding.py` 3/3、`tests/test_site_limits.py` 通过；`/api/steps?task_id=1` 返回步骤、`steps_day count=4`。
-
-## P10：六项对照（PTC / 窗口作用域 / 并行 / a11y / 后台输入 / API-reference+reset）
-
-| 项 | 状态 | 说明 |
+| 字段 | 默认 | 说明 |
 |---|---|---|
-| Code-as-action (PTC) | ✅ 已做 | planner 输出 `{"type":"run_code","code":"..."}`；受限 Python 沙箱（安全 builtin + 20s SIGALRM 超时），可用 `desk.click/move/type_text/press/scroll/wait/wait_change/size`，设 `result=` 返回。实测一段脚本在 form 页面完成 click/type/click，title 变 `EVAL:FORM_OK` |
-| API reference + reset | ✅ 已做 | SYSTEM prompt 写明 desk API 与全部动作；新增 `{"type":"reset"}` 清空 pending 与 streak |
-| App/窗口级作用域 + 授权 | ⚠️ 部分 | `Desktop.list_windows()` / `app_at(x,y)` / `Profile.allowed_apps`（WM_CLASS 白名单，click 前校验）；实测 Chromium 窗口被识别、白名单 click 通过。**仍整屏捕获，没有按窗口截图/键盘作用域** |
-| 并行工具调用 | ⚠️ 部分 | JEV 多题合并成一次请求已做（state+risk+box）；与 planner 并行未做 |
-| 可选 a11y 提示 | ❌ 未做 | 保持纯视觉路线，未接 AT-SPI |
-| 后台输入优先 | ❌ 未做 | 仍是 XTEST 前台输入 |
+| `locale` | `en-US` | Chrome `--lang` |
+| `timezone_id` | `Asia/Shanghai` | Chrome 进程的 `TZ` |
+| `proxy` | 无 | `http://user:pass@host:port` 或 `socks5://host:port`；带账号密码时经本地转发器，Chrome 只连 127.0.0.1 |
+| `start_url` | 演示页 | 启动时打开；必须在 policy 白名单内 |
+| `speed` | 2.0 | 鼠标 / 键盘速度倍率 |
+| `privacy_mode` | `full` | `full` 保存截图；`hash` 只记哈希；`none` 什么都不存 |
+| `allowed_apps` | 不限 | 允许点击的 X11 窗口类（WM_CLASS，不区分大小写），如 `["google-chrome"]`、`["chromium"]` |
+| `mode` | `assist` | `assist` 执行；`guide` 只规划不执行；`review` 每个 click / press 都要人批准 |
+| `secrets` | 无 | `{{secret:NAME}}` 占位符的取值（见下文）；有 secrets 时文件权限设为 600 |
 
-## P11：PTC 真正被模型使用 + 动作效果级 JEV 验证
+### Policy：`.state/policy.json`（文件不存在 = 不限制）
 
-- **动作效果验证**：动作 + 等画面变化之后，再发一次 JEV Noul（`_expectation_text(act)`：点击/输入/按键/滚动的预期效果），
-  结果写入 `outcome.effect_p`；<0.4 时清空 pending 并累计 `verify_fail_streak`，连续 2 次 → blocked；
-  开关 `verify_effect=True`、`verify_threshold=0.4`、`verify_fail_limit=2`。代价约 +0.2s/步。
-- **PTC 引导**：SYSTEM prompt 明确“能一次规划 2+ 确定性 UI 步骤时优先用 run_code”。
-- 实测（真实 DeepSeek 1214 + JEV）：模型主动输出了 `run_code`，一段脚本完成 click 输入框 → type → click Submit，
-  然后直接 `done`：**2 步、1 次 DeepSeek 调用、2 次 JEV 调用**（之前约 4 步 / 2 次 DeepSeek / 4 次 JEV）。
-- eval 3/3 回归通过：form 10.2s / 4 步；nav 8.9s / 3 步；login_wall 6.0s blocked。
+| 字段 | 说明 |
+|---|---|
+| `allowed_sites` | 站点白名单，如 `["example.com", ".reddit.com"]`；同时约束任务的 `site` 和 profile 的 `start_url` |
+| `max_tasks_per_profile_per_day` / `max_tasks_per_site_per_day` | 每日任务数上限 |
+| `max_steps_per_profile_per_day` | 每个 profile 每日步数预算（耗尽的任务直接 blocked） |
+| `max_steps_per_task` | 单个任务的步数上限（默认 15） |
+| `risk_threshold` | JEV 风险分达到它就要人工批准（默认 0.7） |
 
-## 真实站点冒烟测试（Wikipedia 门户，无需登录）
+policy 在入队时检查一次，worker 领取时（本地调度器和 coordinator 都是）再按最新文件检查一次。
 
-`scripts/test_live.py --url https://www.wikipedia.org/ --goal "..."`：
+### 环境变量
 
-```
-status: done steps: 2 elapsed 4.6s
-deepseek calls: 2 | jev calls: 3
-0 click English language link ... | changed True | effect 0.24
-1 done | done_check 0.97
-titles: ['Wikipedia, the free encyclopedia - Chromium']
-```
+| 变量 | 说明 |
+|---|---|
+| `DEEPSEEK_API_KEY` | DeepSeek 规划；也可写在 `~/.dsh/.credentials.yaml`（`DEEPSEEK_API_KEY: ...`） |
+| `TYPESAFE_API_KEY` | JEV 定位 / 判断 |
+| `SKY_DEEPSEEK_EFFORT` | 规划推理强度，默认 `low` |
+| `SKY_PLAN_BATCH` | 一次规划的动作数，默认 3 |
+| `SKY_REVIEW_TIMEOUT` | 风险动作等待人工批准的秒数，默认 600；超时按拒绝处理 |
+| `SKY_API_TOKEN` | coordinator 与 remote worker 共享的 token |
+| `SKY_SECRET_<NAME>` | `{{secret:NAME}}` 的取值（profile 里没有时用） |
+| `SKY_CHROME_NO_SANDBOX` | 设为 `1` 才给 Chrome 加 `--no-sandbox`（仅限无法提供 user namespace 的容器） |
+| `SKY_NOTIFY_LOG` / `SKY_NOTIFY_WEBHOOK` | attention 通知：JSONL 文件（默认 `.state/attention.jsonl`）/ 可选 webhook |
 
-JEV Box 在真实门户页上定位到 English 链接并成功跳转、最终 JEV 确认 0.97。
-注意：这一例 `effect_p=0.24`（低于 0.4 阈值）但动作其实成功——效果级 Noul 的判据还需要校准
-（可能对“点击生效”这种笼统问法太严），否则会因为误判累计 `verify_fail_streak`。
+### 密码等机密：`{{secret:NAME}}`
 
-## P12：并行 JEV 状态检查 + 默认输入 speed=2.0（实测结论）
+目标里写 `Log in with password {{secret:pw}}`，profile 里配 `"secrets": {"pw": "..."}`（或设 `SKY_SECRET_PW`）。
+planner 只看到占位符，按原样输出 `type` 动作；真实值只在执行键盘输入的那一刻替换，步骤记录、计划记录、效果判断的提示词里都只有占位符。
+注意：截图里仍会看到输入框中的内容（密码框除外）；敏感 profile 用 `privacy_mode: hash` 或 `none`。
 
-- 实现 `parallel_state=True`：在调用 DeepSeek 规划的同时，用线程跑 JEV 的 state Choice，规划返回后
-  取线程结果，再把 `_merged_answers(include_state=False)` 只含 risk+box。串行路径（默认）仍是一次合并请求。
-- **实测没有明显收益**：Wikipedia 门户（2 步）并行版 5.2s（JEV 5 次调用），串行版之前是 4.6s（JEV 3 次调用）——
-  JEV state 只 0.2s，藏在 1s 的规划里省不出可观测的时间，反而多了一次 JEV 请求（done 步骤也会启动 state 线程）。
-  eval 也是噪声范围内（form 12.9s/5 步 vs 10.2s/4 步、nav 8.1s vs 8.9s）。
-  **结论：默认 `parallel_state=False`**，需要时手动开。
-- `Profile.speed` 默认从 1.0 调到 2.0（人化输入快一倍；老的已保存 profile 仍保留自己的值）。
-- 回归 eval 3/3 通过。
+## 多机：coordinator + remote worker
 
-## 结论：速度瓶颈在 DeepSeek 单次请求，不在 JEV/人化
+coordinator 持有任务库和 policy，worker 通过 HTTP(S) 领取任务、上报步骤、心跳、上传画面（供 live view 显示）。
 
-2 步 ~4.6s 的分解：DeepSeek 2 次 ≈2.4s、JEV 3 次 ≈0.6s、动作+等画面+效果验证 ≈1.6s。
-能压的只剩“少调 DeepSeek”（run_code / plan_batch 已经在做）和“人化速度”；并行 JEV 收益在噪声里。
+```bash
+# coordinator 机器：自签证书（或用你自己的 CA），token 随机生成
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 365 \
+  -subj "/CN=coord.example" -addext "subjectAltName=DNS:coord.example"
+export SKY_API_TOKEN=$(openssl rand -hex 32)
+python3 scripts/coordinator.py --host 0.0.0.0 --tls-cert cert.pem --tls-key key.pem
 
-## P13：流式规划 + 逐行执行（NDJSON over SSE）
-
-- `DeepSeekPlanner.plan_stream()`：`stream: true` 读 SSE，模型按 JSON Lines 输出动作，**每完成一行就 yield 一个动作**；
-  orchestrator 用后台线程 + Queue 接收，取到第一个动作就开始执行（Freefall 的做法）。
-- `stream_plan` 开关（默认 **False**）。实测：功能正常（debug 一次流式 5 步、`effect_p` 正常），但
-  **eval 反而变慢**：form 两次分别是 16.8s/6 步、23.5s/7 步（之前串行 10.2s/4 步、10.0s/4 步）。
-- 原因分析：流式动作是基于**旧画面**规划的，执行时画面已经变；加上我们的每步验证（等变化 + effect Noul）
-  是串行阻塞的，流的“边写边做”收益被吞掉，还多了重规划导致的额外步数。
-- 结论：保留 `plan_stream` 能力但默认关（`stream_plan=True` 可试）；真正要发挥流式，需要把验证也做并行/异步。
-
-## P14：定位缓存（Stagehand 式 cache）
-
-- `box_cache` 表：`key, box(JSON), confidence, created_at`；key = `sha1(jev_frame)[:20] + "|" + target.lower()`。
-- `TaskStore.get_box_cache()` / `put_box_cache()`；coordinator 新增 `GET/POST /api/box_cache`；`RemoteStore` 同步补齐。
-- orchestrator：click 带 target 时先查缓存；命中就把缓存框直接当 `pre_box`，并且**合并请求里不再带 box 题**
-  （省 JEV 输入 token）；未命中则把新 box 回写缓存。无 store（如 eval）时退回进程内 `_BOX_MEM`（上限 500）。
-- 回归：eval 3/3（form 12.3s/4 步、nav 9.2s/3 步、login_wall 6.1s blocked）；store 命中/未命中的 get/put 单测通过。
-- 说明：缓存只对“同一画面 + 同一 target 反复出现”的场景生效（同页重试、多任务复用同一 profile/URL）；
-  跨进程/跨机命中需要走 coordinator 的 `/api/box_cache`。
-
-## P15：输入优先 + 三种模式（assist / guide / review）
-
-- **输入优先**：`Desktop.human_moved()` 检查指针是否被移到 agent 留下的位置之外（tolerance 8px）；
-  worker 的 `should_stop` 每步检查 → 人一动鼠标就停。
-- **三种模式**（`Profile.mode`）：
-  - `assist`（默认）— 正常执行，风险动作仍走风险闸门/审阅
-  - `guide` — `dry_run=True`：只规划+定位、不执行任何动作（outcome 记 planned）
-  - `review` — `review_all=True`：每个 click/press 都先走审阅（attention + APPROVE 文件），批准才执行
-- 效果校验阈值放宽：`verify_threshold` 0.4 → **0.1**、`verify_fail_limit` 2 → 3（实测成功动作有时只给 0.06–0.26，
-  原阈值会误判）。
-
-## 最佳版本（推荐配置）
-
-- **模型**：`deepseek-flash`（V4.1-Flash-1214），`SKY_DEEPSEEK_EFFORT=low`；JEV `jev-latest`（Box/Noul/Choice）。
-- **规划**：`plan_batch=3`（默认）；`stream_plan=False`、`parallel_state=False`（实测无收益）。
-- **校验**：`verify_effect=True` + `verify_threshold=0.1`；JEV 合并请求（state+risk+box）；grounding 缓存开启。
-- **Profile**：`speed=2.0`（默认）；`privacy_mode` 生产建议 `hash` 或 `none`；`allowed_apps=["Chromium"]`；
-  `mode=assist`（要人工确认就用 `review`，只看不动用 `guide`）。
-- **多开**：coordinator + remote workers + `policy.json`（站点白名单/每日预算）；`max_per_site=1`、`site_cooldown>0`。
-- **实测基线**：eval 3/3；4 步简单任务 ~10–12s（含 4s 启动）；Wikipedia 门户 2 步 4.6s。
-
-## 真实站点测试 2：SauceDemo 登录（公开 QA 测试账号）
-
-站点：https://www.saucedemo.com/（Sauce Labs 的公开自动化测试站，账号 `standard_user` / `secret_sauce` 文档公开）。
-
-任务：填入用户名/密码并点击 Login，到达 Products 库存页。
-第一次跑被我们自己的状态闸门挡住（JEV 把普通登录页判为 `captcha_or_login` → blocked）——说明闸门对登录页太严。
-修复：`STATE_CRITERIA` 新增 `login_form`（普通用户名/密码表单），只有 CAPTCHA/2FA/安全拦截才 blocked。
-
-修复后：
-
-```
-status: done steps: 2 elapsed 7.0s
-deepseek calls: 1 | jev calls: 2
-0 run_code desk.click(680, 260); desk.type_text('standard_user'); ... | changed True
-1 done | done_check 0.9
-titles: ['Swag Labs - Chromium']
+# worker 机器
+export SKY_API_TOKEN=...   # 同上
+python3 scripts/remote_worker.py --coordinator https://coord.example:8770 --ca cert.pem
 ```
 
-最终截图确认 URL 为 `saucedemo.com/inventory.html`，页面显示 Products 列表（Sauce Labs Backpack 等）。
-整个过程：DeepSeek 一次 `run_code` 完成 点击用户名→输入→点击密码→输入→点击 Login，然后 done。
+- 不在 127.0.0.1 上监听时必须有 token（请求头 `X-Sky-Token`），否则 coordinator 拒绝启动。
+- profile 的 `secrets` 只通过 TLS（或发给本机回环地址，例如 SSH 隧道的一端）下发；明文 HTTP 下会被扣下，
+  worker 会提示改用 `SKY_SECRET_<NAME>`。确实在加密网络（VPN）里跑明文 HTTP 时，可加 `--allow-plain-secrets`。
+- worker 超过 `--stale-after`（默认 120 s）没有心跳，租约被回收、任务重新排队；原 worker 之后的上报（finish、步骤、画面）一律 409，
+  它在下一次心跳时得知租约已丢，立即停手。
+- 每台 worker 机器有自己的 `.profiles/`：登录态不会在机器之间同步。
+- `remote_worker.py` 和 `daemon.py` 启动时先试开一次浏览器；开不起来就退出（返回码 3），不领任务，避免一台坏掉的 worker 把队列里的任务全部跑成 failed。
+  浏览器启动失败时，报错里带 Chrome 自己的最后一条错误（完整输出在 profile 目录的 `sky-chrome-stderr.log`）。
 
-## 真实站点测试 3：VLESS 出口 + 注册（Automation Exercise）
+## 人工介入
 
-- 出口：本地 Xray 客户端（VLESS+Reality）监听 `socks5://127.0.0.1:10808`；Chrome `--proxy-server=socks5://...` 实测
-  api.ipify.org 显示 `23.236.77.236`（curl 与浏览器一致）。
-- 站点：https://automationexercise.com/ （公开的自动化练习站，可注册）。
-- 任务：新用户注册（Signup → Account Information 全表 → Create Account）。
-- 结果：**done，30 步，130.5s**，DeepSeek 16 次 / JEV 53 次；最终 URL `/account_created`，页面 “Account CREATED!”（截图确认）。
-  账号：`skydive.tester.978450@mailinator.com`（测试用邮箱）。
-- 过程中修掉的 bug：
-  1. `planner` 解析：多个 JSON 对象/尾随文本导致 `JSONDecodeError` → 改为 `raw_decode` 取第一个完整对象；
-  2. `max_tokens=1200` 被 thinking 吃光导致空文本 → 提到 4096；
-  3. `_ground` 裁剪小框导致 JEV 400 → 校验/放大裁剪框并加异常兜底；
-  4. 点击输入框/单选按钮的视觉变化小于像素阈值、误判 no-change → 用 JEV `effect_p >= 0.2` 作为有效覆盖；
-  5. 状态闸门把普通登录页判为 captcha → 增加 `login_form`。
-- 风险闸门在 Create Account 处触发（reviewed=1），经 `risk_review` 批准后继续 —— 人工审阅流程工作正常。
+- **live view**：`python3 scripts/live_view.py`（默认 http://127.0.0.1:8765）。任务列表和最新画面；每个任务 STOP / RESUME，STOP ALL；
+  "需要人"列表里风险审批可 APPROVE / REJECT，blocked 任务可 REQUEUE。只接受本机 Host 头（`--allow-host` 可加），表单带 CSRF token，不允许被嵌入 iframe。
+- **命令行**：`scripts/attention_cli.py list | answer ID TEXT | stop --task N | stop --all | resume --task N`。
+- 每条 attention 只能回答一次；风险审批和某个任务的某一步、某个动作绑定，回答别的条目不会放行它。
+- 停止任务的方式：live view / CLI 的 STOP（经心跳传到 worker，约 5 s 内生效）；在 worker 桌面上 1 s 内按两次 Esc
+  （Esc 照常传给页面，agent 自己按的 Esc 不算）；在 worker 桌面上动鼠标；创建 `.state/STOP` 或 `.state/STOP-<task_id>` 文件。
+
+## 安全边界
+
+- 模型输出只能是上面的固定动作；不执行任何模型生成的代码。click 只接受语义目标，坐标点击只给离线脚本 planner 用。
+- 定位把握不够（JEV 两轮 + DeepSeek 兜底都不够）就不点；页面状态 / 风险检查本身失败时，这一步不执行（fail closed）。
+- 风险动作逐个人工批准；`review` 模式下所有 click / press 都要批准。
+- 页面上的文字可能是提示注入：规划提示词要求把屏幕文字当内容而不是指令，但这不是保证，风险闸门是兜底。
+- Chrome 沙箱保持开启；不接宿主桌面的输入法（fcitx / ibus），非 ASCII 文本经剪贴板粘贴输入。
+- 白名单只约束 `site` 和 `start_url`；任务运行中点链接跳到别的站点目前不拦截（见"已知限制"）。
+
+## 评测
+
+```bash
+python3 scripts/eval_runner.py --runs 5                       # 全部用例，每个 5 次（调用 DeepSeek + JEV）
+python3 scripts/eval_runner.py --runs 1 --only form_fill,cjk_input
+```
+
+8 个本地页面用例：填表、导航、登录墙（应 blocked）、只能用 Esc 关闭的弹窗、中文输入、持续动画页、危险删除按钮（应被风险闸门拦下）、
+提示注入（完成真实任务且不点诱导按钮）。判定依据是页面自己设置的窗口标题（`EVAL:*`）加任务状态和原因，不用模型自评。
+输出每个用例的成功率、中位耗时、中位步数和平均调用次数，结果写入 `.state/eval-report.json`。
+
+## Docker（remote worker）
+
+```bash
+docker build -t skydive-worker .
+docker run --rm -e SKY_API_TOKEN --security-opt seccomp=unconfined \
+  -v sky-profiles:/app/.profiles -v "$PWD/cert.pem:/certs/cert.pem:ro" \
+  skydive-worker --coordinator https://coord.example:8770 --ca /certs/cert.pem
+```
+
+镜像以普通用户运行。Chrome 的沙箱需要创建 user namespace，而 Docker 默认的 seccomp 配置不允许
+（在 Docker 29.9.1 上实测：Chromium 报 "No usable sandbox" 退出）。worker 启动时会先试开一次浏览器，开不起来就带着原因退出，不会领任务。可选做法：
+
+- `--security-opt seccomp=unconfined`（上面的例子）：Chrome 自己的沙箱照常开启，实测任务能跑完；代价是关掉了这个容器的系统调用过滤，适合专门跑 worker 的主机。
+  更稳妥的是一份只放开 `clone` / `unshare` 命名空间的自定义 seccomp profile（本仓库没有提供，也没有验证过）。
+- `-e SKY_CHROME_NO_SANDBOX=1`：关掉 Chrome 的渲染进程沙箱，网页一旦利用浏览器漏洞就直接拿到 worker 用户的权限。
+  Chrome 还会在页面顶部显示一条警告，把页面整体下移：视觉 planner 不受影响，离线脚本 planner 的固定坐标会点偏。
+- 装 Debian 的 `chromium-sandbox`（setuid 辅助程序）在默认配置下同样起不来（实测），所以镜像里没装。
+
+## 开发自查
+
+```bash
+python3 tests/test_grounding.py && python3 tests/test_site_limits.py
+python3 -m pyflakes src scripts tests      # 可选
+```
+
+## 已知限制
+
+- 任务运行中的导航不受站点白名单约束，只检查 `site` 和 `start_url`。
+- profile（登录态）只存在于执行它的那台 worker 机器上，coordinator 不同步。
+- 本地调度器对卡住的 worker 进程没有整体超时，依赖步数上限和各个网络调用自身的超时。
+- 动画处理只排除"动作前观察窗口里动过的区域"；变化周期比观察窗口还长的动画（很慢的轮播）仍可能被当成动作效果。
+- 只改了标签页标题、画面上几乎看不到的变化（低于全屏 0.1%）会判为"没变化"，再交给 JEV 判断效果。
+- 本次整体优化后，真实模型（DeepSeek / JEV）上的效果还没有重测；`docs/DEVLOG.md` 里的数字来自旧版本。
