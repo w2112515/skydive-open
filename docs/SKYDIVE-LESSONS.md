@@ -6,7 +6,7 @@
 
 | 做法 | 原文要点 | 我们现状 | 可以怎么改 |
 |---|---|---|---|
-| 连续视频输入 | 不再"截图→看→再截图"，而是持续送整块桌面的 live video feed，动作执行时模型也能看 | 每步抓一张 PNG；`wait_for_change` 轮询 | 抓帧线程 + 变化触发（帧差分）1–5fps；动作执行期间并行取帧 |
+| 连续视频输入 | 不再"截图→看→再截图"，而是持续送整块桌面的 live video feed，动作执行时模型也能看 | **已做**：`Desktop.start_capture` 后台抓帧线程（0.12s/帧，基线差分），`get_frame`/`wait_for_change` 条件变量；下一步：动作执行期间并行取帧 + 语音 | 继续做语音与并行 |
 | 音频 token 流 | 说话直接以 audio token 流进模型，经常话没说完第一步已经开始 | 没有语音 | 可选：流式 ASR 或 realtime audio 模型；文本通道保留 |
 | 推理栈为流式优化 | "optimized our inference stack to stream real-time audio and images as fast as possible" | 0.75 缩放 + JPEG + 缓存 | 预捕获 + 并行 JEV/规划；按置信度决定是否调用大模型 |
 | 实时安全栈 | 在说/做之前实时检查，危险可被阻断；高风险动作会先征询并暂停几秒 | 每步 JEV Choice 状态闸门 + Noul 风险分（≥0.7 block） | 与规划并行跑；对"发消息/删除/支付"加倒计时确认流程 |

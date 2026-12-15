@@ -140,7 +140,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                            before_path=before_path, after_path=after_path, latency_ms=latency_ms)
 
     for step in range(max_steps):
-        frame = desk.grab(fmt="png")
+        frame = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
         before_path = _save(shots, f"step-{step:02d}-before.png", frame)
 
         if should_stop is not None and should_stop():
@@ -196,11 +196,15 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             continue
 
         t0 = time.time()
+        base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
         grounded = _perform(desk, jev, jev_frame, act, planner=planner,
                             ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf)
         if kind == "wait":
-            after = desk.grab(fmt="png")
+            after = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
             changed, waited = False, float(act.get("ms", 500)) / 1000.0
+        elif hasattr(desk, "wait_for_change"):
+            after, changed, waited = desk.wait_for_change(timeout=change_timeout, since=base_seq)
+            no_change_streak = 0 if changed else no_change_streak + 1
         else:
             after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
             no_change_streak = 0 if changed else no_change_streak + 1

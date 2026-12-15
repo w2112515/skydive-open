@@ -10,6 +10,7 @@ import os
 import random
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -61,6 +62,15 @@ class Desktop:
         self.speed = max(0.05, float(speed))
         self._x = width * 0.5
         self._y = height * 0.5
+        # continuous capture (change-gated frames)
+        self._cap_thread: threading.Thread | None = None
+        self._cap_stop: threading.Event | None = None
+        self._frame = None
+        self._frame_seq = 0
+        self._change_seq = 0
+        self._frame_lock = threading.Lock()
+        self._change_cond = threading.Condition(self._frame_lock)
+        self._cap_stats = {"frames": 0, "changes": 0, "interval": 0.0}
 
     # -- lifecycle ----------------------------------------------------------
     @property
@@ -68,14 +78,121 @@ class Desktop:
         assert self._display_name is not None
         return self._display_name
 
-    def start(self) -> "Desktop":
+    def start(self, *, capture: bool = True) -> "Desktop":
         self.xvfb = Xvfb(self.width, self.height, self._display_name).start()
         self._display_name = self.xvfb.display
         os.environ["DISPLAY"] = self._display_name
         self.xd = xdisplay.Display(self._display_name)
+        if capture:
+            try:
+                self.start_capture()
+            except Exception:  # noqa: BLE001
+                pass
         return self
 
+    # -- continuous capture thread (change-gated) ---------------------------
+    def start_capture(self, *, interval: float = 0.12, min_ratio: float = 0.001) -> None:
+        if self._cap_thread is not None:
+            return
+        self._cap_stop = threading.Event()
+        self._cap_stats = {"frames": 0, "changes": 0, "interval": interval}
+        self._cap_thread = threading.Thread(target=self._capture_loop,
+                                            kwargs={"interval": interval, "min_ratio": min_ratio},
+                                            daemon=True)
+        self._cap_thread.start()
+
+    def stop_capture(self) -> None:
+        if self._cap_stop is not None:
+            self._cap_stop.set()
+        if self._cap_thread is not None:
+            self._cap_thread.join(timeout=2)
+            self._cap_thread = None
+        self._cap_stop = None
+
+    def _capture_loop(self, *, interval: float, min_ratio: float) -> None:
+        import mss
+        from PIL import Image as _Image
+
+        def thumb(img):
+            return img.resize((64, 64)).convert("L").tobytes()
+
+        def ratio(a, b):
+            changed = sum(1 for x, y in zip(a, b) if abs(x - y) > 12)
+            return changed / max(1, len(a))
+
+        prev = None
+        with mss.MSS() as sct:
+            while not self._cap_stop.is_set():
+                t0 = time.time()
+                try:
+                    shot = sct.grab({"left": 0, "top": 0, "width": self.width, "height": self.height})
+                    img = _Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                except Exception:  # noqa: BLE001
+                    self._cap_stop.wait(interval)
+                    continue
+                th = thumb(img)
+                # 与"上次已报告的基线"比较,而不是与上一帧比较:
+                # 逐字输入这类渐进变化,单帧差异很小,累积到阈值时必须能触发一次 change。
+                changed = prev is None or ratio(prev, th) >= min_ratio
+                if changed:
+                    prev = th
+                    buf = io.BytesIO()
+                    img.save(buf, "PNG")
+                    with self._change_cond:
+                        self._frame = buf.getvalue()
+                        self._frame_seq += 1
+                        self._change_seq += 1
+                        self._cap_stats["changes"] += 1
+                        self._change_cond.notify_all()
+                with self._frame_lock:
+                    self._cap_stats["frames"] += 1
+                dt = time.time() - t0
+                self._cap_stop.wait(max(0.0, interval - dt))
+
+    def get_frame(self) -> bytes:
+        """Latest captured screen (falls back to a synchronous grab)."""
+        with self._frame_lock:
+            f = self._frame
+        return f if f is not None else self.grab(fmt="png")
+
+    def capture_change_seq(self) -> int:
+        return self._change_seq
+
+    def wait_for_change(self, *, timeout: float = 6.0, since: int | None = None,
+                        min_ratio: float = 0.001, settle: float = 0.25) -> tuple[bytes, bool, float]:
+        """Block until a capture change newer than `since` happens, then wait for the screen
+        to go quiet for `settle` seconds (so a hover flicker or a starting navigation settles)."""
+        if self._cap_thread is None:
+            from .pixels import wait_for_change as poll
+            before = self.get_frame()
+            return poll(self, before, timeout=timeout, min_ratio=min_ratio)
+        t0 = time.time()
+        base = self._change_seq if since is None else since
+        with self._change_cond:
+            while self._change_seq <= base:
+                remaining = timeout - (time.time() - t0)
+                if remaining <= 0:
+                    return (self._frame or self.get_frame()), False, time.time() - t0
+                self._change_cond.wait(min(remaining, 1.0))
+            # change seen -> wait until quiet for `settle` seconds (bounded by timeout)
+            last = self._change_seq
+            quiet_started = time.time()
+            while True:
+                now = time.time()
+                if now - t0 >= timeout or now - quiet_started >= settle:
+                    break
+                self._change_cond.wait(min(0.05, timeout - (now - t0), settle - (now - quiet_started)))
+                if self._change_seq != last:
+                    last = self._change_seq
+                    quiet_started = time.time()
+            return self._frame, True, time.time() - t0
+
+    def capture_stats(self) -> dict:
+        with self._frame_lock:
+            return dict(self._cap_stats)
+
     def stop(self) -> None:
+        self.stop_capture()
         for p in self._procs:
             if p.poll() is None:
                 p.terminate()

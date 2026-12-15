@@ -338,3 +338,15 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
 - 修 bug：`claim_next` 的 `accept` 收到 sqlite3.Row 而非 dict（AttributeError），已改 `dict(cand)`。
 - 还学了 Skydive 哪些做法，见 [docs/SKYDIVE-LESSONS.md](docs/SKYDIVE-LESSONS.md)：连续抓帧、语音流、实时安全栈、
   用户输入优先、隐私保留策略、风险动作倒计时确认。
+
+## P5：连续抓帧线程 + 变化触发 + 稳定判定
+
+- `desktop.py` 新增后台抓帧线程：`start_capture(interval=0.12)`，每帧做 64×64 灰度缩略图，与
+  **上次已报告的基线**比较，差异 ≥0.001 才编码 PNG 并 `notify_all`；`get_frame()` 取最新帧；
+  `capture_change_seq()` 给基线序号；`wait_for_change(timeout, since, settle=0.25)` 用条件变量等变化，
+  变化后等画面静止 `settle` 秒再返回（`Desktop.start()` 默认开启，`stop()` 自动停线程）。
+- orchestrator 改用 `get_frame` / `capture_change_seq` / `desktop.wait_for_change`（无 capture 时回退旧轮询）。
+- 修了一个真 bug：最初抓帧线程用"上一帧"做比较，逐字输入每帧差异太小，永远触发不了变化（eval 出现 6s 超时 → blocked）。
+  改为与"上次已报告的变化基线"比较后正常。
+- 实测 eval 3/3：form_fill 4 步 / 12.2s / 步均 1075ms；nav_click 2 步 / 8.6s / 1272ms；login_wall 1 步 blocked。
+  抓帧约 8 fps（1366×800）。
