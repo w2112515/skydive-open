@@ -117,9 +117,12 @@ def _box_cache_put(store, key: str, box: dict | None) -> None:
 
 
 def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = True,
-                    ask_box: bool = True) -> dict:
-    """ONE JEV request: screen state (Choice) + risk (Noul) + target box (Box, clicks only)."""
+                    ask_box: bool = True, checkpoint_title: str | None = None) -> dict:
+    """ONE JEV request: state (Choice) + risk (Noul) + box (clicks) + optional checkpoint (Noul)."""
     questions: dict = {}
+    if checkpoint_title:
+        questions["checkpoint"] = {"type": "noul",
+                                   "instructions": "The current checkpoint is complete: " + checkpoint_title}
     if include_state:
         questions["state"] = {"type": "choice", "instructions": "What state is this screen in?",
                               "criteria": STATE_CRITERIA}
@@ -256,7 +259,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              dry_run: bool = False, review_all: bool = False, use_sheet: bool = False,
              auto_sheet: bool = True, auto_sheet_after: int = 8,
              monitor_sheet: bool = False, monitor_interval: int = 3,
-             on_demand_sheet: bool = False) -> tuple[list, str]:
+             on_demand_sheet: bool = False, checkpoint_conf: float = 0.85) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -288,6 +291,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
     repeat_count = 0
     focus_hint = ""
     sheet_attempted = sheet is not None
+    monitor_next = 0
 
     def record(step_no: int, action: dict, *, grounded=None, outcome=None,
                before_path=None, after_path=None, latency_ms=None):
@@ -352,7 +356,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         monitor_thread = None
         monitor_box: dict = {}
         if (verify and jev is not None and monitor_sheet and sheet is None
-                and step % monitor_interval == 0):
+                and step >= monitor_next):
             import threading as _threading
 
             def _do_monitor(fr=jev_frame, g=goal):
@@ -450,6 +454,11 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         if monitor_thread is not None:
             monitor_thread.join(timeout=15)
             ans = monitor_box.get("v") or {}
+            try:
+                if store is not None and hasattr(store, "add_event"):
+                    store.add_event("sheet_monitor", json.dumps(ans, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                pass
             if (ans.get("choice") == "needs_sheet"
                     and float(ans.get("confidence", 0)) >= 0.6
                     and store is not None and task_id is not None
@@ -465,6 +474,9 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                         store.set_sheet(task_id, sheet)
                 except Exception:  # noqa: BLE001
                     pass
+            if (sheet is None and (ans.get("choice") != "needs_sheet"
+                                   or float(ans.get("confidence", 0)) < 0.6)):
+                monitor_next = step + monitor_interval * 2  # backoff after a "no sheet" / low-confidence answer
 
         kind = act.get("type")
         entry = {"step": step, "action": act}
@@ -544,13 +556,21 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             cached_box = _box_cache_get(store, box_cache_key)
 
         # ---- merged JEV request for risk + box (state included only in the serial path)
+        cp_title = None
+        if sheet is not None:
+            _cur = current_checkpoint(sheet)
+            if _cur:
+                cp_title = str(_cur.get("title", ""))
         answers: dict = {}
         if verify and jev is not None and kind != "wait":
             try:
                 answers = _merged_answers(jev, jev_frame, act, include_state=not parallel_state,
-                                          ask_box=cached_box is None)
+                                          ask_box=cached_box is None, checkpoint_title=cp_title)
             except Exception:  # noqa: BLE001
                 answers = {}
+        cp_auto = None
+        if cp_title and isinstance(answers.get("checkpoint"), dict):
+            cp_auto = answers["checkpoint"].get("noul")
         if (cached_box is None and box_cache_key is not None
                 and isinstance(answers.get("box"), dict)):
             _box_cache_put(store, box_cache_key, answers["box"])
@@ -558,6 +578,18 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             pass
         if not parallel_state:
             state = answers.get("state")
+        if (state and state.get("choice") not in ("normal", "login_form")
+                and float(state.get("confidence", 0)) >= blocked_confidence):
+            # transient states (loading/error right after reload or navigation) can flip back:
+            # confirm once after a short settle before blocking.
+            try:
+                time.sleep(1.5)
+                f2 = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
+                st2 = _screen_state(jev, shrink_png(f2, jev_scale))
+                if st2:
+                    state = st2
+            except Exception:  # noqa: BLE001
+                pass
         if (state and state.get("choice") not in ("normal", "login_form")
                 and float(state.get("confidence", 0)) >= blocked_confidence):
             outcome = {"state": state, "reason": "screen requires a human"}
@@ -657,11 +689,22 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             outcome["risk"] = risk
         if state is not None:
             outcome["state"] = state
+        if cp_auto is not None:
+            outcome["checkpoint_p"] = round(float(cp_auto), 3)
+            if sheet is not None and float(cp_auto) >= checkpoint_conf:
+                sheet = sheet_advance(sheet, None)
+                if store is not None and task_id is not None:
+                    try:
+                        store.set_sheet(task_id, sheet)
+                    except Exception:  # noqa: BLE001
+                        pass
+                outcome["checkpoint_auto"] = True
         entry["grounded"] = grounded
         entry["outcome"] = outcome
         sig = json.dumps([act.get("type"), act.get("target"), act.get("text"), act.get("key")],
                          ensure_ascii=False, sort_keys=True)
-        progressed = bool(changed) or (effect_p is not None and effect_p >= 0.2) or kind == "wait"
+        effect_ok = (effect_p is None) or (effect_p >= 0.2)
+        progressed = (bool(changed) and effect_ok) or kind == "wait"
         if sig == last_sig and not progressed:
             repeat_count += 1
         else:

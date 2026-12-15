@@ -56,7 +56,6 @@ Return EXACTLY ONE JSON object and nothing else. Allowed actions:
 {"type":"type","text":"<text to type into the currently focused element>"}
 {"type":"press","key":"<key or chord: Enter, Tab, Esc, ctrl+l ...>"}
 {"type":"scroll","dy":<pixels>}
-{"type":"wait","ms":<ms>}
 {"type":"run_code","code":"<short python using the desk API>"}
 {"type":"checkpoint","id":<N>}
 {"type":"reset"}
@@ -76,7 +75,7 @@ on later checkpoints early; if you are stuck, change approach instead of repeati
 
 Rules:
 - The environment automatically waits for the screen to change after every action (up to ~8s).
-  Do NOT add a wait action after click/type/press unless you deliberately need a delay (slow loading/animation).
+  The wait action is disabled — never emit it. If you truly need a delay, use run_code with desk.wait(ms).
 - If your last action succeeded (changed=true or effect_p>=0.2), do NOT repeat it — move on to the next step.
 - Use scroll only when the element you need is not visible on screen.
 - Do NOT log out, delete the account, or start a new login session unless the task explicitly asks for it.

@@ -720,3 +720,12 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
   结果写入 `docs/bench-results.jsonl`。
 - 结果：I 成功 2/3（中位 279.8s / 41 步 / DS30 / JEV52）；G 成功 2/3（中位 **115.5s / 28 步 / DS20** / JEV58）。
   **G 本轮中位指标更好**；两配置都创建了任务单。n=3 且网站负载不可控，仅作倾向性证据。
+
+## P25：G 方案机制优化（monitor 退避 / 去 wait / merged 自动推进 checkpoint）
+
+- monitor 退避：JEV 说 no_sheet 或置信度 <0.6 后，下次检查间隔 `monitor_interval*2`（减少无谓 JEV 调用）
+- 动作集合去掉 `wait`（SYSTEM prompt 写明 disabled；需要延时用 run_code 的 desk.wait）
+- `_merged_answers` 顺带一个 checkpoint Noul 问题（当前 checkpoint 是否完成）；≥0.85 时自动 `sheet_advance` 并写库
+- 实测（`docs/bench-results.jsonl` 第 10–12 行，n=3）：**3/3 done**，22/31/23 步，133.0/153.2/132.8s，DS 17/22/16，JEV 42/54/47
+  - 对比 G 基线（2/3，中位 28 步 / 115.5s / DS20 / JEV58）：成功率↑、步数与调用数↓，墙钟略高（在波动范围）
+  - 中间一轮只改了 state 重确认+重复 effect 时是 1/3（45 步/284s）→ 波动很大，n=3 不足以定论
