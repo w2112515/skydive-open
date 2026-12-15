@@ -685,3 +685,16 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
 - 说明：JEV 本身只会回答 typed questions（choice/noul/box），不能自由生成动作；所谓 “JEV 主力” 实际是
   JEV 做状态/定位/效果验证，动作文本仍由 DeepSeek 或 controller 提供。on-demand 触发条件太窄（I 中一次没触发），
   下一步可改成按步数/时间/低置信度等更宽的条件。
+
+
+## P21：G + JEV 自主执行原型（可组合，但首次实测失败）
+
+- **G 层**（已有）：JEV 并行 monitor 判断是否要 sheet；DeepSeek(high) 写 checkpoint sheet。
+- **自主层**（新增 `src/sky/candidates.py` + `src/sky/autonomous.py`）：控制器从 OCR 生成候选动作
+  （可见文字点击、引号内容输入、滚动/回车/done）→ JEV Choice 选下一步 → JEV state/Noul 验证 → XTEST 执行；
+  DeepSeek 只在 JEV 选不出（置信度 <0.45）时用 low effort 写一次 sheet。
+- 实测 J（SauceDemo 登录）：**fail** 4 步 blocked / 38s / JEV 12 / DS 0。JEV 连续 4 次选择 “type standard_user”
+  （置信度 0.83–0.9）而没先点 Username 输入框 → changed=false 累计 3 次 blocked。
+- 结论：架构可组合（G 当策略层，JEV 当执行层），但 **JEV Choice 在当前候选设计下不可靠**：
+  它无法区分“先点框再输入”与“直接输入”。需要给候选加状态前提（焦点判断 / 只在点击文本框后提供 type），
+  这也说明 “JEV 自己玩” 目前还做不到开箱即用。
