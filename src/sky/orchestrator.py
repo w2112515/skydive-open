@@ -138,37 +138,57 @@ def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = Tru
 def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
             low_conf: float = 0.75, accept_conf: float = 0.5) -> tuple[float, float, dict]:
     """JEV Box -> (if low confidence) crop+zoom re-ask + second full ask -> DeepSeek locate."""
-    best = jev.box(frame, target)
+    try:
+        best = jev.box(frame, target)
+    except Exception:  # noqa: BLE001
+        best = {"box": None, "confidence": 0.0}
     tries = [{"stage": "full", "confidence": best.get("confidence")}]
-    if float(best.get("confidence", 0)) < low_conf:
+    if float(best.get("confidence", 0)) < low_conf and best.get("box"):
         img = Image.open(BytesIO(frame)).convert("RGB")
         W, H = img.size
         b = best["box"]
         bw, bh = b["right"] - b["left"], b["bottom"] - b["top"]
+        if bw <= 0.005 or bh <= 0.005:  # degenerate box -> use a small window around it
+            cx, cy = (b["left"] + b["right"]) / 2.0, (b["top"] + b["bottom"]) / 2.0
+            b = {"left": cx - 0.05, "right": cx + 0.05, "top": cy - 0.05, "bottom": cy + 0.05}
+            bw, bh = b["right"] - b["left"], b["bottom"] - b["top"]
         pad_x, pad_y = max(bw * 0.5, 0.05), max(bh * 0.5, 0.05)
         x0 = max(0, int((b["left"] - pad_x) * W))
         x1 = min(W, int((b["right"] + pad_x) * W))
         y0 = max(0, int((b["top"] - pad_y) * H))
         y1 = min(H, int((b["bottom"] + pad_y) * H))
-        crop = img.crop((x0, y0, x1, y1))
-        crop = crop.resize((max(1, (x1 - x0) * 2), max(1, (y1 - y0) * 2)))
-        buf = BytesIO()
-        crop.save(buf, "PNG")
-        c = jev.box(buf.getvalue(), target)
-        cb = c["box"]
-        full = {
-            "left": (x0 + cb["left"] * (x1 - x0)) / W,
-            "right": (x0 + cb["right"] * (x1 - x0)) / W,
-            "top": (y0 + cb["top"] * (y1 - y0)) / H,
-            "bottom": (y0 + cb["bottom"] * (y1 - y0)) / H,
-        }
-        tries.append({"stage": "crop", "confidence": c.get("confidence"), "box": full})
-        if float(c.get("confidence", 0)) > float(best.get("confidence", 0)):
-            best = {"box": full, "confidence": c.get("confidence")}
-        again = jev.box(frame, target)
-        tries.append({"stage": "full2", "confidence": again.get("confidence")})
-        if float(again.get("confidence", 0)) > float(best.get("confidence", 0)):
-            best = again
+        if x1 - x0 < 48 or y1 - y0 < 48:  # too small for the grounding model -> grow to 48px min
+            cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+            x0, x1 = max(0, cx - 24), min(W, cx + 24)
+            y0, y1 = max(0, cy - 24), min(H, cy + 24)
+        if x1 - x0 >= 2 and y1 - y0 >= 2:
+            try:
+                crop = img.crop((x0, y0, x1, y1))
+                crop = crop.resize((max(1, (x1 - x0) * 2), max(1, (y1 - y0) * 2)))
+                buf = BytesIO()
+                crop.save(buf, "PNG")
+                c = jev.box(buf.getvalue(), target)
+            except Exception:  # noqa: BLE001
+                c = None
+            if c and c.get("box"):
+                cb = c["box"]
+                full = {
+                    "left": (x0 + cb["left"] * (x1 - x0)) / W,
+                    "right": (x0 + cb["right"] * (x1 - x0)) / W,
+                    "top": (y0 + cb["top"] * (y1 - y0)) / H,
+                    "bottom": (y0 + cb["bottom"] * (y1 - y0)) / H,
+                }
+                tries.append({"stage": "crop", "confidence": c.get("confidence"), "box": full})
+                if float(c.get("confidence", 0)) > float(best.get("confidence", 0)):
+                    best = {"box": full, "confidence": c.get("confidence")}
+        try:
+            again = jev.box(frame, target)
+        except Exception:  # noqa: BLE001
+            again = None
+        if again and again.get("box"):
+            tries.append({"stage": "full2", "confidence": again.get("confidence")})
+            if float(again.get("confidence", 0)) > float(best.get("confidence", 0)):
+                best = again
 
     if float(best.get("confidence", 0)) < accept_conf and planner is not None and hasattr(planner, "locate"):
         loc = planner.locate(frame, target)
@@ -178,8 +198,9 @@ def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
                                         "tries": tries, "source": "deepseek",
                                         "x": round(loc["x"]), "y": round(loc["y"])}
 
-    x, y = _center(best["box"], desk.width, desk.height)
-    return x, y, {"target": target, "box": best["box"], "confidence": best.get("confidence"),
+    box = best.get("box") or {"left": 0.4, "right": 0.6, "top": 0.45, "bottom": 0.55}
+    x, y = _center(box, desk.width, desk.height)
+    return x, y, {"target": target, "box": box, "confidence": best.get("confidence"),
                   "x": round(x), "y": round(y), "tries": tries}
 
 
@@ -485,6 +506,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             pending.clear()  # state changed less than expected -> re-plan from a fresh frame
             _drain_stream()
         effect_p = None
+        outcome_effect_override = False
         if verify and verify_effect and kind in ("click", "type", "press", "scroll"):
             try:
                 after_jev = shrink_png(after, jev_scale)
@@ -498,12 +520,20 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                     _drain_stream()
                 else:
                     verify_fail_streak = 0
+                # tiny UI changes (radio/checkbox dots) can be below the pixel-diff threshold:
+                # if the effect check is confident, treat the action as effective.
+                if not changed and effect_p >= 0.2:
+                    changed = True
+                    no_change_streak = 0
+                    outcome_effect_override = True
         after_path = _save(shots, f"step-{step:02d}-after.png", after, privacy)
         latency_ms = int((time.time() - t0) * 1000)
         outcome = {"changed": changed, "wait_s": round(waited, 2),
                    "no_change_streak": no_change_streak, "latency_ms": latency_ms}
         if effect_p is not None:
             outcome["effect_p"] = effect_p
+        if outcome_effect_override:
+            outcome["changed_by_effect"] = True
         if rc_res is not None:
             outcome["run_code"] = rc_res
         if risk is not None:

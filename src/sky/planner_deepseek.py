@@ -21,6 +21,21 @@ def _session() -> requests.Session:
     s.mount("http://", HTTPAdapter(max_retries=retry))
     return s
 
+def _first_json(text: str):
+    """Extract the first complete JSON object from model text (tolerates extra/trailing objects)."""
+    dec = json.JSONDecoder()
+    i = 0
+    while True:
+        j = text.find("{", i)
+        if j < 0:
+            return None
+        try:
+            obj, _ = dec.raw_decode(text, j)
+            return obj
+        except json.JSONDecodeError:
+            i = j + 1
+
+
 SYSTEM = """You are the planner of a computer-use agent controlling a Linux desktop browser.
 You only see a screenshot of the whole 1366x800 screen and the task. You cannot read the DOM or run scripts.
 SOCIAL SITES / MULTI-BROWSER: act only through the visible UI.
@@ -84,7 +99,7 @@ class DeepSeekPlanner:
         media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
         body = {
             "model": self.model,
-            "max_tokens": 1200,
+            "max_tokens": 4096,
             "system": SYSTEM,
             "messages": [{
                 "role": "user",
@@ -127,10 +142,10 @@ class DeepSeekPlanner:
                   + plans_txt
                   + "\nReturn the next JSON action only.")
         text = self._chat(frame, prompt)
-        m = re.search(r"\{.*\}", text, re.S)
-        if not m:
-            raise ValueError("no JSON in planner reply: " + text[:200])
-        return json.loads(m.group(0))
+        obj = _first_json(text)
+        if not isinstance(obj, dict):
+            raise ValueError("no JSON object in planner reply: " + text[:200])
+        return obj
 
     def plan_batch(self, goal: str, frame: bytes, history: list, n: int = 3,
                    recent_plans: list | None = None) -> list[dict]:
@@ -149,12 +164,8 @@ class DeepSeekPlanner:
                   + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False)
                   + plans_txt)
         text = self._chat(frame, prompt)
-        m = re.search(r"\{.*\}", text, re.S)
-        if not m:
-            return []
-        try:
-            d = json.loads(m.group(0))
-        except json.JSONDecodeError:
+        d = _first_json(text)
+        if not isinstance(d, dict):
             return []
         steps = d.get("steps") if isinstance(d, dict) else None
         if not isinstance(steps, list):
@@ -182,7 +193,7 @@ class DeepSeekPlanner:
         media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
         body = {
             "model": self.model,
-            "max_tokens": 1200,
+            "max_tokens": 4096,
             "system": SYSTEM,
             "stream": True,
             "messages": [{
@@ -254,11 +265,10 @@ class DeepSeekPlanner:
         text = ("Return ONLY JSON {\"x\":<int>,\"y\":<int>} giving the centre of: " + target +
                 " in this screenshot of a 1366x800 screen (coordinates in screen pixels).")
         raw = self._chat(frame, text)
-        m = re.search(r"\{.*\}", raw, re.S)
-        if not m:
+        d = _first_json(raw)
+        if not isinstance(d, dict):
             return None
         try:
-            d = json.loads(m.group(0))
             return {"x": float(d["x"]), "y": float(d["y"])}
         except Exception:  # noqa: BLE001
             return None

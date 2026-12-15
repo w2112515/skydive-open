@@ -542,3 +542,19 @@ titles: ['Swag Labs - Chromium']
 
 最终截图确认 URL 为 `saucedemo.com/inventory.html`，页面显示 Products 列表（Sauce Labs Backpack 等）。
 整个过程：DeepSeek 一次 `run_code` 完成 点击用户名→输入→点击密码→输入→点击 Login，然后 done。
+
+## 真实站点测试 3：VLESS 出口 + 注册（Automation Exercise）
+
+- 出口：本地 Xray 客户端（VLESS+Reality）监听 `socks5://127.0.0.1:10808`；Chrome `--proxy-server=socks5://...` 实测
+  api.ipify.org 显示 `23.236.77.236`（curl 与浏览器一致）。
+- 站点：https://automationexercise.com/ （公开的自动化练习站，可注册）。
+- 任务：新用户注册（Signup → Account Information 全表 → Create Account）。
+- 结果：**done，30 步，130.5s**，DeepSeek 16 次 / JEV 53 次；最终 URL `/account_created`，页面 “Account CREATED!”（截图确认）。
+  账号：`skydive.tester.978450@mailinator.com`（测试用邮箱）。
+- 过程中修掉的 bug：
+  1. `planner` 解析：多个 JSON 对象/尾随文本导致 `JSONDecodeError` → 改为 `raw_decode` 取第一个完整对象；
+  2. `max_tokens=1200` 被 thinking 吃光导致空文本 → 提到 4096；
+  3. `_ground` 裁剪小框导致 JEV 400 → 校验/放大裁剪框并加异常兜底；
+  4. 点击输入框/单选按钮的视觉变化小于像素阈值、误判 no-change → 用 JEV `effect_p >= 0.2` 作为有效覆盖；
+  5. 状态闸门把普通登录页判为 captcha → 增加 `login_form`。
+- 风险闸门在 Create Account 处触发（reviewed=1），经 `risk_review` 批准后继续 —— 人工审阅流程工作正常。
