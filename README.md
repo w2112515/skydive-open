@@ -647,3 +647,16 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
 | long5 | + blocked_confidence 0.9 | **done 37 步 / 233.8s / DS 28 / JEV 48**，5 个 checkpoint 里 4 个通过（0.93/0.93/0.81/0.99），第 5 个 0.2 拒绝但随后 done Noul 0.95 通过 |
 
 对比最初无任何优化的同类任务：43 步 / 414.5s / DS 29 / JEV 63。**现在 37 步 / 234s / DS 28 / JEV 48** —— 步数、时间、JEV 都有下降（不同 profile/网站状态，仍有一定误差）。
+
+## P18：让 JEV 并行判断“要不要任务单”，DeepSeek high-effort 设计（含实验记录）
+
+- `monitor_sheet=True, monitor_interval=3`：与规划并行起一个 JEV Choice 线程，判断当前任务是否需要 checkpoint 单
+  （输入 goal + 当前截图；`needs_sheet` / `no_sheet`）；达到置信度 ≥0.6 后，用 **effort=high** 调
+  `plan_sheet()` 生成粗粒度 checkpoint（`plan_sheet(..., high_effort=True)` 走 `_chat(effort="high")`），再注入后续规划。
+- `plan_sheet` 支持 `done_context`（最近 10 步动作摘要），避免把已完成的事再列成 checkpoint。
+- 修复：JEV effect Noul 对成功动作也给 0.02–0.1，导致 verify_fail_streak 误 block → **effect_p 仅作信息**，
+  保留“小幅 UI 变化 changed=false 但 effect_p≥0.2 时覆盖为有效”的规则；失败判定回归只看 no_change_streak。
+- 实测（同一长任务，见 `docs/EXPERIMENTS.md` 全表，含 3 次失败）：
+  - 两次 monitor 试验：第一次因 effect_p 误 block（第 4 步，52.1s）；修复后 **done 27 步 / 77.5s / DS 12 / JEV 48**，
+    JEV 判定需要 sheet 后 high-effort 生成 4 个 checkpoint（Open Products 搜索 / 加购 / 打开 Cart / Proceed to Checkout）。
+- 全部实验（A–G）连同失败原因、caveats 记在 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)。

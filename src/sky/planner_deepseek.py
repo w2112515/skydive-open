@@ -115,7 +115,7 @@ class DeepSeekPlanner:
             pass
         return None
 
-    def _chat(self, frame: bytes, text: str) -> str:
+    def _chat(self, frame: bytes, text: str, effort: str | None = None) -> str:
         media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
         body = {
             "model": self.model,
@@ -130,7 +130,7 @@ class DeepSeekPlanner:
                 ],
             }],
         }
-        effort = (self.reasoning_effort or "").lower()
+        effort = (effort or self.reasoning_effort or "").lower()
         if effort in ("off", "none", "disabled"):
             body["thinking"] = {"type": "disabled"}
         elif effort in ("low", "high", "max"):
@@ -283,7 +283,8 @@ class DeepSeekPlanner:
                     self.usage["calls"] += 1
                     yield a
 
-    def plan_sheet(self, goal: str, frame: bytes, done_context: str = "") -> dict | None:
+    def plan_sheet(self, goal: str, frame: bytes, done_context: str = "",
+                   high_effort: bool = False) -> dict | None:
         """Create the persistent task sheet (2-5 coarse checkpoints) from goal + screenshot (+ what is done)."""
         prompt = ("You are setting up a persistent TASK SHEET for this desktop task.\nFINAL GOAL: " + goal
                   + ("\nALREADY DONE (from the action history; do NOT list these as checkpoints): " + done_context
@@ -292,7 +293,7 @@ class DeepSeekPlanner:
                     "must group several UI actions and be verifiable from one screenshot - never one checkpoint per "
                     "click or per field. Return ONLY JSON: {\"checkpoints\":[{\"title\":\"...\",\"done_when\":\"...\"}, ...]}"
                     " with at most 5 checkpoints and no extra text.")
-        text = self._chat(frame, prompt)
+        text = self._chat(frame, prompt, effort="high" if high_effort else None)
         d = _first_json(text)
         if not isinstance(d, dict):
             return None

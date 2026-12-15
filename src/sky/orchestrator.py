@@ -254,7 +254,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              verify_threshold: float = 0.1, verify_fail_limit: int = 3,
              parallel_state: bool = False, stream_plan: bool = False,
              dry_run: bool = False, review_all: bool = False, use_sheet: bool = False,
-             auto_sheet: bool = True, auto_sheet_after: int = 8) -> tuple[list, str]:
+             auto_sheet: bool = True, auto_sheet_after: int = 8,
+             monitor_sheet: bool = False, monitor_interval: int = 3) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -346,6 +347,28 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
         jev_frame = shrink_png(frame, jev_scale) if verify else frame
 
+        # parallel JEV monitor: does this task need a checkpoint sheet?
+        monitor_thread = None
+        monitor_box: dict = {}
+        if (verify and jev is not None and monitor_sheet and sheet is None
+                and step % monitor_interval == 0):
+            import threading as _threading
+
+            def _do_monitor(fr=jev_frame, g=goal):
+                try:
+                    q = {"needs_sheet": {
+                        "type": "choice",
+                        "instructions": "Task: " + g + " -- does this task need a checkpoint plan (task sheet)?",
+                        "criteria": {"needs_sheet": "long multi-step task with many fields/pages, or the agent is going in circles",
+                                     "no_sheet": "short/simple task, or the task is almost finished"}}}
+                    a = jev.ask(fr, q).get("answers", {}).get("needs_sheet")
+                    monitor_box["v"] = a
+                except Exception:  # noqa: BLE001
+                    monitor_box["v"] = None
+
+            monitor_thread = _threading.Thread(target=_do_monitor, daemon=True)
+            monitor_thread.start()
+
         # lazy task-sheet activation: only for tasks that actually run long (no cost for short ones)
         if (not sheet and auto_sheet and not sheet_attempted and verify
                 and step >= auto_sheet_after and store is not None and task_id is not None
@@ -423,6 +446,25 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 except Exception:  # noqa: BLE001
                     pass
                 recent_plans = (recent_plans + [{"steps": acts}])[-3:]
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=15)
+            ans = monitor_box.get("v") or {}
+            if (ans.get("choice") == "needs_sheet"
+                    and float(ans.get("confidence", 0)) >= 0.6
+                    and store is not None and task_id is not None
+                    and hasattr(planner, "plan_sheet")):
+                try:
+                    done_ctx = "; ".join(
+                        f"{e.get('action', {}).get('type')} {(e.get('action', {}).get('target') or e.get('action', {}).get('text') or '')[:50]}"
+                        for e in history[-10:] if e.get("action", {}).get("type"))
+                    cps = planner.plan_sheet(goal, to_jpeg(frame, planner_jpeg_quality), done_ctx,
+                                             high_effort=True)
+                    if cps and cps.get("checkpoints"):
+                        sheet = new_sheet(goal, cps["checkpoints"])
+                        store.set_sheet(task_id, sheet)
+                except Exception:  # noqa: BLE001
+                    pass
+
         kind = act.get("type")
         entry = {"step": step, "action": act}
 
@@ -593,12 +635,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             except Exception:  # noqa: BLE001
                 effect_p = None
             if effect_p is not None:
-                if effect_p < verify_threshold:
-                    verify_fail_streak += 1
-                    pending.clear()
-                    _drain_stream()
-                else:
-                    verify_fail_streak = 0
+                verify_fail_streak = 0  # effect_p is informational only (JEV Noul gives low scores on success too)
                 # tiny UI changes (radio/checkbox dots) can be below the pixel-diff threshold:
                 # if the effect check is confident, treat the action as effective.
                 if not changed and effect_p >= 0.2:

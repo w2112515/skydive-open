@@ -1,0 +1,26 @@
+# 长任务实验记录（如实，含失败）
+
+任务（同一套）：automationexercise.com 登录 → Products 搜索 "Blue Top" → 加购 → Cart → Checkout；
+经本地 VLESS socks5（`23.236.77.236`，数据中心 IP，非住宅）；账号 `skydive.tester.978450@mailinator.com`。
+每行都是**单次**运行，不构成统计显著对比；profile 是否带登录态、网站弹窗/加载快慢都会影响结果。
+
+| # | 配置 | 结果 | 说明 |
+|---|---|---|---|
+| A | 无任务单，profile live-autoex | **done** 43 步 / 414.5s / DS 29 / JEV 63 | P16 之前的长任务基线；中途登录（未登录） |
+| B | auto sheet（第 8 步触发），profile 已保存登录态 | **done** 28 步 / 107.9s / DS 17 / JEV 50 | 5 个 checkpoint 全过；与 A 非同一登录条件 |
+| C | auto sheet，新 profile（需登录） | **fail** 45 步 max_steps / 257.2s | sheet 里出现“Close overlay and log in”这类已完成项；被拒 8 次后模型 logout/login 死循环 |
+| D | C + done_context + 不 logout 规则 + 拒绝提示 | **fail** 第 9 步 blocked / 44.5s | 状态闸门把画面判成 captcha_or_login 0.84（误判）；`blocked_confidence` 0.7→0.9 |
+| E | D + blocked_confidence 0.9 | **done** 37 步 / 233.8s / DS 28 / JEV 48 | 5 个 checkpoint：0.93/0.93/0.81/0.99 过，第 5 个 0.2 拒绝，最后 done Noul 0.95 通过 |
+| F | 新：JEV 并行判定“是否需要 checkpoint 单” + DeepSeek **effort=high** 设计 sheet；effect_p 仍参与 blocked | **fail** 第 4 步 blocked / 52.1s | effect_p 连续 3 次低（0.03/0.06/0.03）触发 verify_fail_streak；实际动作成功 → 改为 effect_p 仅作信息、不再 blocked |
+| G | F + effect_p 不再 blocked，其余同 F | **done** 27 步 / 77.5s / DS 12 / JEV 48 | JEV 判定需要 sheet，high-effort 生成 4 个 checkpoint；0.86/0.95/0.97 过，第 4 个 0.22 拒绝，done Noul 0.96 |
+
+## 结论与 caveats
+
+- 最好一次是 G（27 步 / 77.5s），但每轮只有一个样本，且 B 用已登录 profile、A 中途才登录，**不能把差异全归因于机制**。
+- 已确认的健壮性修复（这些有直接证据）：
+  - 状态闸门普通登录页误判 → `login_form` 类别 + `blocked_confidence=0.9`
+  - checkpoint 清单里的已完成项 → `done_context`（最近动作历史传给 `plan_sheet`）
+  - checkpoint 被拒后模型 logout 循环 → 不 logout 规则 + 拒绝提示
+  - JEV effect Noul 对成功动作也给 0.02–0.1 → 不再用它触发 blocked（仅作信息 + 小幅 UI 变化覆盖）
+  - wait 动作画面不变 → 不再清空 pending、不调 JEV
+- 仍未根治：模型绕路/重复点击、checkpoint 判分噪声（0.22–0.5 区间）、网站慢加载导致 wait_for_change 等到 8s。
