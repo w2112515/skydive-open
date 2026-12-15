@@ -480,7 +480,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                                               + str(cur.get("title", "")))), 3)
                 except Exception:  # noqa: BLE001
                     pc = None
-                if pc is not None and pc < 0.5:
+                if pc is not None and pc < 0.25:
                     ok = False
             if not ok:
                 focus_hint = (f"Checkpoint {cid} was REJECTED by the verifier (score {pc}). Do not log out or restart; "
@@ -670,6 +670,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         if repeat_count >= 1:
             focus_hint = ("You repeated the same action with no progress - do NOT repeat it; change approach "
                           "or target, and re-read the TASK SHEET.")
+            pending.clear()
         elif progressed:
             focus_hint = ""
         history.append(entry)

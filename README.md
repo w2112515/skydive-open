@@ -712,3 +712,11 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
 ## P23：完整复盘与后续计划
 
 见 [docs/REVIEW.md](docs/REVIEW.md)：代码模块盘点、A–K/G2 全部实验（含失败与 caveats）、行业最佳实践对照（Anthropic Building Effective Agents、GUI agent 可靠性综述、评估纪律）、以及 P0–P3 后续计划与实验模板。
+
+## P24：按 REVIEW 的 P0/P1 优化 + I vs G 交替基准（n=3）
+
+- P1 两处：checkpoint 被拒阈值 0.5→**0.25**（只有 JEV 强反对才拒绝）；同一动作重复无进展时 **清空 pending 强制换策略**。
+- P0：新增 `scripts/bench_long.py`（固定任务、每次新 profile、输出 JSONL）；本轮 `--runs 3 --configs I,G` 交替跑，
+  结果写入 `docs/bench-results.jsonl`。
+- 结果：I 成功 2/3（中位 279.8s / 41 步 / DS30 / JEV52）；G 成功 2/3（中位 **115.5s / 28 步 / DS20** / JEV58）。
+  **G 本轮中位指标更好**；两配置都创建了任务单。n=3 且网站负载不可控，仅作倾向性证据。
