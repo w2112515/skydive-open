@@ -13,9 +13,9 @@ sys.path.insert(0, str(ROOT / "src"))
 from sky.agent_desktop import run_desktop_agent  # noqa: E402
 from sky.desktop import Desktop  # noqa: E402
 
-# 输入框 / Submit 中心(1366x800 桌面,Chrome for Testing 布局)
-INPUT_XY = (460, 474)
-SUBMIT_XY = (300, 574)
+# 输入框 / Submit 中心(1366x800 桌面,Debian/Kali Chromium 布局)
+INPUT_XY = (460, 419)
+SUBMIT_XY = (300, 516)
 
 
 def main(name: str) -> int:

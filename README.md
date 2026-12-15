@@ -264,3 +264,20 @@ window title（`EVAL:FORM_OK` 等，经 X11 `_NET_WM_NAME` 读取），不依赖
 - JEV 输入图片缩到 0.75（1024×600）：同一张图输入 token 3147 → 1956（约 −38%），坐标结果不变（451,476 / 307,572）。
 - DeepSeek planner 输入用 JPEG q80（自动识别 media type）；planner 只看语义目标，不依赖 PNG。
 - `Profile.speed` 控制人化输入速度（默认 1.0）。
+
+## P2：真 Chromium / 代理出口校验 / 站点限速 / worker 容器
+
+- **真 Chromium**：Kali 源装 `chromium 156.0.8078.129`；`find_browser()` 优先系统 `google-chrome` /
+  `google-chrome-stable` / `chromium` / `chromium-browser`，Chrome for Testing 只做兜底。
+  界面不再有 "Chrome for Testing" 提示条；eval 复跑 **3/3**（form 12.6s / 4 步 / conf 0.89；
+  nav 8.2s / 2 步 / conf 0.95；login_wall 4.3s blocked）。离线脚本的坐标常量已按 Chromium 布局更新。
+- **代理出口校验**：`src/sky/egress.py` 的 `check_egress(proxy)` / `summarize_egress(...)`
+  （ip / country / city / timezone / isp / as + timezone 不一致 warning）；CLI：
+  `python3 scripts/check_egress.py --proxy http://user:pass@host:port --timezone Asia/Shanghai`。
+  无代理实测返回 160.202.133.144（NL / Europe/Amsterdam）；stub 上游代理实测返回 203.0.113.9 / Asia/Shanghai，
+  时区不匹配会给出 warning。
+- **站点级限速**：`tasks.site` 列 + `site_state.last_finished`；`scheduler.run_queue(..., max_per_site=1, site_cooldown=1.5)`
+  在 `claim_next` 里跳过已达并发上限或冷却中的站点。3 个同站任务实测串行（23.5s 总耗时，assignment 时间不重叠）。
+  单测：`tests/test_site_limits.py`。
+- **worker 容器**：`Dockerfile`（python:3.12-slim + chromium + xvfb + fonts-noto-cjk）只带 worker 运行时
+  （requirements-worker.txt：pillow / mss / python-xlib / requests，不需要 playwright）；scheduler 留在外部按容器派活。

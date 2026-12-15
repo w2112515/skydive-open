@@ -17,8 +17,13 @@ CREATE TABLE IF NOT EXISTS tasks (
   planner TEXT NOT NULL DEFAULT 'auto',
   status TEXT NOT NULL DEFAULT 'queued',   -- queued | running | done | failed | blocked
   report TEXT,
+  site TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS site_state (
+  site TEXT PRIMARY KEY,
+  last_finished REAL
 );
 CREATE TABLE IF NOT EXISTS steps (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,26 +64,50 @@ class TaskStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(tasks)")]
+        if "site" not in cols:
+            self.conn.execute("ALTER TABLE tasks ADD COLUMN site TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     # -- writes -------------------------------------------------------------
-    def enqueue(self, goal: str, profile: str, planner: str = "auto") -> int:
+    def enqueue(self, goal: str, profile: str, planner: str = "auto", site: str = "") -> int:
         now = _now()
         cur = self.conn.execute(
-            "INSERT INTO tasks(goal, profile, planner, status, created_at, updated_at) VALUES (?,?,?,'queued',?,?)",
-            (goal, profile, planner, now, now),
+            "INSERT INTO tasks(goal, profile, planner, status, site, created_at, updated_at)"
+            " VALUES (?,?,?,'queued',?,?,?)",
+            (goal, profile, planner, site, now, now),
         )
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def claim_next(self, worker: str) -> dict | None:
-        """Atomically hand out the next queued task with a new Assignment."""
+    def claim_next(self, worker: str, *, max_per_site: int | None = None,
+                   site_cooldown: float = 0.0) -> dict | None:
+        """Atomically hand out the next queued task that respects per-site limits."""
         self.conn.isolation_level = None
         try:
             self.conn.execute("BEGIN IMMEDIATE")
-            row = self.conn.execute(
-                "SELECT * FROM tasks WHERE status='queued' ORDER BY id LIMIT 1"
-            ).fetchone()
+            rows = self.conn.execute(
+                "SELECT * FROM tasks WHERE status='queued' ORDER BY id"
+            ).fetchall()
+            row = None
+            now_ts = time.time()
+            for cand in rows:
+                site = cand["site"] or ""
+                if site:
+                    if max_per_site is not None:
+                        running = self.conn.execute(
+                            "SELECT COUNT(*) FROM tasks WHERE site=? AND status='running'", (site,)
+                        ).fetchone()[0]
+                        if running >= max_per_site:
+                            continue
+                    if site_cooldown > 0:
+                        st = self.conn.execute(
+                            "SELECT last_finished FROM site_state WHERE site=?", (site,)
+                        ).fetchone()
+                        if st is not None and st[0] and now_ts - st[0] < site_cooldown:
+                            continue
+                row = cand
+                break
             if row is None:
                 self.conn.execute("ROLLBACK")
                 return None
@@ -120,6 +149,13 @@ class TaskStore:
             self.conn.execute(
                 "UPDATE assignments SET status='ended', ended_at=?, report=? WHERE task_id=? AND status='running'",
                 (now, report, task_id),
+            )
+        row = self.conn.execute("SELECT site FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row and row["site"]:
+            self.conn.execute(
+                "INSERT INTO site_state(site, last_finished) VALUES(?, ?)"
+                " ON CONFLICT(site) DO UPDATE SET last_finished=excluded.last_finished",
+                (row["site"], time.time()),
             )
         self.conn.commit()
 

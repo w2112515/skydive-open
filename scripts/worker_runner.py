@@ -17,8 +17,8 @@ from sky.orchestrator import run_task  # noqa: E402
 from sky.profiles import ProfileStore  # noqa: E402
 from sky.tasks import TaskStore  # noqa: E402
 
-INPUT_XY = (460, 474)
-SUBMIT_XY = (300, 574)
+INPUT_XY = (460, 419)
+SUBMIT_XY = (300, 516)
 
 
 class ScriptedPlanner:

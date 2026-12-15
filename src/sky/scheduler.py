@@ -19,7 +19,8 @@ DEFAULT_WORKER = ROOT / "scripts" / "worker_runner.py"
 
 def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None = None,
               worker_script: str | Path | None = None, stale_after: float = 600.0,
-              poll: float = 0.5, env: dict | None = None, verbose: bool = True) -> dict:
+              poll: float = 0.5, env: dict | None = None, verbose: bool = True,
+              max_per_site: int | None = 1, site_cooldown: float = 0.0) -> dict:
     store = TaskStore(db_path)
     requeued = store.requeue_stale(stale_after)
     if planner:
@@ -32,7 +33,8 @@ def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None 
     while True:
         while len(procs) < max_workers:
             seq += 1
-            task = store.claim_next(f"worker-{os.getpid()}-{seq}")
+            task = store.claim_next(f"worker-{os.getpid()}-{seq}",
+                                    max_per_site=max_per_site, site_cooldown=site_cooldown)
             if task is None:
                 break
             cmd = [sys.executable, str(worker_script), "--db", str(db_path), "--task-id", str(task["id"]),

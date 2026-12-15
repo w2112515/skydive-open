@@ -15,15 +15,15 @@ from sky.desktop import Desktop  # noqa: E402
 SHOTS = ROOT / ".screenshots"
 SHOTS.mkdir(exist_ok=True)
 
-# 布局见 demo_page.html:输入框中心约 (460, 474),按钮中心约 (300, 574)(1366x800 桌面)
+# 布局见 demo_page.html:输入框中心约 (460, 419),按钮中心约 (300, 516)(1366x800 桌面, Chromium)
 def scripted_planner(goal: str, frame: bytes, history: list) -> dict:
     n = len(history)
     if n == 0:
-        return {"type": "click", "x": 460, "y": 474}
+        return {"type": "click", "x": 460, "y": 419}
     if n == 1:
         return {"type": "type", "text": "Ada Lovelace"}
     if n == 2:
-        return {"type": "click", "x": 300, "y": 574}
+        return {"type": "click", "x": 300, "y": 516}
     if n == 3:
         return {"type": "wait", "ms": 300}
     return {"type": "done"}
