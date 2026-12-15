@@ -289,6 +289,7 @@ class Desktop:
             f"--user-data-dir={user_data_dir}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-dev-shm-usage",
             f"--window-size={self.width},{self.height}",
             "--window-position=0,0",
             f"--lang={locale or 'en-US'}",

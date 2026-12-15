@@ -7,8 +7,19 @@ import os
 import re
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 API = "https://api.deepseek.com/anthropic/v1/messages"
+
+
+def _session() -> requests.Session:
+    s = requests.Session()
+    retry = Retry(total=3, backoff_factor=0.5, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods=("POST", "GET"))
+    s.mount("https://", HTTPAdapter(max_retries=retry))
+    s.mount("http://", HTTPAdapter(max_retries=retry))
+    return s
 
 SYSTEM = """You are the planner of a computer-use agent controlling a Linux desktop browser.
 You only see a screenshot of the whole 1366x800 screen and the task. You cannot read the DOM or run scripts.
@@ -43,6 +54,7 @@ class DeepSeekPlanner:
         # DeepSeek Messages: thinking enabled by default (server default effort). "off" disables thinking;
         # "low" | "high" | "max" map to output_config.effort. None = server default.
         self.reasoning_effort = reasoning_effort or os.environ.get("SKY_DEEPSEEK_EFFORT")
+        self.session = _session()
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "calls": 0}
 
     @staticmethod
@@ -62,6 +74,7 @@ class DeepSeekPlanner:
         body = {
             "model": self.model,
             "max_tokens": 1200,
+            "system": SYSTEM,
             "messages": [{
                 "role": "user",
                 "content": [
@@ -77,7 +90,7 @@ class DeepSeekPlanner:
         elif effort in ("low", "high", "max"):
             body["thinking"] = {"type": "enabled"}
             body["output_config"] = {"effort": effort}
-        r = requests.post(
+        r = self.session.post(
             API,
             headers={"content-type": "application/json", "x-api-key": self.api_key,
                      "anthropic-version": "2023-06-01"},
@@ -98,8 +111,7 @@ class DeepSeekPlanner:
         if recent_plans:
             plans_txt = ("\nREcent PLANS (oldest -> newest; historical, may be stale - if the current screen "
                          "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
-        prompt = (SYSTEM
-                  + "\nTASK: " + goal
+        prompt = ("TASK: " + goal
                   + "\nHISTORY (actions already taken): " + json.dumps(recent, ensure_ascii=False)
                   + plans_txt
                   + "\nReturn the next JSON action only.")
@@ -117,8 +129,7 @@ class DeepSeekPlanner:
         if recent_plans:
             plans_txt = ("\nRECENT PLANS (oldest -> newest; historical, may be stale - if the current screen "
                          "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
-        prompt = (SYSTEM
-                  + "\nInstead of ONE action, return ONE JSON object: {\"steps\": [<action>, ...]} with at most "
+        prompt = ("Instead of ONE action, return ONE JSON object: {\"steps\": [<action>, ...]} with at most "
                   + str(n) + " actions in the order you would perform them."
                   + "\nThe first action must be based on what you see now. Later actions may assume the previous ones "
                     "worked as expected; if an action depends on seeing an unknown result, stop the list there."

@@ -5,8 +5,19 @@ import json
 import os
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 API = "https://api.typesafe.ai/v1/systemone"
+
+
+def _session() -> requests.Session:
+    s = requests.Session()
+    retry = Retry(total=3, backoff_factor=0.5, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods=("POST", "GET"))
+    s.mount("https://", HTTPAdapter(max_retries=retry))
+    s.mount("http://", HTTPAdapter(max_retries=retry))
+    return s
 
 
 class Jev:
@@ -16,6 +27,7 @@ class Jev:
             raise RuntimeError("TYPESAFE_API_KEY not set")
         self.model = model
         self.timeout = timeout
+        self.session = _session()
         self.usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
 
     def ask(self, image: bytes, questions: dict, *, part: str = "frame") -> dict:
@@ -25,7 +37,7 @@ class Jev:
             "assets": {"frame-1": {"type": "image", "part": part}},
             "questions": questions,
         }
-        r = requests.post(
+        r = self.session.post(
             API,
             headers={
                 "Authorization": f"Bearer {self.api_key}",

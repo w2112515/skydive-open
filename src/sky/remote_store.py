@@ -54,8 +54,10 @@ class RemoteStore:
         self._call("POST", "/api/event", {"type": type_, "detail": detail})
 
     def count_steps_day(self, profile: str) -> int:
-        # coordinator returns the remaining budget in the claim payload; this is a best-effort fallback
-        try:
-            return 0
-        except Exception:  # noqa: BLE001
-            return 0
+        from urllib.parse import quote
+        data = self._call("GET", "/api/steps_day?profile=" + quote(profile))
+        return int((data or {}).get("count", 0))
+
+    def list_steps(self, task_id: int) -> list[dict]:
+        data = self._call("GET", f"/api/steps?task_id={int(task_id)}")
+        return list((data or {}).get("steps", []))

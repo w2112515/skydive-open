@@ -6,6 +6,7 @@ Per step: latest frame -> (batched plan) -> ONE merged JEV request (state + risk
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from io import BytesIO
 from pathlib import Path
@@ -21,6 +22,25 @@ STATE_CRITERIA = {
     "captcha_or_login": "a CAPTCHA, human verification, login wall, or two-factor prompt",
     "error": "an error page, access denied page, or browser crash/error",
 }
+
+
+def history_from_steps(steps: list[dict], limit: int = 8) -> list[dict]:
+    """Rebuild planner history from persisted steps (used when a task resumes after a requeue)."""
+    out: list[dict] = []
+    for st in steps[-limit:]:
+        try:
+            action = st.get("action")
+            if isinstance(action, str):
+                action = json.loads(action)
+            outcome = st.get("outcome")
+            if isinstance(outcome, str) and outcome:
+                outcome = json.loads(outcome)
+            else:
+                outcome = outcome or {}
+        except (ValueError, TypeError):
+            continue
+        out.append({"step": st.get("step_no"), "action": action, "outcome": outcome, "resumed": True})
+    return out
 
 
 def _center(box: dict, w: int, h: int) -> tuple[float, float]:
@@ -157,8 +177,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
              risk_gate: bool = True, risk_threshold: float = 0.7,
              should_stop=None, plan_batch: int = 1, privacy: str = "full",
-             risk_review=None) -> tuple[list, str]:
-    history: list = []
+             risk_review=None, initial_history: list | None = None) -> tuple[list, str]:
+    history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
     premature_done = 0

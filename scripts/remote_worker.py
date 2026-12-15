@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sky.desktop import Desktop  # noqa: E402
-from sky.orchestrator import run_task  # noqa: E402
+from sky.orchestrator import history_from_steps, run_task  # noqa: E402
 from sky.profiles import Profile, ProfileStore  # noqa: E402
 from sky.remote_store import RemoteStore  # noqa: E402
 
@@ -100,6 +100,11 @@ def process(claim: dict, store: RemoteStore) -> None:
             return False
 
         shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
+        try:
+            prior = store.list_steps(task["id"]) if hasattr(store, "list_steps") else []
+        except Exception:  # noqa: BLE001
+            prior = []
+        initial_history = history_from_steps(prior[-8:])
         usage = None
         if mode == "auto":
             from sky.jev import Jev
@@ -109,13 +114,13 @@ def process(claim: dict, store: RemoteStore) -> None:
             history, status = run_task(desk, planner, jev, task["goal"], max_steps=max_steps,
                                        shots=shots, store=store, task_id=task["id"], assignment_id=aid,
                                        should_stop=should_stop, privacy=profile.privacy_mode,
-                                       risk_review=risk_review)
+                                       risk_review=risk_review, initial_history=initial_history)
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:
             history, status = run_task(desk, ScriptedPlanner(profile.name), None, task["goal"],
                                        max_steps=max_steps, shots=shots, store=store, task_id=task["id"],
                                        assignment_id=aid, verify=False, should_stop=should_stop,
-                                       privacy=profile.privacy_mode)
+                                       privacy=profile.privacy_mode, initial_history=initial_history)
 
         final = {"done": "done", "blocked": "blocked"}.get(status, "failed")
         store.finish(task["id"], final,

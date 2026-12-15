@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sky.desktop import Desktop  # noqa: E402
-from sky.orchestrator import run_task  # noqa: E402
+from sky.orchestrator import history_from_steps, run_task  # noqa: E402
 from sky.policy import Policy  # noqa: E402
 from sky.profiles import ProfileStore  # noqa: E402
 from sky.tasks import TaskStore  # noqa: E402
@@ -128,6 +128,11 @@ def main() -> int:
             budget_steps = remaining
 
         shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
+        try:
+            prior = store.list_steps(task["id"]) if hasattr(store, "list_steps") else []
+        except Exception:  # noqa: BLE001
+            prior = []
+        initial_history = history_from_steps(prior[-8:])
         planner_mode = (task.get("planner") or "auto").lower()
         usage = None
         if planner_mode == "auto":
@@ -140,6 +145,7 @@ def main() -> int:
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
                 should_stop=should_stop, plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
                 privacy=profile.privacy_mode, risk_review=risk_review,
+                initial_history=initial_history,
             )
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:
@@ -148,6 +154,7 @@ def main() -> int:
                 max_steps=min(8, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
                 verify=False, should_stop=should_stop, privacy=profile.privacy_mode,
+                initial_history=initial_history,
             )
 
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")

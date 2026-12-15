@@ -413,3 +413,17 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
 | login_wall | blocked | 1 | 5.5s | — |
 
 （总耗时含约 4s 浏览器启动；任务段 ≈ 1.2–1.5s/步，已把 DeepSeek 调用算进去。）
+
+## P9：稳定性/健壮性批量优化
+
+- **HTTP 重试**：DeepSeek / JEV 客户端改成 `requests.Session` + `HTTPAdapter(max_retries=Retry(...))`，
+  对 429/500/502/503/504 最多重试 3 次、0.5s 指数退避。
+- **prompt 缓存**：DeepSeek 的固定 SYSTEM 提示从 user 文本移到 `system` 字段（固定前缀便于服务端缓存；
+  测试里 cache_read 命中稳定）。
+- **容器兼容**：Chromium 启动参数加 `--disable-dev-shm-usage`（Docker 默认 /dev/shm 只有 64MB）。
+- **重排续跑**：worker 启动时从 `steps` 表重建最近 8 步历史（`history_from_steps`）作为 `initial_history`
+  传给 `run_task`，重排后的新 worker 能接着上次的上下文，而不是从零开始。
+- **RemoteStore 补齐**：`list_steps()`（GET `/api/steps?task_id=`）、`count_steps_day()`（GET `/api/steps_day?profile=`）
+  真实实现，不再返回 0；coordinator 新增 `/api/steps`。
+- 回归：eval 3/3（form 10.0s / 4 步 / 1042ms；nav 9.2s / 3 步 / 936ms；login_wall 6.6s blocked）；
+  `tests/test_grounding.py` 3/3、`tests/test_site_limits.py` 通过；`/api/steps?task_id=1` 返回步骤、`steps_day count=4`。

@@ -63,6 +63,9 @@ def make_handler(db_path: str, *, policy_path: str | None = None, token: str | N
                 if u.path == "/api/steps_day":
                     profile = (parse_qs(u.query).get("profile") or [""])[0]
                     return self._json(200, {"count": st.count_steps_day(profile)})
+                if u.path == "/api/steps":
+                    tid = int((parse_qs(u.query).get("task_id") or ["0"])[0])
+                    return self._json(200, {"steps": st.list_steps(tid)})
             finally:
                 st.close()
             self._json(404, {"error": "not found"})
