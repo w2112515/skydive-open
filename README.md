@@ -177,3 +177,26 @@ JEV final check (P(submitted)): 0.99
 
 环境变量：`DEEPSEEK_API_KEY`（默认会自动从 ~/.dsh/.credentials.yaml 读）、`TYPESAFE_API_KEY`。
 JEV 的图片/Box 属 "Dreamer-ready"（实验性），需要用 `TypeSafe-Danger-Zone-Images: true` 请求头。
+
+## 多开（3 并发已验证）
+
+`scripts/demo_multi_worker.py <name>`：一个 worker 进程 → 一个私有 Xvfb（`Xvfb -displayfd` 自动分配，进程间无抢占）
+→ 一个独立 profile 目录 → 一个 Chromium 窗口 → 自己的 1366×800 屏幕。
+
+3 个进程同时跑（a/b/c）：
+
+```
+a: display=:1 status=done steps=5
+b: display=:0 status=done steps=5
+c: display=:2 status=done steps=5
+```
+
+本机 3 核 / 2.9GB 下 3 并发跑通（约 1GB 内存）。几十上百并发要走多 worker / 多容器 / 多机。
+
+## 还没做的（按优先级）
+
+- 每 profile 独立代理：`--proxy-server` + 本地转发器（带认证的上游代理用 3proxy/gost 桥一层），每账号粘性出口 IP；
+- 身份一致性：locale / timezone / 地理 跟随代理地区，DNS/WebRTC 防泄漏检查，IP 纯净度检查；
+- 调度层：账号任务队列、冷却时间、并发上限、验证码/登录墙检测后暂停；
+- 真 Chrome（不是 Chrome for Testing，界面有提示条且指纹特征不同）；
+- 流式帧（变化才截）与可选的语音输入。
