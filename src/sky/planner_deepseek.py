@@ -92,11 +92,16 @@ class DeepSeekPlanner:
         self.usage["calls"] += 1
         return "\n".join(c.get("text", "") for c in data.get("content", []) if c.get("type") == "text").strip()
 
-    def plan(self, goal: str, frame: bytes, history: list) -> dict:
+    def plan(self, goal: str, frame: bytes, history: list, recent_plans: list | None = None) -> dict:
         recent = history[-10:]
+        plans_txt = ""
+        if recent_plans:
+            plans_txt = ("\nREcent PLANS (oldest -> newest; historical, may be stale - if the current screen "
+                         "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
         prompt = (SYSTEM
                   + "\nTASK: " + goal
                   + "\nHISTORY (actions already taken): " + json.dumps(recent, ensure_ascii=False)
+                  + plans_txt
                   + "\nReturn the next JSON action only.")
         text = self._chat(frame, prompt)
         m = re.search(r"\{.*\}", text, re.S)
@@ -104,9 +109,14 @@ class DeepSeekPlanner:
             raise ValueError("no JSON in planner reply: " + text[:200])
         return json.loads(m.group(0))
 
-    def plan_batch(self, goal: str, frame: bytes, history: list, n: int = 3) -> list[dict]:
+    def plan_batch(self, goal: str, frame: bytes, history: list, n: int = 3,
+                   recent_plans: list | None = None) -> list[dict]:
         """Ask for up to `n` actions at once; returns a list of action dicts (first is next)."""
         recent = history[-8:]
+        plans_txt = ""
+        if recent_plans:
+            plans_txt = ("\nRECENT PLANS (oldest -> newest; historical, may be stale - if the current screen "
+                         "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
         prompt = (SYSTEM
                   + "\nInstead of ONE action, return ONE JSON object: {\"steps\": [<action>, ...]} with at most "
                   + str(n) + " actions in the order you would perform them."
@@ -114,7 +124,8 @@ class DeepSeekPlanner:
                     "worked as expected; if an action depends on seeing an unknown result, stop the list there."
                   + "\nPut {\"type\":\"done\"} last only if the task will be complete after these steps."
                   + "\nTASK: " + goal
-                  + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False))
+                  + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False)
+                  + plans_txt)
         text = self._chat(frame, prompt)
         m = re.search(r"\{.*\}", text, re.S)
         if not m:

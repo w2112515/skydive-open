@@ -162,6 +162,12 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
     pending: list[dict] = []
     no_change_streak = 0
     premature_done = 0
+    recent_plans: list = []
+    if store is not None and task_id is not None and hasattr(store, "recent_plans"):
+        try:
+            recent_plans = store.recent_plans(task_id, 3)
+        except Exception:  # noqa: BLE001
+            recent_plans = []
 
     def record(step_no: int, action: dict, *, grounded=None, outcome=None,
                before_path=None, after_path=None, latency_ms=None):
@@ -185,17 +191,32 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         # ---- choose the next action: pending batch -> planner batch -> single plan
         if pending:
             act = pending.pop(0)
-        elif plan_batch > 1 and hasattr(planner, "plan_batch"):
-            try:
-                acts = planner.plan_batch(goal, to_jpeg(frame, planner_jpeg_quality), history, plan_batch)
-            except Exception:  # noqa: BLE001
-                acts = []
+        else:
+            img = to_jpeg(frame, planner_jpeg_quality)
+            acts: list[dict] = []
+            if plan_batch > 1 and hasattr(planner, "plan_batch"):
+                try:
+                    acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans)
+                except TypeError:
+                    try:
+                        acts = planner.plan_batch(goal, img, history, plan_batch)
+                    except Exception:  # noqa: BLE001
+                        acts = []
+                except Exception:  # noqa: BLE001
+                    acts = []
             if not acts:
-                acts = [planner.plan(goal, to_jpeg(frame, planner_jpeg_quality), history)]
+                try:
+                    acts = [planner.plan(goal, img, history, recent_plans=recent_plans)]
+                except TypeError:
+                    acts = [planner.plan(goal, img, history)]
             act = acts[0]
             pending = list(acts[1:])
-        else:
-            act = planner.plan(goal, to_jpeg(frame, planner_jpeg_quality), history)
+            if store is not None and task_id is not None:
+                try:
+                    store.add_plan(task_id, acts)
+                except Exception:  # noqa: BLE001
+                    pass
+                recent_plans = (recent_plans + [{"steps": acts}])[-3:]
         kind = act.get("type")
         entry = {"step": step, "action": act}
 

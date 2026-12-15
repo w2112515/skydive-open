@@ -385,3 +385,13 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
 - **Esc×2 全局急停**：`Desktop.start_esc2_stop()` 在 X 根窗口 `XGrabKey(Escape)`，1 秒内两次 Esc → `threading.Event`；
   worker 的 `should_stop` 检查它（同时仍看 `.state/STOP*` 文件）。实测：模拟两次 Esc → event 置位 True。
 - live view 增加 `POST /approve?task=N`。
+
+## P8：规划历史（保留当前计划 + 最近 3 次）
+
+- `plans` 表：`task_id, steps(JSON), created_at`；每次生成计划（batch 或 single）写入，**每任务只保留最新 50 条**。
+- 恢复/续接：orchestrator 启动时 `recent_plans(task_id, 3)` 读最近 3 个计划，后续每次规划把它作为
+  `RECENT PLANS (historical, may be stale)` 注入 planner prompt（与 step history 并列，但明确标注以当前画面为准）。
+- 实测（form 任务）：落库 2 个计划 —— `[click 输入框, type Ada Lovelace, click Submit]` 和 `[done]`，
+  任务 4 步 done，DeepSeek 2 次调用。计划内容示例可查 `.state/plan.db` 的 plans 表。
+
+用途：模型记住"上次打算做什么"减少重复/摇摆；worker 重排后能续上意图；评测时对比 plan 与实际步骤、发现死循环；审计。

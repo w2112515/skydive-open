@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS attention (
   answered_at TEXT,
   answer TEXT
 );
+CREATE TABLE IF NOT EXISTS plans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  steps TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS source_state (
   source_id TEXT PRIMARY KEY,
   last_fired REAL,
@@ -316,6 +322,29 @@ class TaskStore:
                           (reason, _now(), task_id))
         self.add_event("policy_denied_at_claim", json.dumps({"task_id": task_id, "reason": reason}, ensure_ascii=False))
         self.conn.commit()
+
+    # -- plan history -------------------------------------------------------
+    def add_plan(self, task_id: int, steps: list[dict]) -> int:
+        cur = self.conn.execute("INSERT INTO plans(task_id, steps, created_at) VALUES (?,?,?)",
+                                (task_id, json.dumps(steps, ensure_ascii=False), _now()))
+        # keep only the newest 50 plans per task
+        self.conn.execute("DELETE FROM plans WHERE task_id=? AND id NOT IN"
+                          " (SELECT id FROM plans WHERE task_id=? ORDER BY id DESC LIMIT 50)",
+                          (task_id, task_id))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def recent_plans(self, task_id: int, limit: int = 3) -> list[dict]:
+        rows = self.conn.execute("SELECT id, steps, created_at FROM plans WHERE task_id=?"
+                                 " ORDER BY id DESC LIMIT ?", (task_id, int(limit))).fetchall()
+        out = []
+        for r in reversed(rows):  # oldest -> newest
+            try:
+                steps = json.loads(r["steps"])
+            except (ValueError, TypeError):
+                steps = []
+            out.append({"id": r["id"], "steps": steps, "created_at": r["created_at"]})
+        return out
 
     def close(self) -> None:
         self.conn.close()
