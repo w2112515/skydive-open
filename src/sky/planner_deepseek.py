@@ -99,7 +99,7 @@ class DeepSeekPlanner:
         media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
         body = {
             "model": self.model,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "system": SYSTEM,
             "messages": [{
                 "role": "user",
@@ -193,7 +193,7 @@ class DeepSeekPlanner:
         media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
         body = {
             "model": self.model,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "system": SYSTEM,
             "stream": True,
             "messages": [{
