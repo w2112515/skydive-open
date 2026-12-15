@@ -671,3 +671,17 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
   但 high-effort 每次调用更慢（约 25s/次），总时长 187s，比 G 的 77.5s 慢。
 - 结论：攻略模式减少调用与步数，但 effort=high 把时间花在思考上；如果要“JEV 主导 + DS 偶尔当军师”，
   下一步应是：DS 用 low effort 写短攻略（或只在卡住时给建议），JEV 用 choice 在候选动作里选、noul 判进展。
+
+
+## P20：JEV-first 按需 low-effort sheet 实验（对比 G）
+
+- 新增 `on_demand_sheet=True`：默认不建 sheet；只有当出现卡住信号（no-change / 重复动作 / effect_p 低于阈值）时，
+  才用 DeepSeek low 调 `plan_sheet(..., done_context)` 生成一次任务单（`sheet_attempted` 防重复）。
+- 实测（row I，同任务/新 profile/经 VLESS，plan_batch=3，effort=low）：
+  **done 19 步 / 104.8s / DS 17 / JEV 20**，`SHEET: []` —— 全程没有卡住信号，sheet 从未创建。
+- 对比 G（JEV 并行判定需要 sheet + high-effort 建 4 个 checkpoint）：G 27 步 / 77.5s / DS 12 / JEV 48。
+  G 的好处：checkpoint 让 DS 规划次数更少（12 vs 17）、步数少、每个 checkpoint 被 JEV 确认（0.86/0.95/0.97）。
+  但两者都只有单次样本，网络/网站负载也会影响总耗时。
+- 说明：JEV 本身只会回答 typed questions（choice/noul/box），不能自由生成动作；所谓 “JEV 主力” 实际是
+  JEV 做状态/定位/效果验证，动作文本仍由 DeepSeek 或 controller 提供。on-demand 触发条件太窄（I 中一次没触发），
+  下一步可改成按步数/时间/低置信度等更宽的条件。

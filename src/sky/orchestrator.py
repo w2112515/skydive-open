@@ -255,7 +255,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              parallel_state: bool = False, stream_plan: bool = False,
              dry_run: bool = False, review_all: bool = False, use_sheet: bool = False,
              auto_sheet: bool = True, auto_sheet_after: int = 8,
-             monitor_sheet: bool = False, monitor_interval: int = 3) -> tuple[list, str]:
+             monitor_sheet: bool = False, monitor_interval: int = 3,
+             on_demand_sheet: bool = False) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -674,6 +675,23 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         history.append(entry)
         record(step, act, grounded=grounded, outcome=outcome, before_path=before_path,
                after_path=after_path, latency_ms=latency_ms)
+
+        # JEV-first flow: only when the executor gets stuck, ask DeepSeek (low effort) for a task sheet.
+        if (on_demand_sheet and sheet is None and not sheet_attempted and verify
+                and store is not None and task_id is not None and hasattr(planner, "plan_sheet")
+                and (not changed or repeat_count >= 1
+                     or (effect_p is not None and effect_p < verify_threshold))):
+            sheet_attempted = True
+            try:
+                done_ctx = "; ".join(
+                    f"{e.get('action', {}).get('type')} {(e.get('action', {}).get('target') or e.get('action', {}).get('text') or '')[:50]}"
+                    for e in history[-10:] if e.get("action", {}).get("type"))
+                cps = planner.plan_sheet(goal, to_jpeg(after, planner_jpeg_quality), done_ctx)
+                if cps and cps.get("checkpoints"):
+                    sheet = new_sheet(goal, cps["checkpoints"])
+                    store.set_sheet(task_id, sheet)
+            except Exception:  # noqa: BLE001
+                pass
 
         if no_change_streak >= no_change_limit or verify_fail_streak >= verify_fail_limit:
             return history, "blocked"

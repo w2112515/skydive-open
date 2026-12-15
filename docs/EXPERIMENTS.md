@@ -14,6 +14,7 @@
 | F | 新：JEV 并行判定“是否需要 checkpoint 单” + DeepSeek **effort=high** 设计 sheet；effect_p 仍参与 blocked | **fail** 第 4 步 blocked / 52.1s | effect_p 连续 3 次低（0.03/0.06/0.03）触发 verify_fail_streak；实际动作成功 → 改为 effect_p 仅作信息、不再 blocked |
 | G | F + effect_p 不再 blocked，其余同 F | **done** 27 步 / 77.5s / DS 12 / JEV 48 | JEV 判定需要 sheet，high-effort 生成 4 个 checkpoint；0.86/0.95/0.97 过，第 4 个 0.22 拒绝，done Noul 0.96 |
 | H | “攻略模式”：DeepSeek **effort=high** 一次出大 guide（plan_batch=8），JEV 只看/做/验证，不建任务单 | **done** 11 步 / 187.4s / DS 7 / JEV 21 | 步数明显最少；但 high effort 单次更慢，总时长反而比 G 长 |
+| I | JEV-first：默认无 sheet，只有卡住（no-change/重复动作/effect 低）才向 DeepSeek(low) 要一次 sheet（on_demand_sheet） | **done** 19 步 / 104.8s / DS 17 / JEV 20 | 全程没卡住 → sheet 从未创建；DS 仍按 batch 规划 17 次；JEV 调用最少 |
 
 ## 结论与 caveats
 
@@ -25,3 +26,5 @@
   - JEV effect Noul 对成功动作也给 0.02–0.1 → 不再用它触发 blocked（仅作信息 + 小幅 UI 变化覆盖）
   - wait 动作画面不变 → 不再清空 pending、不调 JEV
 - 仍未根治：模型绕路/重复点击、checkpoint 判分噪声（0.22–0.5 区间）、网站慢加载导致 wait_for_change 等到 8s。
+- G vs I（单次）：G 的 sheet 让 DS 调用从 17→12、步数 19→27 但总耗时 77.5s 少于 104.8s；差异里混有网络/网站负载因素，
+  不能下强结论。但“JEV 主力、卡住才问 DS 一次 low effort 攻略”在 I 中根本没触发（因为没卡住）——说明这个触发条件本身太窄。
