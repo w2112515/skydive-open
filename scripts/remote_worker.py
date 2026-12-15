@@ -76,9 +76,28 @@ def process(claim: dict, store: RemoteStore) -> None:
             store.finish(task["id"], "blocked", "daily step budget exhausted", assignment_id=aid)
             return
 
+        esc_ev = desk.start_esc2_stop()
+
         def should_stop() -> bool:
-            return ((ROOT / ".state" / "STOP").exists()
+            return (esc_ev.is_set() or (ROOT / ".state" / "STOP").exists()
                     or (ROOT / ".state" / f"STOP-{task['id']}").exists())
+
+        def risk_review(info) -> bool:
+            from sky.notify import notify
+            q = f"task {task['id']} risk review: {info}"
+            store.raise_attention(task["id"], "risk_review", q)
+            notify(q, kind="risk_review")
+            p = ROOT / ".state" / f"APPROVE-{task['id']}"
+            deadline = time.time() + float(os.environ.get("SKY_REVIEW_TIMEOUT", "10"))
+            while time.time() < deadline:
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                    return True
+                time.sleep(0.25)
+            return False
 
         shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
         usage = None
@@ -89,12 +108,14 @@ def process(claim: dict, store: RemoteStore) -> None:
             jev = Jev()
             history, status = run_task(desk, planner, jev, task["goal"], max_steps=max_steps,
                                        shots=shots, store=store, task_id=task["id"], assignment_id=aid,
-                                       should_stop=should_stop)
+                                       should_stop=should_stop, privacy=profile.privacy_mode,
+                                       risk_review=risk_review)
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:
             history, status = run_task(desk, ScriptedPlanner(profile.name), None, task["goal"],
                                        max_steps=max_steps, shots=shots, store=store, task_id=task["id"],
-                                       assignment_id=aid, verify=False, should_stop=should_stop)
+                                       assignment_id=aid, verify=False, should_stop=should_stop,
+                                       privacy=profile.privacy_mode)
 
         final = {"done": "done", "blocked": "blocked"}.get(status, "failed")
         store.finish(task["id"], final,

@@ -94,9 +94,28 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 store.add_event("egress_error", str(exc))
 
+        esc_ev = desk.start_esc2_stop()
+
         def should_stop() -> bool:
-            return ((ROOT / ".state" / "STOP").exists()
+            return (esc_ev.is_set() or (ROOT / ".state" / "STOP").exists()
                     or (ROOT / ".state" / f"STOP-{task['id']}").exists())
+
+        def risk_review(info) -> bool:
+            from sky.notify import notify
+            q = f"task {task['id']} risk review: {info}"
+            store.raise_attention(task["id"], "risk_review", q)
+            notify(q, kind="risk_review")
+            p = ROOT / ".state" / f"APPROVE-{task['id']}"
+            deadline = time.time() + float(os.environ.get("SKY_REVIEW_TIMEOUT", "10"))
+            while time.time() < deadline:
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                    return True
+                time.sleep(0.25)
+            return False
 
         budget_steps = 999
         if policy.max_steps_per_profile_per_day is not None:
@@ -120,6 +139,7 @@ def main() -> int:
                 desk, planner, jev, task["goal"], max_steps=min(12, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
                 should_stop=should_stop, plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
+                privacy=profile.privacy_mode, risk_review=risk_review,
             )
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:
@@ -127,7 +147,7 @@ def main() -> int:
                 desk, ScriptedPlanner(profile.name), None, task["goal"],
                 max_steps=min(8, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
-                verify=False, should_stop=should_stop,
+                verify=False, should_stop=should_stop, privacy=profile.privacy_mode,
             )
 
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")

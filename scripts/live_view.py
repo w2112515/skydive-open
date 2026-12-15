@@ -89,6 +89,11 @@ def make_handler(db_path: str):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(str(time.time()))
                 return self._send(200, f"STOP written for task {tid}")
+            if u.path == "/approve" and tid:
+                p = STATE / f"APPROVE-{tid}"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(str(time.time()))
+                return self._send(200, f"APPROVED task {tid}")
             if u.path == "/resume" and tid:
                 p = STATE / f"STOP-{tid}"
                 if p.exists():

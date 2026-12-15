@@ -71,6 +71,7 @@ class Desktop:
         self._frame_lock = threading.Lock()
         self._change_cond = threading.Condition(self._frame_lock)
         self._cap_stats = {"frames": 0, "changes": 0, "interval": 0.0}
+        self._esc2_event = None
 
     # -- lifecycle ----------------------------------------------------------
     @property
@@ -186,6 +187,48 @@ class Desktop:
                     last = self._change_seq
                     quiet_started = time.time()
             return self._frame, True, time.time() - t0
+
+    def start_esc2_stop(self, *, interval: float = 1.0) -> threading.Event:
+        """Global listener: pressing Escape twice within `interval` seconds sets the event."""
+        if self._esc2_event is not None:
+            return self._esc2_event
+        ev = threading.Event()
+        ready = threading.Event()
+        self._esc2_event = ev
+
+        def run():
+            import select
+            d = xdisplay.Display(self._display_name)
+            try:
+                root = d.screen().root
+                kc = d.keysym_to_keycode(XK.XK_Escape)
+                root.grab_key(kc, X.AnyModifier, True, X.GrabModeAsync, X.GrabModeAsync)
+                d.sync()
+                ready.set()
+                last = 0.0
+                while not ev.is_set():
+                    r, _, _ = select.select([d.fileno()], [], [], 0.5)
+                    if not r:
+                        continue
+                    while d.pending_events():
+                        e = d.next_event()
+                        if e.type == X.KeyPress:
+                            now = time.time()
+                            if now - last <= interval:
+                                ev.set()
+                                break
+                            last = now
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    d.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(target=run, daemon=True).start()
+        ready.wait(timeout=1.0)  # let the grab take effect before callers start sending keys
+        return ev
 
     def capture_stats(self) -> dict:
         with self._frame_lock:

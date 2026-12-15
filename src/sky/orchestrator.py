@@ -5,6 +5,7 @@ Per step: latest frame -> (batched plan) -> ONE merged JEV request (state + risk
 """
 from __future__ import annotations
 
+import hashlib
 import time
 from io import BytesIO
 from pathlib import Path
@@ -28,7 +29,11 @@ def _center(box: dict, w: int, h: int) -> tuple[float, float]:
     return x, y
 
 
-def _save(shots: Path | None, name: str, data: bytes) -> str | None:
+def _save(shots: Path | None, name: str, data: bytes, privacy: str = "full") -> str | None:
+    if privacy == "none":
+        return None
+    if privacy == "hash":
+        return "sha1:" + hashlib.sha1(data).hexdigest()[:16]
     if shots is None:
         return None
     shots.mkdir(parents=True, exist_ok=True)
@@ -151,7 +156,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              change_timeout: float = 6.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
              ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
              risk_gate: bool = True, risk_threshold: float = 0.7,
-             should_stop=None, plan_batch: int = 1) -> tuple[list, str]:
+             should_stop=None, plan_batch: int = 1, privacy: str = "full",
+             risk_review=None) -> tuple[list, str]:
     history: list = []
     pending: list[dict] = []
     no_change_streak = 0
@@ -166,7 +172,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
     for step in range(max_steps):
         frame = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
-        before_path = _save(shots, f"step-{step:02d}-before.png", frame)
+        before_path = _save(shots, f"step-{step:02d}-before.png", frame, privacy)
 
         if should_stop is not None and should_stop():
             outcome = {"reason": "operator stop switch", "stopped": True}
@@ -228,12 +234,22 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         if risk_gate and "risk" in answers:
             risk = round(float(answers["risk"].get("noul", 0.0)), 3)
             if risk >= risk_threshold:
-                outcome = {"risk": risk, "reason": "risk gate blocked"}
+                approved = False
+                if risk_review is not None:
+                    try:
+                        approved = bool(risk_review({"type": kind,
+                                                     "target": act.get("target") or act.get("key"),
+                                                     "risk": risk}))
+                    except Exception:  # noqa: BLE001
+                        approved = False
+                outcome = {"risk": risk, "reason": "risk gate approved" if approved else "risk gate blocked"}
                 if state is not None:
                     outcome["state"] = state
-                history.append({"step": step, "action": act, "outcome": outcome})
-                record(step, act, outcome=outcome, before_path=before_path)
-                return history, "blocked"
+                if not approved:
+                    history.append({"step": step, "action": act, "outcome": outcome})
+                    record(step, act, outcome=outcome, before_path=before_path)
+                    return history, "blocked"
+                risk = None  # approved: proceed; keep the outcome risk recorded below only if failed
 
         # ---- act
         t0 = time.time()
@@ -252,7 +268,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             no_change_streak = 0 if changed else no_change_streak + 1
         if not changed:
             pending.clear()  # state changed less than expected -> re-plan from a fresh frame
-        after_path = _save(shots, f"step-{step:02d}-after.png", after)
+        after_path = _save(shots, f"step-{step:02d}-after.png", after, privacy)
         latency_ms = int((time.time() - t0) * 1000)
         outcome = {"changed": changed, "wait_s": round(waited, 2),
                    "no_change_streak": no_change_streak, "latency_ms": latency_ms}

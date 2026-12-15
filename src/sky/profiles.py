@@ -28,6 +28,7 @@ class Profile:
     args: list[str] = field(default_factory=list)
     start_url: str | None = None
     speed: float = 1.0
+    privacy_mode: str = "full"  # full = save screenshots; hash = only hashes; none = nothing
 
     def validate(self) -> None:
         if not _NAME_RE.match(self.name):

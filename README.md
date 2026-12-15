@@ -373,3 +373,15 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
 - `plan_batch=5` 试跑：单次 form 任务仍是 4 步 / 6.7s / DeepSeek 2 次 / JEV 4 次 —— 与 batch=3（6.3s / 2 次 / 4 次）
   没有差别（画面变化后 pending 队列被清空重规划，模型实际仍分两批规划）。eval 3/3 通过但步数略多
   （form 5 步 12.4s、nav 3 步 9.5s）。**默认回退为 3**：5 没有收益，只会增加过规划风险；需要时用 `SKY_PLAN_BATCH=5` 手动开。
+
+## P7：隐私模式 / 风险动作审阅 / Esc×2 全局急停（已实现）
+
+- **隐私模式**：`Profile.privacy_mode` = `full`（默认，存 before/after PNG）/ `hash`（只记 `sha1:xxxxxxxx` 不落盘图片）/
+  `none`（不记录）。worker 把 `privacy=profile.privacy_mode` 传给 `run_task`，`_save()` 按模式返回路径或哈希。
+- **风险动作审阅**：JEV 风险分 ≥ `risk_threshold` 且提供了 `risk_review` 回调时不再直接 blocked：
+  worker 写 `attention(kind=risk_review)` + notify，等 `.state/APPROVE-<task_id>`（live view 新接口 `POST /approve?task=N`），
+  超时 `SKY_REVIEW_TIMEOUT`（默认 10s）→ blocked；批准则继续执行。
+  实测：`risk_threshold=0.0` 强制触发，两次 click 都走 review 并批准，任务最终 done。
+- **Esc×2 全局急停**：`Desktop.start_esc2_stop()` 在 X 根窗口 `XGrabKey(Escape)`，1 秒内两次 Esc → `threading.Event`；
+  worker 的 `should_stop` 检查它（同时仍看 `.state/STOP*` 文件）。实测：模拟两次 Esc → event 置位 True。
+- live view 增加 `POST /approve?task=N`。
