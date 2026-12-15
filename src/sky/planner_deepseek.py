@@ -24,6 +24,17 @@ def _sheet_and_hint(sheet, hint: str = "") -> str:
     return "".join(parts)
 
 
+def _for_prompt(entries: list) -> list:
+    """History as the planner sees it: per-step timings are for the logs, not for the model."""
+    out = []
+    for e in entries:
+        oc = e.get("outcome") if isinstance(e, dict) else None
+        if isinstance(oc, dict) and "t" in oc:
+            e = {**e, "outcome": {k: v for k, v in oc.items() if k != "t"}}
+        out.append(e)
+    return out
+
+
 def _session() -> requests.Session:
     s = requests.Session()
     retry = Retry(total=3, backoff_factor=0.5, status_forcelist=(429, 500, 502, 503, 504),
@@ -158,7 +169,7 @@ class DeepSeekPlanner:
             plans_txt = ("\nRECENT PLANS (oldest -> newest; historical, may be stale - if the current screen "
                          "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
         prompt = ("TASK: " + goal
-                  + "\nHISTORY (actions already taken): " + json.dumps(recent, ensure_ascii=False)
+                  + "\nHISTORY (actions already taken): " + json.dumps(_for_prompt(recent), ensure_ascii=False)
                   + plans_txt + _sheet_and_hint(sheet, hint)
                   + "\nReturn the next JSON action only.")
         text = self._chat(frame, prompt)
@@ -182,7 +193,7 @@ class DeepSeekPlanner:
                     "worked as expected; if an action depends on seeing an unknown result, stop the list there."
                   + "\nPut {\"type\":\"done\"} last only if the task will be complete after these steps."
                   + "\nTASK: " + goal
-                  + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False)
+                  + "\nHISTORY: " + json.dumps(_for_prompt(recent), ensure_ascii=False)
                   + plans_txt + _sheet_and_hint(sheet, hint))
         text = self._chat(frame, prompt)
         d = _first_json(text)

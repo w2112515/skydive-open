@@ -369,7 +369,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              allow_xy: bool | None = None, use_sheet: bool = False, auto_sheet: bool = True,
              auto_sheet_after: int = 8, monitor_sheet: bool = False, monitor_interval: int = 3,
              on_demand_sheet: bool = False, checkpoint_conf: float = 0.85,
-             checkpoint_reject: float = 0.25) -> tuple[list, str]:
+             checkpoint_reject: float = 0.25, local_watch: bool = True,
+             sheet_high_effort: bool = False) -> tuple[list, str]:
     """Returns (history, status); status is done | blocked | max_steps | error.
 
     should_stop() -> falsy, True or a reason string; risk_review(info) -> bool (approved).
@@ -403,7 +404,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
     last_sig = None
     repeat_count = 0
     monitor_next = 0
-    watching = hasattr(desk, "unwatch")  # local change window around the action point
+    watching = local_watch and hasattr(desk, "unwatch")  # change window around the action point
     last_click_xy = None
 
     def record(step_no: int, action: dict, *, grounded=None, outcome=None,
@@ -427,7 +428,11 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             return None
         return r if isinstance(r, str) else "operator stop switch"
 
+    def timed(key: str, t_start: float) -> None:
+        tm[key] = tm.get(key, 0) + int((time.time() - t_start) * 1000)
+
     def end_step(step_no: int, act: dict, outcome: dict, before_path, grounded=None) -> None:
+        outcome["t"] = {**tm, "total": int((time.time() - t_step) * 1000)}
         entry = {"step": step_no, "action": act, "outcome": outcome}
         if grounded is not None:
             entry["grounded"] = grounded
@@ -484,8 +489,12 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             raise ValueError(f"planner returned no action objects: {str(acts)[:200]}")
         return acts
 
+    tm: dict = {}
+    t_step = time.time()
     for i in range(max_steps):
         step = step_offset + i
+        tm = {}  # ms per phase of this step: plan / jev / act / wait / effect / sheet / review
+        t_step = time.time()
         frame, frame_seq = _frame_and_seq(desk)
         before_path = save(f"step-{step:03d}-before.png", frame)
 
@@ -498,11 +507,15 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
         if i == 0 and use_sheet and sheet is None and can_sheet:
             sheet_attempted = True
-            make_sheet(frame, why="use_sheet")
+            t0 = time.time()
+            make_sheet(frame, high_effort=sheet_high_effort, why="use_sheet")
+            timed("sheet", t0)
         if (sheet is None and auto_sheet and not sheet_attempted and can_sheet
                 and step >= auto_sheet_after):  # only tasks that actually run long pay for it
             sheet_attempted = True
+            t0 = time.time()
             make_sheet(frame, why=f"auto_sheet at step {step}")
+            timed("sheet", t0)
 
         # ---- next action: pending plan first, otherwise ask the planner
         if pending:
@@ -519,27 +532,34 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                                  "no_sheet": "short/simple task, or the task is almost finished"}}}
                 monitor = _in_background(
                     lambda fr=jev_frame: (jev.ask(fr, q).get("answers") or {}).get("needs_sheet"))
+            t0 = time.time()
             try:
                 acts = plan(to_jpeg(frame, planner_jpeg_quality))
             except Exception as exc:  # noqa: BLE001  (network, non-JSON reply, ...)
+                timed("plan", t0)
                 error_streak += 1
                 end_step(step, {"type": "plan_error"},
                          {"error": f"planner failed: {type(exc).__name__}: {exc}"[:500]}, before_path)
                 if error_streak >= error_limit:
                     return history, "error"
                 continue
+            timed("plan", t0)
             act, pending = acts[0], list(acts[1:])
             if store is not None and task_id is not None and hasattr(store, "add_plan"):
                 store.add_plan(task_id, acts)
             recent_plans = (recent_plans + [{"steps": acts}])[-3:]
             if monitor is not None:
                 thread, box = monitor
+                t0 = time.time()
                 thread.join(timeout=15)
+                timed("monitor_wait", t0)
                 ans = box.get("v") if isinstance(box.get("v"), dict) else {}
                 event("sheet_monitor", {"step": step, "answer": ans,
                                         "error": box.get("err") or ("timeout" if thread.is_alive() else None)})
                 if ans.get("choice") == "needs_sheet" and float(ans.get("confidence", 0)) >= 0.6:
+                    t0 = time.time()
                     make_sheet(frame, high_effort=True, why="monitor")
+                    timed("sheet", t0)
                 if sheet is None:
                     monitor_next = step + monitor_interval * 2  # back off after "no sheet" / no answer
         kind = act.get("type")
@@ -560,6 +580,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             outcome = {"checkpoint": act.get("id")}
             ok = True
             if cur is not None and verify and jev is not None:
+                t0 = time.time()
                 try:
                     pc = round(float(jev.noul(jev_frame, "The current checkpoint is complete: "
                                               + str(cur.get("title", "")))), 3)
@@ -567,6 +588,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                     ok = pc >= checkpoint_reject
                 except Exception as exc:  # noqa: BLE001  (progress marker, not a safety gate)
                     outcome["check_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                timed("jev", t0)
             if cur is None:
                 outcome["sheet_status"] = "no current checkpoint"
             elif ok:
@@ -589,9 +611,12 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         if kind == "done":
             p = 1.0
             if verify:
+                t0 = time.time()
                 try:
                     p = float(jev.noul(jev_frame, f"The screenshot shows the task is complete: {goal}"))
+                    timed("jev", t0)
                 except Exception as exc:  # noqa: BLE001
+                    timed("jev", t0)
                     error_streak += 1
                     pending.clear()
                     end_step(step, act, {"error": f"done check failed: {type(exc).__name__}: {exc}"[:500]},
@@ -614,6 +639,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         cp_title = str(cur.get("title", "")) if cur else None
         answers: dict = {}
         if verify and jev is not None and kind != "wait":
+            t0 = time.time()
             try:
                 answers = _merged_answers(jev, jev_frame, act, checkpoint_title=cp_title)
                 if _needs_human(answers.get("state"), blocked_confidence):
@@ -626,7 +652,9 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                     answers = _merged_answers(jev, jev_frame, act, checkpoint_title=cp_title)
                     if isinstance(answers.get("state"), dict):
                         answers["state"] = {**answers["state"], "first_look": first_state}
+                timed("jev", t0)
             except Exception as exc:  # noqa: BLE001
+                timed("jev", t0)
                 # the state/risk gates could not run: do not act unchecked
                 error_streak += 1
                 pending.clear()
@@ -652,12 +680,14 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             approved = False
             review_error = None
             if risk_review is not None:
+                t0 = time.time()
                 try:
                     approved = bool(risk_review({"step": step, "type": kind,
                                                  "target": act.get("target") or act.get("key"),
                                                  "risk": risk, "review": review, "action": act}))
                 except Exception as exc:  # noqa: BLE001
                     review_error = f"{type(exc).__name__}: {exc}"[:300]
+                timed("review", t0)  # waiting for a human, not machine time
             review_info = {"review": review, "approved": approved}
             if not approved:
                 # a stop that ended the wait for the reviewer is the real reason
@@ -695,6 +725,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         if watching and kind in ("type", "press") and last_click_xy is not None:
             # the text / key lands in the field clicked before: watch that spot
             since = desk.watch_at(*last_click_xy) or since
+        t_act = time.time()
         try:
             grounded, click_since, click_xy = _perform(
                 desk, jev, jev_frame, act, planner=planner, ground_low_conf=ground_low_conf,
@@ -702,6 +733,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         except Exception as exc:  # noqa: BLE001  (ActionError, unknown key, app not allowed, ...)
             if watching:
                 desk.unwatch()
+            timed("act", t_act)
             error_streak += 1
             pending.clear()
             outcome = {"error": f"{type(exc).__name__}: {exc}"[:500], "changed": False}
@@ -712,6 +744,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 return history, "error"
             continue
         error_streak = 0
+        timed("act", t_act)
         if click_xy is not None:
             last_click_xy = click_xy
         if click_since is not None:
@@ -722,10 +755,12 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             after = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
             changed, waited = False, min(MAX_WAIT_MS, float(act.get("ms", 500))) / 1000.0
         else:
+            t0 = time.time()
             if hasattr(desk, "wait_for_change"):
                 after, changed, waited = desk.wait_for_change(timeout=change_timeout, since=since)
             else:
                 after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
+            timed("wait", t0)
             local_hits = desk.unwatch() if watching else 0
             if track_activity:
                 desk.reset_activity()  # the next action's observation window starts now
@@ -743,10 +778,12 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         if (verify and verify_effect and kind in ("click", "type", "press", "scroll")
                 and (verify_effect_always or not changed)):
             # small effects (radio/checkbox dots) can stay below the pixel threshold
+            t0 = time.time()
             try:
                 effect_p = round(float(jev.noul(shrink_png(after, jev_scale), _expectation_text(act))), 3)
             except Exception as exc:  # noqa: BLE001
                 extra["effect_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            timed("effect", t0)
             # informational only: JEV Noul also gives 0.02-0.1 to actions that worked
             if effect_p is not None and not changed and effect_p >= 0.2:
                 changed = effect_override = True
@@ -791,6 +828,14 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         blocked = no_change_streak >= no_change_limit
         if blocked:
             outcome["reason"] = f"no visible change after {no_change_streak} actions in a row"
+        elif (on_demand_sheet and sheet is None and not sheet_attempted and can_sheet
+                and (not changed or repeat_count >= 1
+                     or (effect_p is not None and effect_p < verify_threshold))):
+            sheet_attempted = True  # stuck signal: ask the planner (normal effort) once for a sheet
+            t0 = time.time()
+            make_sheet(after, why="on_demand (stuck)")
+            timed("sheet", t0)
+        outcome["t"] = {**tm, "total": int((time.time() - t_step) * 1000)}
         entry = {"step": step, "action": act, "grounded": grounded, "outcome": outcome}
         history.append(entry)
         record(step, act, grounded=grounded, outcome=outcome, before_path=before_path,
@@ -798,11 +843,5 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
         if blocked:
             return history, "blocked"
-        # stuck signals: ask the planner (low effort) once for a sheet
-        if (on_demand_sheet and sheet is None and not sheet_attempted and can_sheet
-                and (not changed or repeat_count >= 1
-                     or (effect_p is not None and effect_p < verify_threshold))):
-            sheet_attempted = True
-            make_sheet(after, why="on_demand (stuck)")
 
     return history, "max_steps"
