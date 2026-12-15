@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 from Xlib import X, XK
 from Xlib import display as xdisplay
 from Xlib.ext import xtest
@@ -28,6 +28,24 @@ _MODS = {
     "ctrl": "Control_L", "control": "Control_L",
     "shift": "Shift_L", "alt": "Alt_L", "meta": "Super_L", "super": "Super_L",
 }
+# Local, full-resolution change detection around the point the agent acts on. The 64x64
+# thumbnail behind the capture thread misses focus rings, password dots and checkboxes
+# (measured 450-1600 changed pixels: below its threshold, so the agent waited the whole
+# change timeout and re-planned), and it counts hover styling as the effect of a click that
+# did nothing. The window is compared against a baseline taken after the hover settled.
+LOCAL_THR = 24      # grayscale delta of a changed pixel
+LOCAL_PX = 60       # changed pixels in the window that make a visible effect (a text caret is ~20)
+WATCH_W, WATCH_H = 480, 160
+_LUT = [255 if v > LOCAL_THR else 0 for v in range(256)]
+
+
+def _changed_px(a: Image.Image, b: Image.Image, keep: Image.Image | None = None) -> int:
+    d = ImageChops.difference(a, b).point(_LUT)
+    if keep is not None:
+        d = ImageChops.multiply(d, keep)
+    return d.histogram()[255]
+
+
 _KEYS = {
     "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
     "tab": "Tab", "space": "space", "backspace": "BackSpace", "delete": "Delete",
@@ -99,6 +117,8 @@ class Desktop:
         # 64x64 cells that changed between any two consecutive captured frames since
         # reset_activity(): regions that move by themselves (spinners, carousels, video)
         self._activity = bytearray(64 * 64)
+        self._last_img = None       # latest captured frame (changed or not)
+        self._watch: dict | None = None  # local change window (watch_hover / watch_at)
         self._esc2_event = None
         self._esc2_quit = threading.Event()
         self._agent_esc_at = 0.0
@@ -164,6 +184,19 @@ class Desktop:
                     self._cap_stop.wait(interval)
                     continue
                 th = thumb(img)
+                local_hit = False
+                with self._frame_lock:
+                    self._last_img = img
+                    w = self._watch
+                    if w is not None:
+                        crop = img.crop(w["box"]).convert("L")
+                        if w["mode"] == "observe":
+                            w["obs"] = (w["obs"] + [crop])[-2:]
+                            self._change_cond.notify_all()
+                        elif _changed_px(w["base"], crop, w["keep"]) >= LOCAL_PX:
+                            w["base"] = crop  # later frames are compared with this one (settle)
+                            w["hits"] += 1
+                            local_hit = True
                 if last_th is not None and th != last_th:
                     hot = [i for i, (x, y) in enumerate(zip(th, last_th)) if abs(x - y) > 12]
                     if hot:
@@ -173,7 +206,7 @@ class Desktop:
                 last_th = th
                 # 与"上次已报告的基线"比较,而不是与上一帧比较:
                 # 逐字输入这类渐进变化,单帧差异很小,累积到阈值时必须能触发一次 change。
-                changed = prev is None or ratio(prev, th) >= min_ratio
+                changed = prev is None or local_hit or ratio(prev, th) >= min_ratio
                 if changed:
                     prev = th
                     # keep the raw frame; PNG encoding (~50 ms at 1366x800) happens only when
@@ -229,6 +262,82 @@ class Desktop:
         two snapshots taken a whole period apart would miss."""
         with self._frame_lock:
             return [bool(v) for v in self._activity]
+
+    # -- local change window ------------------------------------------------
+    def _watch_window(self, x: float, y: float) -> dict:
+        x0 = int(max(0, min(self.width - WATCH_W, x - WATCH_W / 2)))
+        y0 = int(max(0, min(self.height - WATCH_H, y - WATCH_H / 2)))
+        box = (x0, y0, min(self.width, x0 + WATCH_W), min(self.height, y0 + WATCH_H))
+        return {"box": box, "mode": "observe", "obs": [], "hits": 0, "base": None, "keep": None}
+
+    def _keep_mask(self, box: tuple, moving: Image.Image | None = None) -> Image.Image:
+        """255 = pixel counts, 0 = ignored: cells that moved by themselves since reset_activity()
+        and pixels still changing when the hover observation ended. Call with the lock held."""
+        keep = Image.new("L", (box[2] - box[0], box[3] - box[1]), 255)
+        draw = ImageDraw.Draw(keep)
+        cw, ch = self.width / 64.0, self.height / 64.0
+        for i, v in enumerate(self._activity):
+            if v:
+                r, c = divmod(i, 64)
+                x0, y0 = c * cw - box[0], r * ch - box[1]
+                if x0 + cw >= 0 and y0 + ch >= 0 and x0 <= keep.width and y0 <= keep.height:
+                    draw.rectangle([int(x0), int(y0), int(x0 + cw) + 1, int(y0 + ch) + 1], fill=0)
+        if moving is not None:
+            keep = ImageChops.multiply(keep, ImageChops.invert(moving))
+        return keep
+
+    def watch_hover(self, x: float, y: float, *, max_wait: float = 0.6) -> int | None:
+        """The pointer is already on (x, y): let hover styling settle (two captured frames with
+        no visible change in the window, at most `max_wait` s), then watch the window from
+        there. Returns the change seq to wait from; None without a capture thread."""
+        if self._cap_thread is None:
+            return None
+        t0 = time.time()
+        with self._change_cond:
+            self._watch = w = self._watch_window(x, y)
+            stable = False
+            while True:
+                if len(w["obs"]) >= 2:
+                    stable = _changed_px(w["obs"][-2], w["obs"][-1]) < LOCAL_PX
+                    if stable:
+                        break
+                left = max_wait - (time.time() - t0)
+                if left <= 0:
+                    break
+                self._change_cond.wait(min(left, 0.2))
+            moving = None
+            if len(w["obs"]) >= 2 and not stable:  # still animating: ignore what keeps moving
+                moving = ImageChops.difference(w["obs"][-2], w["obs"][-1]).point(_LUT)
+            if w["obs"]:
+                w["base"] = w["obs"][-1]
+            elif self._last_img is not None:
+                w["base"] = self._last_img.crop(w["box"]).convert("L")
+            else:
+                self._watch = None
+                return None
+            w["keep"] = self._keep_mask(w["box"], moving)
+            w["mode"], w["obs"] = "detect", []
+            return self._change_seq
+
+    def watch_at(self, x: float, y: float) -> int | None:
+        """Watch the window around (x, y) from now on (typing into a field clicked before)."""
+        if self._cap_thread is None:
+            return None
+        with self._frame_lock:
+            if self._last_img is None:
+                return None
+            w = self._watch_window(x, y)
+            w["base"] = self._last_img.crop(w["box"]).convert("L")
+            w["keep"] = self._keep_mask(w["box"])
+            w["mode"] = "detect"
+            self._watch = w
+            return self._change_seq
+
+    def unwatch(self) -> int:
+        """Stop watching; returns how many local changes were seen."""
+        with self._frame_lock:
+            w, self._watch = self._watch, None
+        return int(w["hits"]) if w else 0
 
     def wait_for_change(self, *, timeout: float = 6.0, since: int | None = None,
                         min_ratio: float = 0.001, settle: float = 0.25,
@@ -561,7 +670,10 @@ class Desktop:
         xtest.fake_input(self.xd, X.MotionNotify, x=int(x), y=int(y))
         self._sync()
 
-    def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1) -> None:
+    def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1,
+              watch: bool = False) -> int | None:
+        """watch=True: after the pointer arrives, let hover styling settle and watch the window
+        around (x, y) (see watch_hover); returns the change seq to wait from."""
         if not (-2 <= x <= self.width + 1 and -2 <= y <= self.height + 1):
             raise ValueError(f"click at ({x:.0f},{y:.0f}) is outside the {self.width}x{self.height} screen")
         if self.allowed_apps is not None:
@@ -569,6 +681,7 @@ class Desktop:
             if app is None or app.lower() not in self.allowed_apps:
                 raise PermissionError(f"app not allowed at ({x},{y}): {app!r}")
         self.move_to(x, y)
+        since = self.watch_hover(x, y) if watch else None
         for _ in range(clicks):
             self._sleep(self.rng.uniform(0.03, 0.14))
             xtest.fake_input(self.xd, X.ButtonPress, button)
@@ -578,6 +691,7 @@ class Desktop:
             self._sync()
             if clicks > 1:
                 self._sleep(self.rng.uniform(0.07, 0.16))
+        return since
 
     def double_click(self, x: float, y: float, *, button: int = 1) -> None:
         self.click(x, y, button=button, clicks=2)

@@ -271,9 +271,18 @@ def _check_action(act: dict, *, allow_xy: bool) -> str | None:
     return None
 
 
+def _click(desk, x: float, y: float) -> int | None:
+    """Click; on a real Desktop also watch the window around the point (hover settled first)."""
+    if hasattr(desk, "unwatch"):
+        return desk.click(x, y, watch=True)
+    desk.click(x, y)
+    return None
+
+
 def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
              planner=None, ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
-             pre_box: dict | None = None, secrets: dict | None = None) -> dict | None:
+             pre_box: dict | None = None, secrets: dict | None = None):
+    """Returns (grounding info, change seq to wait from or None, click point or None)."""
     kind = act.get("type")
     if kind == "click":
         target = act.get("target")
@@ -290,22 +299,21 @@ def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
                 x, y, info = _ground(desk, jev, jev_frame, target, planner=planner,
                                      low_conf=ground_low_conf, accept_conf=ground_accept_conf,
                                      initial=pre_box)
-            desk.click(x, y)
-            return info
-        desk.click(float(act["x"]), float(act["y"]))
-        return None
+            return info, _click(desk, x, y), (x, y)
+        x, y = float(act["x"]), float(act["y"])
+        return None, _click(desk, x, y), (x, y)
     if kind == "type":
         desk.type_text(resolve_secrets(str(act.get("text", "")), secrets))
-        return None
+        return None, None, None
     if kind == "press":
         desk.press(str(act.get("key", "Enter")))
-        return None
+        return None, None, None
     if kind == "scroll":
         desk.scroll(float(act.get("dy", 400)))
-        return None
+        return None, None, None
     if kind == "wait":
         time.sleep(min(MAX_WAIT_MS, max(0.0, float(act.get("ms", 500)))) / 1000.0)
-        return None
+        return None, None, None
     raise ActionError(f"unsupported action type: {kind!r}")
 
 
@@ -395,6 +403,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
     last_sig = None
     repeat_count = 0
     monitor_next = 0
+    watching = hasattr(desk, "unwatch")  # local change window around the action point
+    last_click_xy = None
 
     def record(step_no: int, action: dict, *, grounded=None, outcome=None,
                before_path=None, after_path=None, latency_ms=None):
@@ -681,11 +691,17 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         else:
             animated = frame_seq is not None and seq_before_act is not None and seq_before_act != frame_seq
         pre_frame = desk.get_frame() if animated else None
+        since = seq_before_act
+        if watching and kind in ("type", "press") and last_click_xy is not None:
+            # the text / key lands in the field clicked before: watch that spot
+            since = desk.watch_at(*last_click_xy) or since
         try:
-            grounded = _perform(desk, jev, jev_frame, act, planner=planner,
-                                ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf,
-                                pre_box=answers.get("box"), secrets=secrets)
+            grounded, click_since, click_xy = _perform(
+                desk, jev, jev_frame, act, planner=planner, ground_low_conf=ground_low_conf,
+                ground_accept_conf=ground_accept_conf, pre_box=answers.get("box"), secrets=secrets)
         except Exception as exc:  # noqa: BLE001  (ActionError, unknown key, app not allowed, ...)
+            if watching:
+                desk.unwatch()
             error_streak += 1
             pending.clear()
             outcome = {"error": f"{type(exc).__name__}: {exc}"[:500], "changed": False}
@@ -696,6 +712,10 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 return history, "error"
             continue
         error_streak = 0
+        if click_xy is not None:
+            last_click_xy = click_xy
+        if click_since is not None:
+            since = click_since  # hover styling before the press does not count as an effect
 
         extra: dict = {}
         if kind == "wait":
@@ -703,12 +723,15 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             changed, waited = False, min(MAX_WAIT_MS, float(act.get("ms", 500))) / 1000.0
         else:
             if hasattr(desk, "wait_for_change"):
-                after, changed, waited = desk.wait_for_change(timeout=change_timeout, since=seq_before_act)
+                after, changed, waited = desk.wait_for_change(timeout=change_timeout, since=since)
             else:
                 after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
+            local_hits = desk.unwatch() if watching else 0
             if track_activity:
                 desk.reset_activity()  # the next action's observation window starts now
-            if animated and changed:
+            if local_hits:
+                extra["local_change"] = True  # seen in the window around the action point
+            elif animated and changed:
                 # judge the action's effect outside the regions that were changing anyway
                 exclude = [a or b for a, b in zip(activity or [False] * 4096, diff_mask(frame, pre_frame))]
                 ratio = masked_ratio(pre_frame, after, exclude)
