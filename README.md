@@ -350,3 +350,16 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
   改为与"上次已报告的变化基线"比较后正常。
 - 实测 eval 3/3：form_fill 4 步 / 12.2s / 步均 1075ms；nav_click 2 步 / 8.6s / 1272ms；login_wall 1 步 blocked。
   抓帧约 8 fps（1366×800）。
+
+## P6：合并 JEV 调用 / 一次规划多步 / effort 可配
+
+- **DeepSeek effort**：Messages API 用 `thinking: {type: disabled|enabled}` + `output_config.effort`（off/low/high/max）。
+  benchmark（同一张 demo 截图，2 次）：default 0.92–1.10s、off 0.94–0.98s、low 0.93–1.78s、high 0.86–0.87s
+  —— 延迟主要被网络/排队占掉，effort 影响不明显；planner 现在默认 `SKY_DEEPSEEK_EFFORT=low`（可设 off/low/high/max）。
+- **JEV 合并**：一步一次 `jev.ask`，同一个请求里带三个问题：
+  `state`（Choice：normal/captcha_or_login/error）+ `risk`（Noul，click/press）+ `box`（Box，click 有 target）
+  → 从每步 3 次 JEV 调用降到 1 次（低置信度时才走 crop/zoom 兜底）。
+- **一次规划多步**：`DeepSeekPlanner.plan_batch(..., n=3)` 返回 `{"steps":[...]}`；orchestrator 用 pending 队列
+  依次执行，屏幕没变化时清空队列重新规划；`SKY_PLAN_BATCH` 默认 3（单步时为 1）。
+- 实测（form_fill）：4 步、**6.3s**、DeepSeek **2 次**调用（原来 4 次）、JEV **4 次**调用（原来约 9 次）。
+  eval：form 9.9s（原 12.2s）、nav 8.8s、login_wall 5.5s（合并后先规划再查状态，blocked 页多一次规划调用）。

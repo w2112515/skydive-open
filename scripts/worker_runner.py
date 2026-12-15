@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -113,12 +114,12 @@ def main() -> int:
         if planner_mode == "auto":
             from sky.jev import Jev
             from sky.planner_deepseek import DeepSeekPlanner
-            planner = DeepSeekPlanner()
+            planner = DeepSeekPlanner(reasoning_effort=os.environ.get("SKY_DEEPSEEK_EFFORT", "low"))
             jev = Jev()
             history, status = run_task(
                 desk, planner, jev, task["goal"], max_steps=min(12, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
-                should_stop=should_stop,
+                should_stop=should_stop, plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
             )
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:

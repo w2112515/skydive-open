@@ -33,12 +33,16 @@ Rules:
 
 
 class DeepSeekPlanner:
-    def __init__(self, api_key: str | None = None, model: str = "deepseek-flash", timeout: float = 120.0):
+    def __init__(self, api_key: str | None = None, model: str = "deepseek-flash", timeout: float = 120.0,
+                 reasoning_effort: str | None = None):
         self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY") or self._from_credentials()
         if not self.api_key:
             raise RuntimeError("DEEPSEEK_API_KEY not set")
         self.model = model
         self.timeout = timeout
+        # DeepSeek Messages: thinking enabled by default (server default effort). "off" disables thinking;
+        # "low" | "high" | "max" map to output_config.effort. None = server default.
+        self.reasoning_effort = reasoning_effort or os.environ.get("SKY_DEEPSEEK_EFFORT")
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "calls": 0}
 
     @staticmethod
@@ -67,6 +71,12 @@ class DeepSeekPlanner:
                 ],
             }],
         }
+        effort = (self.reasoning_effort or "").lower()
+        if effort == "off":
+            body["thinking"] = {"type": "disabled"}
+        elif effort in ("low", "high", "max"):
+            body["thinking"] = {"type": "enabled"}
+            body["output_config"] = {"effort": effort}
         r = requests.post(
             API,
             headers={"content-type": "application/json", "x-api-key": self.api_key,
@@ -93,6 +103,31 @@ class DeepSeekPlanner:
         if not m:
             raise ValueError("no JSON in planner reply: " + text[:200])
         return json.loads(m.group(0))
+
+    def plan_batch(self, goal: str, frame: bytes, history: list, n: int = 3) -> list[dict]:
+        """Ask for up to `n` actions at once; returns a list of action dicts (first is next)."""
+        recent = history[-8:]
+        prompt = (SYSTEM
+                  + "\nInstead of ONE action, return ONE JSON object: {\"steps\": [<action>, ...]} with at most "
+                  + str(n) + " actions in the order you would perform them."
+                  + "\nThe first action must be based on what you see now. Later actions may assume the previous ones "
+                    "worked as expected; if an action depends on seeing an unknown result, stop the list there."
+                  + "\nPut {\"type\":\"done\"} last only if the task will be complete after these steps."
+                  + "\nTASK: " + goal
+                  + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False))
+        text = self._chat(frame, prompt)
+        m = re.search(r"\{.*\}", text, re.S)
+        if not m:
+            return []
+        try:
+            d = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return []
+        steps = d.get("steps") if isinstance(d, dict) else None
+        if not isinstance(steps, list):
+            steps = [d] if isinstance(d, dict) and d.get("type") else []
+        out = [x for x in steps if isinstance(x, dict) and x.get("type")]
+        return out[:n]
 
     def locate(self, frame: bytes, target: str) -> dict | None:
         """Fallback grounding: ask DeepSeek directly for pixel coordinates of `target`."""

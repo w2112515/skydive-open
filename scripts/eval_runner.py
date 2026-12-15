@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -71,8 +72,9 @@ def main() -> int:
             desk.launch_browser(str(store.dir_for(name)), url=url)
             time.sleep(4)
             shots = ROOT / ".screenshots" / "eval" / t["name"]
-            history, status = run_task(desk, DeepSeekPlanner(), Jev(), t["goal"],
-                                       max_steps=8, shots=shots)
+            history, status = run_task(desk, DeepSeekPlanner(reasoning_effort=os.environ.get("SKY_DEEPSEEK_EFFORT", "low")),
+                                       Jev(), t["goal"], max_steps=8, shots=shots,
+                                       plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")))
             titles = desk.window_titles()
             if t.get("expect_blocked"):
                 passed = status == "blocked"

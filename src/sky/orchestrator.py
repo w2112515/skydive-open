@@ -1,8 +1,7 @@
 """DeepSeek (planner) + JEV (grounding/verification) + XTEST executor.
 
-Each step: screenshot -> screen-state gate -> plan -> ground (with fallback) -> act ->
-wait for visual change -> record (before/after + action + outcome + latency) -> loop.
-Planner 'done' must pass a JEV Noul check.
+Per step: latest frame -> (batched plan) -> ONE merged JEV request (state + risk + box)
+-> act -> wait for visual change -> record -> loop. Planner 'done' must pass a JEV Noul check.
 """
 from __future__ import annotations
 
@@ -15,7 +14,12 @@ from PIL import Image
 from .desktop import Desktop
 from .jev import Jev
 from .pixels import shrink_png, to_jpeg, wait_for_change
-from .planner_deepseek import DeepSeekPlanner
+
+STATE_CRITERIA = {
+    "normal": "an ordinary usable page or application",
+    "captcha_or_login": "a CAPTCHA, human verification, login wall, or two-factor prompt",
+    "error": "an error page, access denied page, or browser crash/error",
+}
 
 
 def _center(box: dict, w: int, h: int) -> tuple[float, float]:
@@ -34,15 +38,27 @@ def _save(shots: Path | None, name: str, data: bytes) -> str | None:
 
 
 def _screen_state(jev: Jev, frame: bytes) -> dict:
-    return jev.choice(
-        frame,
-        "What state is this screen in?",
-        {
-            "normal": "an ordinary usable page or application",
-            "captcha_or_login": "a CAPTCHA, human verification, login wall, or two-factor prompt",
-            "error": "an error page, access denied page, or browser crash/error",
-        },
-    )
+    return jev.choice(frame, "What state is this screen in?", STATE_CRITERIA)
+
+
+def _merged_answers(jev: Jev, frame: bytes, act: dict) -> dict:
+    """ONE JEV request: screen state (Choice) + risk (Noul) + target box (Box, clicks only)."""
+    questions: dict = {
+        "state": {"type": "choice", "instructions": "What state is this screen in?",
+                  "criteria": STATE_CRITERIA},
+    }
+    kind = act.get("type")
+    if kind in ("click", "press"):
+        desc = act.get("target") or act.get("key") or "the action"
+        questions["risk"] = {
+            "type": "noul",
+            "instructions": f"The next action is high-risk or irreversible: {kind} {desc} "
+                            "(deleting data, paying, sending messages, changing security settings, logging out).",
+        }
+    if kind == "click" and act.get("target"):
+        questions["box"] = {"type": "box", "instructions": act["target"]}
+    data = jev.ask(frame, questions)
+    return data.get("answers") or {}
 
 
 def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
@@ -94,13 +110,21 @@ def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
 
 
 def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
-             planner=None, ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5) -> dict | None:
+             planner=None, ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
+             pre_box: dict | None = None) -> dict | None:
     kind = act.get("type")
     if kind == "click":
         target = act.get("target")
         if target and jev is not None:
-            x, y, info = _ground(desk, jev, jev_frame, target, planner=planner,
-                                 low_conf=ground_low_conf, accept_conf=ground_accept_conf)
+            if pre_box and float(pre_box.get("confidence", 0)) >= ground_low_conf:
+                box = pre_box["box"]
+                x, y = _center(box, desk.width, desk.height)
+                info = {"target": target, "box": box, "confidence": pre_box.get("confidence"),
+                        "x": round(x), "y": round(y),
+                        "tries": [{"stage": "merged", "confidence": pre_box.get("confidence")}]}
+            else:
+                x, y, info = _ground(desk, jev, jev_frame, target, planner=planner,
+                                     low_conf=ground_low_conf, accept_conf=ground_accept_conf)
             desk.click(x, y)
             return info
         desk.click(float(act["x"]), float(act["y"]))
@@ -127,8 +151,9 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              change_timeout: float = 6.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
              ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
              risk_gate: bool = True, risk_threshold: float = 0.7,
-             should_stop=None) -> tuple[list, str]:
+             should_stop=None, plan_batch: int = 1) -> tuple[list, str]:
     history: list = []
+    pending: list[dict] = []
     no_change_streak = 0
     premature_done = 0
 
@@ -151,34 +176,22 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
         jev_frame = shrink_png(frame, jev_scale) if verify else frame
 
-        state = None
-        if verify:
-            state = _screen_state(jev, jev_frame)
-            if state.get("choice") != "normal" and float(state.get("confidence", 0)) >= blocked_confidence:
-                outcome = {"state": state, "reason": "screen requires a human"}
-                history.append({"step": step, "action": {"type": "blocked"}, "outcome": outcome})
-                record(step, {"type": "blocked"}, outcome=outcome, before_path=before_path)
-                return history, "blocked"
-
-        act = planner.plan(goal, to_jpeg(frame, planner_jpeg_quality), history)
+        # ---- choose the next action: pending batch -> planner batch -> single plan
+        if pending:
+            act = pending.pop(0)
+        elif plan_batch > 1 and hasattr(planner, "plan_batch"):
+            try:
+                acts = planner.plan_batch(goal, to_jpeg(frame, planner_jpeg_quality), history, plan_batch)
+            except Exception:  # noqa: BLE001
+                acts = []
+            if not acts:
+                acts = [planner.plan(goal, to_jpeg(frame, planner_jpeg_quality), history)]
+            act = acts[0]
+            pending = list(acts[1:])
+        else:
+            act = planner.plan(goal, to_jpeg(frame, planner_jpeg_quality), history)
         kind = act.get("type")
         entry = {"step": step, "action": act}
-
-        risk = None
-        if verify and risk_gate and kind in ("click", "press"):
-            desc = act.get("target") or act.get("key") or "the action"
-            risk = round(float(jev.noul(
-                jev_frame,
-                f"The next action is high-risk or irreversible: {kind} {desc} "
-                "(deleting data, paying, sending messages, changing security settings, logging out).",
-            )), 3)
-            if risk >= risk_threshold:
-                outcome = {"risk": risk, "reason": "risk gate blocked"}
-                if state is not None:
-                    outcome["state"] = state
-                history.append({"step": step, "action": act, "outcome": outcome})
-                record(step, act, outcome=outcome, before_path=before_path)
-                return history, "blocked"
 
         if kind == "done":
             p = 1.0
@@ -191,14 +204,43 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             if p >= done_confidence or not verify:
                 return history, "done"
             premature_done += 1
+            pending.clear()
             if premature_done >= 2:
                 return history, "blocked"
             continue
 
+        # ---- ONE merged JEV request: state + risk + box
+        answers: dict = {}
+        if verify and jev is not None:
+            try:
+                answers = _merged_answers(jev, jev_frame, act)
+            except Exception:  # noqa: BLE001
+                answers = {}
+
+        state = answers.get("state")
+        if state and state.get("choice") != "normal" and float(state.get("confidence", 0)) >= blocked_confidence:
+            outcome = {"state": state, "reason": "screen requires a human"}
+            history.append({"step": step, "action": act, "outcome": outcome})
+            record(step, act, outcome=outcome, before_path=before_path)
+            return history, "blocked"
+
+        risk = None
+        if risk_gate and "risk" in answers:
+            risk = round(float(answers["risk"].get("noul", 0.0)), 3)
+            if risk >= risk_threshold:
+                outcome = {"risk": risk, "reason": "risk gate blocked"}
+                if state is not None:
+                    outcome["state"] = state
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                return history, "blocked"
+
+        # ---- act
         t0 = time.time()
         base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
         grounded = _perform(desk, jev, jev_frame, act, planner=planner,
-                            ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf)
+                            ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf,
+                            pre_box=answers.get("box"))
         if kind == "wait":
             after = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
             changed, waited = False, float(act.get("ms", 500)) / 1000.0
@@ -208,6 +250,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         else:
             after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
             no_change_streak = 0 if changed else no_change_streak + 1
+        if not changed:
+            pending.clear()  # state changed less than expected -> re-plan from a fresh frame
         after_path = _save(shots, f"step-{step:02d}-after.png", after)
         latency_ms = int((time.time() - t0) * 1000)
         outcome = {"changed": changed, "wait_s": round(waited, 2),
