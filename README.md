@@ -200,3 +200,26 @@ c: display=:2 status=done steps=5
 - 调度层：账号任务队列、冷却时间、并发上限、验证码/登录墙检测后暂停；
 - 真 Chrome（不是 Chrome for Testing，界面有提示条且指纹特征不同）；
 - 流式帧（变化才截）与可选的语音输入。
+
+## 调度器 + 代理（借 dsh-superagent 的 Ticket/Assignment 模型）
+
+详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+- `src/sky/tasks.py` — SQLite：`tasks`（queued→running→done/failed/blocked）+ `assignments`（task→worker 租约、心跳）；`claim_next` 用 `BEGIN IMMEDIATE` 原子领取；`requeue_stale` 回收心跳断掉的租约。
+- `src/sky/scheduler.py` — `run_queue(db, max_workers=3)`：领取任务 → 每个任务起一个 worker 进程 → 收割；启动时先恢复被中断的 assignment。
+- `scripts/worker_runner.py` — 一个 worker：私有 Xvfb + Chromium（profile 的代理/时区/locale）→ 跑 planner → 回写 store。
+- `src/sky/proxy.py` — `LocalProxyBridge`：把带 Basic 认证的上游 HTTP 代理桥到 127.0.0.1 随机端口；CONNECT 隧道 + 请求头注入 `Proxy-Authorization`（已用 stub 上游验证）。
+- Profile 新字段：`proxy`、`timezone_id`、`locale`、`start_url`；`Desktop.launch_browser(..., proxy=, locale=, timezone_id=)`。
+
+实测（3 个任务、3 个 worker 并发，离线脚本 planner）：
+
+```
+[scheduler] start task 1..3
+task 1 done display=:0 steps=5
+task 2 done display=:1 steps=5
+task 3 done display=:2 steps=5
+requeued: 0
+  task 1 sched-a: done
+  task 2 sched-b: done
+  task 3 sched-c: done
+```

@@ -1,0 +1,142 @@
+"""Durable task store (SQLite). Modeled on dsh-superagent's Ticket/Assignment split:
+a task's lifecycle is independent of the worker that executes it. Only this module
+writes the tables; claims are transactional so several schedulers can share a DB."""
+from __future__ import annotations
+
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  goal TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  planner TEXT NOT NULL DEFAULT 'auto',
+  status TEXT NOT NULL DEFAULT 'queued',   -- queued | running | done | failed | blocked
+  report TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assignments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  worker TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',  -- running | ended
+  heartbeat_at REAL,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  report TEXT
+);
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class TaskStore:
+    def __init__(self, path: str | Path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = str(path)
+        self.conn = sqlite3.connect(self.path, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    # -- writes -------------------------------------------------------------
+    def enqueue(self, goal: str, profile: str, planner: str = "auto") -> int:
+        now = _now()
+        cur = self.conn.execute(
+            "INSERT INTO tasks(goal, profile, planner, status, created_at, updated_at) VALUES (?,?,?,'queued',?,?)",
+            (goal, profile, planner, now, now),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def claim_next(self, worker: str) -> dict | None:
+        """Atomically hand out the next queued task with a new Assignment."""
+        self.conn.isolation_level = None
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.conn.execute(
+                "SELECT * FROM tasks WHERE status='queued' ORDER BY id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                self.conn.execute("ROLLBACK")
+                return None
+            now = _now()
+            self.conn.execute(
+                "UPDATE tasks SET status='running', updated_at=? WHERE id=?", (now, row["id"])
+            )
+            cur = self.conn.execute(
+                "INSERT INTO assignments(task_id, worker, status, heartbeat_at, started_at) VALUES (?,?, 'running', ?, ?)",
+                (row["id"], worker, time.time(), now),
+            )
+            self.conn.execute("COMMIT")
+            d = dict(row)
+            d["status"] = "running"
+            d["assignment_id"] = cur.lastrowid
+            return d
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def heartbeat(self, assignment_id: int) -> None:
+        self.conn.execute(
+            "UPDATE assignments SET heartbeat_at=? WHERE id=?", (time.time(), assignment_id)
+        )
+        self.conn.commit()
+
+    def finish(self, task_id: int, status: str, report: str | None = None) -> None:
+        now = _now()
+        self.conn.execute(
+            "UPDATE tasks SET status=?, report=?, updated_at=? WHERE id=?", (status, report, now, task_id)
+        )
+        self.conn.execute(
+            "UPDATE assignments SET status='ended', ended_at=?, report=? WHERE task_id=? AND status='running'",
+            (now, report, task_id),
+        )
+        self.conn.commit()
+
+    # -- reads --------------------------------------------------------------
+    def get(self, task_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list(self, status: str | None = None) -> list[dict]:
+        if status:
+            rows = self.conn.execute("SELECT * FROM tasks WHERE status=? ORDER BY id", (status,))
+        else:
+            rows = self.conn.execute("SELECT * FROM tasks ORDER BY id")
+        return [dict(r) for r in rows]
+
+    def count(self, status: str) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM tasks WHERE status=?", (status,)).fetchone()[0])
+
+    # -- recovery -----------------------------------------------------------
+    def requeue_stale(self, max_age_seconds: float = 600.0) -> int:
+        """Assignments whose worker stopped heartbeating: end the lease and requeue the task."""
+        cutoff = time.time() - max_age_seconds
+        rows = self.conn.execute(
+            "SELECT id, task_id FROM assignments WHERE status='running' AND COALESCE(heartbeat_at, 0) < ?",
+            (cutoff,),
+        ).fetchall()
+        now = _now()
+        for r in rows:
+            self.conn.execute(
+                "UPDATE assignments SET status='ended', ended_at=?, report='stale lease requeued' WHERE id=?",
+                (now, r["id"]),
+            )
+            self.conn.execute(
+                "UPDATE tasks SET status='queued', updated_at=?, report='requeued after stale lease' WHERE id=? AND status='running'",
+                (now, r["task_id"]),
+            )
+        self.conn.commit()
+        return len(rows)
+
+    def close(self) -> None:
+        self.conn.close()

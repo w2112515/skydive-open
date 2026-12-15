@@ -26,6 +26,7 @@ class Profile:
     user_agent: str | None = None
     headless: bool = False
     args: list[str] = field(default_factory=list)
+    start_url: str | None = None
 
     def validate(self) -> None:
         if not _NAME_RE.match(self.name):

@@ -19,6 +19,7 @@ from Xlib import display as xdisplay
 from Xlib.ext import xtest
 
 from .display import Xvfb
+from .proxy import LocalProxyBridge
 
 _MODS = {
     "ctrl": "Control_L", "control": "Control_L",
@@ -55,6 +56,7 @@ class Desktop:
         self.xvfb: Xvfb | None = None
         self.xd = None
         self._procs: list[subprocess.Popen] = []
+        self._bridges: list[LocalProxyBridge] = []
         self.rng = random.Random(seed)
         self.speed = max(0.05, float(speed))
         self._x = width * 0.5
@@ -83,6 +85,9 @@ class Desktop:
             except Exception:  # noqa: BLE001
                 p.kill()
         self._procs.clear()
+        for bridge in self._bridges:
+            bridge.stop()
+        self._bridges.clear()
         if self.xd is not None:
             try:
                 self.xd.close()
@@ -100,19 +105,24 @@ class Desktop:
         self.stop()
 
     # -- launching apps like a user would -----------------------------------
-    def env(self) -> dict[str, str]:
+    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         e = dict(os.environ)
         e["DISPLAY"] = self.display
+        if extra:
+            e.update(extra)
         return e
 
-    def launch(self, argv: list[str], *, cwd: str | None = None) -> subprocess.Popen:
-        p = subprocess.Popen(argv, env=self.env(), cwd=cwd,
+    def launch(self, argv: list[str], *, cwd: str | None = None,
+               env_extra: dict[str, str] | None = None) -> subprocess.Popen:
+        p = subprocess.Popen(argv, env=self.env(env_extra), cwd=cwd,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._procs.append(p)
         return p
 
     def launch_browser(self, user_data_dir: str, *, url: str | None = None,
-                       extra_args: list[str] | None = None, binary: str | None = None) -> subprocess.Popen:
+                       extra_args: list[str] | None = None, binary: str | None = None,
+                       proxy: str | None = None, locale: str | None = None,
+                       timezone_id: str | None = None) -> subprocess.Popen:
         chrome = binary or find_browser()
         args = [
             chrome,
@@ -121,11 +131,24 @@ class Desktop:
             "--no-default-browser-check",
             f"--window-size={self.width},{self.height}",
             "--window-position=0,0",
-            "--lang=en-US",
-        ] + list(extra_args or [])
+            f"--lang={locale or 'en-US'}",
+        ]
+        if proxy:
+            proxy_url = proxy
+            if "@" in proxy:  # 带账号密码的上游代理:走本地转发器,Chrome 只连 127.0.0.1
+                bridge = LocalProxyBridge(proxy).start()
+                self._bridges.append(bridge)
+                proxy_url = bridge.url
+            args += [
+                f"--proxy-server={proxy_url}",
+                "--proxy-bypass-list=<-loopback>",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ]
+        args += list(extra_args or [])
         if url:
             args.append(url)
-        return self.launch(args)
+        env_extra = {"TZ": timezone_id} if timezone_id else None
+        return self.launch(args, env_extra=env_extra)
 
     # -- observation (pixels only) ------------------------------------------
     def _sleep(self, seconds: float) -> None:
