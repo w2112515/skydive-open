@@ -244,8 +244,8 @@ def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
 def run_task(desk: Desktop, planner, jev, goal: str, *,
              max_steps: int = 15, shots: Path | None = None, store=None, task_id: int | None = None,
              assignment_id: int | None = None, verify: bool = True, done_confidence: float = 0.8,
-             blocked_confidence: float = 0.7, no_change_limit: int = 2,
-             change_timeout: float = 6.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
+             blocked_confidence: float = 0.9, no_change_limit: int = 3,
+             change_timeout: float = 8.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
              ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
              risk_gate: bool = True, risk_threshold: float = 0.7,
              should_stop=None, plan_batch: int = 1, privacy: str = "full",
@@ -352,7 +352,10 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 and hasattr(planner, "plan_sheet")):
             sheet_attempted = True
             try:
-                cps = planner.plan_sheet(goal, to_jpeg(frame, planner_jpeg_quality))
+                done_ctx = "; ".join(
+                    f"{e.get('action', {}).get('type')} {(e.get('action', {}).get('target') or e.get('action', {}).get('text') or '')[:50]}"
+                    for e in history[-10:] if e.get("action", {}).get("type"))
+                cps = planner.plan_sheet(goal, to_jpeg(frame, planner_jpeg_quality), done_ctx)
                 if cps and cps.get("checkpoints"):
                     sheet = new_sheet(goal, cps["checkpoints"])
                     store.set_sheet(task_id, sheet)
@@ -436,6 +439,9 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                     pc = None
                 if pc is not None and pc < 0.5:
                     ok = False
+            if not ok:
+                focus_hint = (f"Checkpoint {cid} was REJECTED by the verifier (score {pc}). Do not log out or restart; "
+                              "finish that checkpoint first, then emit it again.")
             if ok and sheet is not None:
                 sheet = sheet_advance(sheet, cid)
                 if store is not None and task_id is not None:
@@ -496,7 +502,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
         # ---- merged JEV request for risk + box (state included only in the serial path)
         answers: dict = {}
-        if verify and jev is not None:
+        if verify and jev is not None and kind != "wait":
             try:
                 answers = _merged_answers(jev, jev_frame, act, include_state=not parallel_state,
                                           ask_box=cached_box is None)

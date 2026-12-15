@@ -627,3 +627,23 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
 观察：
 - 仍出现 wait 后重复动作（11–17 步来回滚/加购两次），说明提示有效但模型仍会冗余
 - checkpoint 全部通过说明粗粒度 prompt 工作正常；验证在 0.69–0.99，未出现误拒
+
+## P17：长任务速度/稳定性调优（auto sheet 实战对照）
+
+改动：
+- SYSTEM prompt：环境会自动等画面变化（~8s），不要在每个动作后加 wait；上一步成功就别重复；**除非任务要求，绝不 logout**。
+- 默认 `no_change_limit` 2→3、`change_timeout` 6→8s；`wait` 动作不调用 JEV（省 0.2s/步且不参与 no-change）。
+- **状态闸门误判**：一次点击广告关闭按钮后 JEV 把画面判成 captcha_or_login 0.84 → 直接 blocked。`blocked_confidence` 默认 0.7→**0.9**。
+- **auto sheet 的 done_context**：第 8 步才建任务单时，把最近动作历史传给 `plan_sheet()`（“ALREADY DONE, 不要再列”）——
+  之前会生成已完成的 checkpoint（“Close overlay and log in”），模型反复被拒后开始 logout/login 死循环。
+- checkpoint 被 JEV 拒绝时注入提示（不要 logout/重启，先完成它），验证阈值仍 0.5。
+
+实测（同一任务：登录 → 搜索 Blue Top → 加购 → Cart → Checkout，经 VLESS，每轮新 profile 无登录态，max_steps=45）：
+
+| 轮次 | 改动 | 结果 |
+|---|---|---|
+| long3 | 仅 auto sheet + 新 prompt | max_steps 45 步 / 257.2s，checkpoint 被拒 8 次，模型 logout/login 死循环 |
+| long4 | + done_context + no-logout 规则 + 拒绝提示 | 第 9 步被状态闸门误判 blocked（captcha_or_login 0.84），44.5s |
+| long5 | + blocked_confidence 0.9 | **done 37 步 / 233.8s / DS 28 / JEV 48**，5 个 checkpoint 里 4 个通过（0.93/0.93/0.81/0.99），第 5 个 0.2 拒绝但随后 done Noul 0.95 通过 |
+
+对比最初无任何优化的同类任务：43 步 / 414.5s / DS 29 / JEV 63。**现在 37 步 / 234s / DS 28 / JEV 48** —— 步数、时间、JEV 都有下降（不同 profile/网站状态，仍有一定误差）。

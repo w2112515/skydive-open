@@ -75,6 +75,11 @@ TASK SHEET (when present) is authoritative: every action must serve the CURRENT 
 on later checkpoints early; if you are stuck, change approach instead of repeating yourself.
 
 Rules:
+- The environment automatically waits for the screen to change after every action (up to ~8s).
+  Do NOT add a wait action after click/type/press unless you deliberately need a delay (slow loading/animation).
+- If your last action succeeded (changed=true or effect_p>=0.2), do NOT repeat it — move on to the next step.
+- Use scroll only when the element you need is not visible on screen.
+- Do NOT log out, delete the account, or start a new login session unless the task explicitly asks for it.
 - Prefer click with a semantic target; a separate grounding model will locate it and click.
 - Use type only when the right element is already focused (or after you clicked it).
 - Say done only when the expected final state is visible on screen.
@@ -278,9 +283,11 @@ class DeepSeekPlanner:
                     self.usage["calls"] += 1
                     yield a
 
-    def plan_sheet(self, goal: str, frame: bytes) -> dict | None:
-        """Create the initial persistent task sheet (3-6 ordered checkpoints) from goal + screenshot."""
+    def plan_sheet(self, goal: str, frame: bytes, done_context: str = "") -> dict | None:
+        """Create the persistent task sheet (2-5 coarse checkpoints) from goal + screenshot (+ what is done)."""
         prompt = ("You are setting up a persistent TASK SHEET for this desktop task.\nFINAL GOAL: " + goal
+                  + ("\nALREADY DONE (from the action history; do NOT list these as checkpoints): " + done_context
+                     if done_context else "")
                   + "\nLook at the screenshot and split the goal into 2-5 COARSE ordered milestones. Each milestone "
                     "must group several UI actions and be verifiable from one screenshot - never one checkpoint per "
                     "click or per field. Return ONLY JSON: {\"checkpoints\":[{\"title\":\"...\",\"done_when\":\"...\"}, ...]}"
