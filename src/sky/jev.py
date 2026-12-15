@@ -16,6 +16,7 @@ class Jev:
             raise RuntimeError("TYPESAFE_API_KEY not set")
         self.model = model
         self.timeout = timeout
+        self.usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
 
     def ask(self, image: bytes, questions: dict, *, part: str = "frame") -> dict:
         request = {
@@ -37,7 +38,12 @@ class Jev:
             timeout=self.timeout,
         )
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        u = data.get("usage") or {}
+        self.usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
+        self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
+        self.usage["calls"] += 1
+        return data
 
     def box(self, image: bytes, instructions: str) -> dict:
         """Find an element: returns {'box': {top,bottom,left,right}, 'confidence': float}."""

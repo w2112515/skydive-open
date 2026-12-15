@@ -109,14 +109,18 @@ def main() -> int:
 
         shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
         planner_mode = (task.get("planner") or "auto").lower()
+        usage = None
         if planner_mode == "auto":
             from sky.jev import Jev
             from sky.planner_deepseek import DeepSeekPlanner
+            planner = DeepSeekPlanner()
+            jev = Jev()
             history, status = run_task(
-                desk, DeepSeekPlanner(), Jev(), task["goal"], max_steps=min(12, budget_steps),
+                desk, planner, jev, task["goal"], max_steps=min(12, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
                 should_stop=should_stop,
             )
+            usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:
             history, status = run_task(
                 desk, ScriptedPlanner(profile.name), None, task["goal"],
@@ -126,7 +130,7 @@ def main() -> int:
             )
 
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
-        report = json.dumps({"status": status, "steps": len(history)}, ensure_ascii=False)
+        report = json.dumps({"status": status, "steps": len(history), "usage": usage}, ensure_ascii=False)
         store.finish(task["id"], final_status, report, assignment_id=args.assignment_id)
         if final_status == "blocked":
             from sky.notify import notify

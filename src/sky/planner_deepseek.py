@@ -39,6 +39,7 @@ class DeepSeekPlanner:
             raise RuntimeError("DEEPSEEK_API_KEY not set")
         self.model = model
         self.timeout = timeout
+        self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "calls": 0}
 
     @staticmethod
     def _from_credentials() -> str | None:
@@ -74,6 +75,11 @@ class DeepSeekPlanner:
         )
         r.raise_for_status()
         data = r.json()
+        u = data.get("usage") or {}
+        self.usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
+        self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
+        self.usage["cache_read_input_tokens"] += int(u.get("cache_read_input_tokens", 0) or 0)
+        self.usage["calls"] += 1
         return "\n".join(c.get("text", "") for c in data.get("content", []) if c.get("type") == "text").strip()
 
     def plan(self, goal: str, frame: bytes, history: list) -> dict:

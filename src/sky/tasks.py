@@ -126,7 +126,7 @@ class TaskStore:
                         ).fetchone()
                         if st is not None and st[0] and now_ts - st[0] < site_cooldown:
                             continue
-                if accept is not None and not accept(cand):
+                if accept is not None and not accept(dict(cand)):
                     continue
                 row = cand
                 break

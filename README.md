@@ -318,3 +318,23 @@ window title（`EVAL:FORM_OK` 等，经 X11 `_NET_WM_NAME` 读取），不依赖
 
 实测：停止开关（`should_stop` → `blocked / operator stop switch`）；排队中的 `evil.com` 任务在 claim 时被 `denied`；
 live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常。
+
+## P4：跨机 worker（Coordinator API）+ 成本统计
+
+- `src/sky/api.py` + `scripts/coordinator.py`：协调者 HTTP API —— `/api/claim`（事务领取 + policy 过滤 +
+  返回 profile 配置和剩余步数预算）、`/api/heartbeat`、`/api/finish`、`/api/step`、`/api/attention`、`/api/event`、
+  `/api/health`、`/api/tasks`、`/api/steps_day`；可选 `X-Sky-Token`。
+- `src/sky/remote_store.py` + `scripts/remote_worker.py`：远程 worker 轮询 `/api/claim`，在本地 Xvfb + Chromium
+  跑任务，逐步 HTTP 上报；`--once` 处理一个任务就退出。
+- 实测：coordinator + remote_worker 领取 scripted 任务 → 5 步 → `done`；steps 全部经 API 落库。
+- **成本统计**：`Jev` / `DeepSeekPlanner` 累计 token 用量，task report 带 `usage`：
+
+```json
+{"status":"done","steps":4,
+ "usage":{"deepseek":{"input_tokens":5392,"output_tokens":172,"cache_read_input_tokens":0,"calls":4},
+          "jev":{"input_tokens":17611,"output_tokens":260,"calls":9}}}
+```
+
+- 修 bug：`claim_next` 的 `accept` 收到 sqlite3.Row 而非 dict（AttributeError），已改 `dict(cand)`。
+- 还学了 Skydive 哪些做法，见 [docs/SKYDIVE-LESSONS.md](docs/SKYDIVE-LESSONS.md)：连续抓帧、语音流、实时安全栈、
+  用户输入优先、隐私保留策略、风险动作倒计时确认。
