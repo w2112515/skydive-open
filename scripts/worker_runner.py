@@ -97,7 +97,8 @@ def main() -> int:
         esc_ev = desk.start_esc2_stop()
 
         def should_stop() -> bool:
-            return (esc_ev.is_set() or (ROOT / ".state" / "STOP").exists()
+            return (esc_ev.is_set() or desk.human_moved()
+                    or (ROOT / ".state" / "STOP").exists()
                     or (ROOT / ".state" / f"STOP-{task['id']}").exists())
 
         def risk_review(info) -> bool:
@@ -146,6 +147,7 @@ def main() -> int:
                 should_stop=should_stop, plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
                 privacy=profile.privacy_mode, risk_review=risk_review,
                 initial_history=initial_history,
+                dry_run=(profile.mode == "guide"), review_all=(profile.mode == "review"),
             )
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:

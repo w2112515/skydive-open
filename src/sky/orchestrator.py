@@ -227,8 +227,9 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              should_stop=None, plan_batch: int = 1, privacy: str = "full",
              risk_review=None, initial_history: list | None = None,
              run_code_timeout: float = 20.0, verify_effect: bool = True,
-             verify_threshold: float = 0.4, verify_fail_limit: int = 2,
-             parallel_state: bool = False, stream_plan: bool = False) -> tuple[list, str]:
+             verify_threshold: float = 0.1, verify_fail_limit: int = 3,
+             parallel_state: bool = False, stream_plan: bool = False,
+             dry_run: bool = False, review_all: bool = False) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -419,12 +420,23 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             record(step, act, outcome=outcome, before_path=before_path)
             return history, "blocked"
 
+        reviewed = False
+        if verify and review_all and kind in ("click", "press") and risk_review is not None:
+            approved = bool(risk_review({"type": kind, "target": act.get("target") or act.get("key"),
+                                         "risk": answers.get("risk", {}).get("noul"), "review": "all"}))
+            reviewed = True
+            if not approved:
+                outcome = {"reason": "review not approved", "review": "all"}
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                return history, "blocked"
+
         risk = None
         if risk_gate and "risk" in answers:
             risk = round(float(answers["risk"].get("noul", 0.0)), 3)
             if risk >= risk_threshold:
-                approved = False
-                if risk_review is not None:
+                approved = reviewed
+                if not approved and risk_review is not None:
                     try:
                         approved = bool(risk_review({"type": kind,
                                                      "target": act.get("target") or act.get("key"),
@@ -443,6 +455,12 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         # ---- act
         t0 = time.time()
         base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
+        if dry_run:
+            outcome = {"dry_run": True, "planned": act, "grounded": answers.get("box")}
+            history.append({"step": step, "action": act, "outcome": outcome})
+            record(step, act, outcome=outcome, before_path=before_path)
+            continue
+
         rc_res = None
         if kind == "run_code":
             from .ptc import run_code as _run_code

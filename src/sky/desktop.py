@@ -190,6 +190,14 @@ class Desktop:
                     quiet_started = time.time()
             return self._frame, True, time.time() - t0
 
+    def human_moved(self, *, tolerance: float = 8.0) -> bool:
+        """True when the pointer is where the agent left it (no human interference)."""
+        try:
+            q = self.xd.screen().root.query_pointer()
+            return abs(q.root_x - self._x) > tolerance or abs(q.root_y - self._y) > tolerance
+        except Exception:  # noqa: BLE001
+            return False
+
     def list_windows(self) -> list[dict]:
         """Top-level windows with an application class (for app-scoped permission checks)."""
         out: list[dict] = []

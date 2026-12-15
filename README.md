@@ -500,3 +500,24 @@ JEV Box 在真实门户页上定位到 English 链接并成功跳转、最终 JE
 - 回归：eval 3/3（form 12.3s/4 步、nav 9.2s/3 步、login_wall 6.1s blocked）；store 命中/未命中的 get/put 单测通过。
 - 说明：缓存只对“同一画面 + 同一 target 反复出现”的场景生效（同页重试、多任务复用同一 profile/URL）；
   跨进程/跨机命中需要走 coordinator 的 `/api/box_cache`。
+
+## P15：输入优先 + 三种模式（assist / guide / review）
+
+- **输入优先**：`Desktop.human_moved()` 检查指针是否被移到 agent 留下的位置之外（tolerance 8px）；
+  worker 的 `should_stop` 每步检查 → 人一动鼠标就停。
+- **三种模式**（`Profile.mode`）：
+  - `assist`（默认）— 正常执行，风险动作仍走风险闸门/审阅
+  - `guide` — `dry_run=True`：只规划+定位、不执行任何动作（outcome 记 planned）
+  - `review` — `review_all=True`：每个 click/press 都先走审阅（attention + APPROVE 文件），批准才执行
+- 效果校验阈值放宽：`verify_threshold` 0.4 → **0.1**、`verify_fail_limit` 2 → 3（实测成功动作有时只给 0.06–0.26，
+  原阈值会误判）。
+
+## 最佳版本（推荐配置）
+
+- **模型**：`deepseek-flash`（V4.1-Flash-1214），`SKY_DEEPSEEK_EFFORT=low`；JEV `jev-latest`（Box/Noul/Choice）。
+- **规划**：`plan_batch=3`（默认）；`stream_plan=False`、`parallel_state=False`（实测无收益）。
+- **校验**：`verify_effect=True` + `verify_threshold=0.1`；JEV 合并请求（state+risk+box）；grounding 缓存开启。
+- **Profile**：`speed=2.0`（默认）；`privacy_mode` 生产建议 `hash` 或 `none`；`allowed_apps=["Chromium"]`；
+  `mode=assist`（要人工确认就用 `review`，只看不动用 `guide`）。
+- **多开**：coordinator + remote workers + `policy.json`（站点白名单/每日预算）；`max_per_site=1`、`site_cooldown>0`。
+- **实测基线**：eval 3/3；4 步简单任务 ~10–12s（含 4s 启动）；Wikipedia 门户 2 步 4.6s。

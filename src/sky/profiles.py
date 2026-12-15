@@ -30,6 +30,7 @@ class Profile:
     speed: float = 2.0
     privacy_mode: str = "full"  # full = save screenshots; hash = only hashes; none = nothing
     allowed_apps: list[str] | None = None  # X11 WM_CLASS allowlist for pointer clicks (None = any)
+    mode: str = "assist"  # assist = act | guide = dry-run (plan only) | review = approve every click/press
 
     def validate(self) -> None:
         if not _NAME_RE.match(self.name):

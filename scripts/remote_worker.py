@@ -79,7 +79,8 @@ def process(claim: dict, store: RemoteStore) -> None:
         esc_ev = desk.start_esc2_stop()
 
         def should_stop() -> bool:
-            return (esc_ev.is_set() or (ROOT / ".state" / "STOP").exists()
+            return (esc_ev.is_set() or desk.human_moved()
+                    or (ROOT / ".state" / "STOP").exists()
                     or (ROOT / ".state" / f"STOP-{task['id']}").exists())
 
         def risk_review(info) -> bool:
@@ -114,7 +115,9 @@ def process(claim: dict, store: RemoteStore) -> None:
             history, status = run_task(desk, planner, jev, task["goal"], max_steps=max_steps,
                                        shots=shots, store=store, task_id=task["id"], assignment_id=aid,
                                        should_stop=should_stop, privacy=profile.privacy_mode,
-                                       risk_review=risk_review, initial_history=initial_history)
+                                       risk_review=risk_review, initial_history=initial_history,
+                                       dry_run=(profile.mode == "guide"),
+                                       review_all=(profile.mode == "review"))
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:
             history, status = run_task(desk, ScriptedPlanner(profile.name), None, task["goal"],
