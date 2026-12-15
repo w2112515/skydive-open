@@ -708,3 +708,7 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
 - G 复跑（仅 monitor + high sheet）：**done 20 步 / 89.1s / DS 14 / JEV 27**（5 个 checkpoint，最后一个 0.17 被拒，done 0.95）。
 - 对比：I 19 步 / 104.8s / DS 17 / JEV 20。**组合 K 没有更好**；I 的 JEV 调用最低（性价比），G2 墙钟最快（89s）。
   单次样本、网络/网站负载波动大，这些差异不能当定论；需要多次重复（≥3 次/配置）才能比较。
+
+## P23：完整复盘与后续计划
+
+见 [docs/REVIEW.md](docs/REVIEW.md)：代码模块盘点、A–K/G2 全部实验（含失败与 caveats）、行业最佳实践对照（Anthropic Building Effective Agents、GUI agent 可靠性综述、评估纪律）、以及 P0–P3 后续计划与实验模板。
