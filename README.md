@@ -464,3 +464,19 @@ titles: ['Wikipedia, the free encyclopedia - Chromium']
 JEV Box 在真实门户页上定位到 English 链接并成功跳转、最终 JEV 确认 0.97。
 注意：这一例 `effect_p=0.24`（低于 0.4 阈值）但动作其实成功——效果级 Noul 的判据还需要校准
 （可能对“点击生效”这种笼统问法太严），否则会因为误判累计 `verify_fail_streak`。
+
+## P12：并行 JEV 状态检查 + 默认输入 speed=2.0（实测结论）
+
+- 实现 `parallel_state=True`：在调用 DeepSeek 规划的同时，用线程跑 JEV 的 state Choice，规划返回后
+  取线程结果，再把 `_merged_answers(include_state=False)` 只含 risk+box。串行路径（默认）仍是一次合并请求。
+- **实测没有明显收益**：Wikipedia 门户（2 步）并行版 5.2s（JEV 5 次调用），串行版之前是 4.6s（JEV 3 次调用）——
+  JEV state 只 0.2s，藏在 1s 的规划里省不出可观测的时间，反而多了一次 JEV 请求（done 步骤也会启动 state 线程）。
+  eval 也是噪声范围内（form 12.9s/5 步 vs 10.2s/4 步、nav 8.1s vs 8.9s）。
+  **结论：默认 `parallel_state=False`**，需要时手动开。
+- `Profile.speed` 默认从 1.0 调到 2.0（人化输入快一倍；老的已保存 profile 仍保留自己的值）。
+- 回归 eval 3/3 通过。
+
+## 结论：速度瓶颈在 DeepSeek 单次请求，不在 JEV/人化
+
+2 步 ~4.6s 的分解：DeepSeek 2 次 ≈2.4s、JEV 3 次 ≈0.6s、动作+等画面+效果验证 ≈1.6s。
+能压的只剩“少调 DeepSeek”（run_code / plan_batch 已经在做）和“人化速度”；并行 JEV 收益在噪声里。

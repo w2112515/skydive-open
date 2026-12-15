@@ -27,7 +27,7 @@ class Profile:
     headless: bool = False
     args: list[str] = field(default_factory=list)
     start_url: str | None = None
-    speed: float = 1.0
+    speed: float = 2.0
     privacy_mode: str = "full"  # full = save screenshots; hash = only hashes; none = nothing
     allowed_apps: list[str] | None = None  # X11 WM_CLASS allowlist for pointer clicks (None = any)
 

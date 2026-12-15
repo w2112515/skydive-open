@@ -81,12 +81,12 @@ def _screen_state(jev: Jev, frame: bytes) -> dict:
     return jev.choice(frame, "What state is this screen in?", STATE_CRITERIA)
 
 
-def _merged_answers(jev: Jev, frame: bytes, act: dict) -> dict:
+def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = True) -> dict:
     """ONE JEV request: screen state (Choice) + risk (Noul) + target box (Box, clicks only)."""
-    questions: dict = {
-        "state": {"type": "choice", "instructions": "What state is this screen in?",
-                  "criteria": STATE_CRITERIA},
-    }
+    questions: dict = {}
+    if include_state:
+        questions["state"] = {"type": "choice", "instructions": "What state is this screen in?",
+                              "criteria": STATE_CRITERIA}
     kind = act.get("type")
     if kind in ("click", "press"):
         desc = act.get("target") or act.get("key") or "the action"
@@ -194,7 +194,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              should_stop=None, plan_batch: int = 1, privacy: str = "full",
              risk_review=None, initial_history: list | None = None,
              run_code_timeout: float = 20.0, verify_effect: bool = True,
-             verify_threshold: float = 0.4, verify_fail_limit: int = 2) -> tuple[list, str]:
+             verify_threshold: float = 0.4, verify_fail_limit: int = 2,
+             parallel_state: bool = False) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -225,6 +226,21 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             return history, "blocked"
 
         jev_frame = shrink_png(frame, jev_scale) if verify else frame
+
+        # ---- start the JEV screen-state check in parallel with planner call
+        state_box: dict = {}
+        state_thread = None
+        if verify and jev is not None and parallel_state:
+            import threading as _threading
+
+            def _do_state(fr=jev_frame):
+                try:
+                    state_box["v"] = _screen_state(jev, fr)
+                except Exception:  # noqa: BLE001
+                    state_box["v"] = None
+
+            state_thread = _threading.Thread(target=_do_state, daemon=True)
+            state_thread.start()
 
         # ---- choose the next action: pending batch -> planner batch -> single plan
         if pending:
@@ -284,15 +300,26 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 return history, "blocked"
             continue
 
-        # ---- ONE merged JEV request: state + risk + box
+        # ---- state result (from the parallel thread when enabled)
+        state = None
+        if parallel_state and state_thread is not None:
+            state_thread.join(timeout=20)
+            state = state_box.get("v")
+            if state is None and verify and jev is not None:
+                try:
+                    state = _screen_state(jev, jev_frame)
+                except Exception:  # noqa: BLE001
+                    state = None
+
+        # ---- merged JEV request for risk + box (state included only in the serial path)
         answers: dict = {}
         if verify and jev is not None:
             try:
-                answers = _merged_answers(jev, jev_frame, act)
+                answers = _merged_answers(jev, jev_frame, act, include_state=not parallel_state)
             except Exception:  # noqa: BLE001
                 answers = {}
-
-        state = answers.get("state")
+        if not parallel_state:
+            state = answers.get("state")
         if state and state.get("choice") != "normal" and float(state.get("confidence", 0)) >= blocked_confidence:
             outcome = {"state": state, "reason": "screen requires a human"}
             history.append({"step": step, "action": act, "outcome": outcome})
