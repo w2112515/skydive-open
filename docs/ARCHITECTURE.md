@@ -41,7 +41,9 @@ enqueue_gated → TaskStore(tasks)
            → DeepSeek planner（看图出语义动作，1–3 个）
            → JEV 合并请求：Choice（页面状态）+ Noul（风险）+ Box（定位）
            → 风险 ≥ 阈值：attention(risk_review) 等人工批准
-           → XTEST 鼠标键盘 → 等画面变化（排除自己在动的区域）→ 必要时 JEV 判断效果
+           → XTEST 鼠标键盘（点击前等悬停样式稳定）→ 等画面变化：全屏 64×64 缩略图 + 动作点附近
+             480×160 全分辨率窗口（排除自己在动的区域）→ 没变化时 JEV 判断效果（仅供参考，不触发 blocked）
+           → 长任务：任务单（2–5 个 checkpoint）每次规划都注入；checkpoint 由 JEV 复核或合并请求自动推进
            → finish(task, status, report, assignment_id)   # 租约已丢则被拒
 ```
 

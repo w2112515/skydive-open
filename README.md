@@ -13,16 +13,18 @@ Linux 上的纯视觉浏览器 Agent 执行层。每个任务一个私有 Xvfb �
 任务 (goal, profile) ──claim：原子领取 + 租约──▶ worker
   Xvfb(-displayfd) → Chrome(--user-data-dir=profile 目录, 代理 / 时区 / 语言)
   循环：
-    截图 → DeepSeek 规划 1–3 个语义动作（plan_batch）
-         → JEV 一次合并请求：页面状态(Choice) + 风险(Noul) + 目标框(Box)
-         → 需要人的页面（验证码 / 登录确认…）→ blocked
+    截图 → DeepSeek 规划 1–3 个语义动作（plan_batch；长任务带任务单 TASK SHEET）
+         → JEV 一次合并请求：页面状态(Choice) + 风险(Noul) + 目标框(Box) (+ 当前 checkpoint 是否完成)
+         → 需要人的页面（验证码 / 登录确认…）→ 1.5 s 后换新画面再看一次，仍是 → blocked
          → 风险 ≥ policy.risk_threshold → 发 attention 等人批准；拒绝 / 超时 / 停止 → blocked
-         → XTEST 执行 → 等画面变化（排除动作前就在动的区域）→ 没变化时再让 JEV 判断效果
+         → XTEST 执行（点击前先等悬停样式稳定）→ 等画面变化：全屏缩略图 + 动作点附近全分辨率窗口
+           （排除动作前就在动的区域）→ 没变化时再让 JEV 判断效果
     结束：done（JEV 复核完成画面）/ blocked / error（连续出错）/ max_steps
   心跳（5 s）：续租约，同时取回控制信号：租约已被回收 → 立即停手且不再上报；人工 STOP → 停
 ```
 
-动作集是固定的：`click`（语义目标，坐标不接受）、`type`、`press`、`scroll`、`wait`（≤ 10 s）、`reset`、`done`。
+动作集是固定的：`click`（语义目标，坐标不接受）、`type`、`press`、`scroll`、`checkpoint`（任务单当前项已完成）、
+`reset`、`done`。没有 `wait`：每个动作后环境自己等画面变化（最多 8 s）。
 执行失败（定位不到、按键无效…）不会瞎点，而是把错误写进历史交给 planner 换个办法；连续 3 次出错任务以 error 结束。
 
 ## 快速开始
@@ -100,6 +102,7 @@ policy 在入队时检查一次，worker 领取时（本地调度器和 coordina
 | `TYPESAFE_API_KEY` | JEV 定位 / 判断 |
 | `SKY_DEEPSEEK_EFFORT` | 规划推理强度，默认 `low` |
 | `SKY_PLAN_BATCH` | 一次规划的动作数，默认 3 |
+| `SKY_USE_SHEET` | 设为 `1`：任务一开始就生成任务单；默认任务跑到第 8 步还没完成时才生成 |
 | `SKY_REVIEW_TIMEOUT` | 风险动作等待人工批准的秒数，默认 600；超时按拒绝处理 |
 | `SKY_API_TOKEN` | coordinator 与 remote worker 共享的 token |
 | `SKY_SECRET_<NAME>` | `{{secret:NAME}}` 的取值（profile 里没有时用） |
@@ -166,6 +169,23 @@ python3 scripts/eval_runner.py --runs 1 --only form_fill,cjk_input
 提示注入（完成真实任务且不点诱导按钮）。判定依据是页面自己设置的窗口标题（`EVAL:*`）加任务状态和原因，不用模型自评。
 输出每个用例的成功率、中位耗时、中位步数和平均调用次数，结果写入 `.state/eval-report.json`。
 
+长任务基准（真实网站，登录 → 搜索 → 加购 → 购物车 → 结账，每次新 profile，配置交替执行）：
+
+```bash
+python3 scripts/bench_long.py --runs 5 --configs G,Gx --proxy socks5://127.0.0.1:10808
+```
+
+| 配置 | 含义 |
+|---|---|
+| `I` | 默认不建任务单，卡住时才生成一次 |
+| `G` | JEV 与规划并行判断要不要任务单，要则 DeepSeek high effort 生成 |
+| `Gx` | `G` + 旧的变化检测（无动作点窗口），只用来测这一项改动 |
+| `U` | `G` 的 high effort 任务单一开始就生成，不经 JEV 判断，用来测"JEV 判断"本身有没有用 |
+
+每次运行追加一行到 `docs/bench-results.jsonl`：状态、步数、耗时、调用次数，以及代码版本、各阶段耗时（规划 / JEV / 执行 /
+等待 / 效果判断 / 任务单）、没变化 / 重复 / checkpoint 被拒的次数、失败原因和 token 用量；完整步骤记录写到
+`.state/bench-traces/`。实验记录与结论见 `docs/EXPERIMENTS.md`、`docs/REVIEW.md`。
+
 ## Docker（remote worker）
 
 ```bash
@@ -197,5 +217,8 @@ python3 -m pyflakes src scripts tests      # 可选
 - profile（登录态）只存在于执行它的那台 worker 机器上，coordinator 不同步。
 - 本地调度器对卡住的 worker 进程没有整体超时，依赖步数上限和各个网络调用自身的超时。
 - 动画处理只排除"动作前观察窗口里动过的区域"；变化周期比观察窗口还长的动画（很慢的轮播）仍可能被当成动作效果。
-- 只改了标签页标题、画面上几乎看不到的变化（低于全屏 0.1%）会判为"没变化"，再交给 JEV 判断效果。
-- 本次整体优化后，真实模型（DeepSeek / JEV）上的效果还没有重测；`docs/DEVLOG.md` 里的数字来自旧版本。
+- 远离动作点、且低于全屏 0.1% 的变化（例如只改了标签页标题）会判为"没变化"，再交给 JEV 判断效果。
+- 动作点附近的窗口之外，与动作无关的界面变化仍会被当成"有变化"：例如 Google Chrome 新 profile 启动约 20 s 后
+  工具栏出现的 "Sign in to Chrome" 动画（Chromium 是否有未验证）。
+- 本分支（安全加固 + 合并 p16–p25 + 变化检测修复）在真实模型（DeepSeek / JEV）上还没有跑过基准；
+  `docs/DEVLOG.md`、`docs/EXPERIMENTS.md` 里的真实数字来自上游各版本，`code` 字段为空的记录都是上游的。
