@@ -448,3 +448,19 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
 - 实测（真实 DeepSeek 1214 + JEV）：模型主动输出了 `run_code`，一段脚本完成 click 输入框 → type → click Submit，
   然后直接 `done`：**2 步、1 次 DeepSeek 调用、2 次 JEV 调用**（之前约 4 步 / 2 次 DeepSeek / 4 次 JEV）。
 - eval 3/3 回归通过：form 10.2s / 4 步；nav 8.9s / 3 步；login_wall 6.0s blocked。
+
+## 真实站点冒烟测试（Wikipedia 门户，无需登录）
+
+`scripts/test_live.py --url https://www.wikipedia.org/ --goal "..."`：
+
+```
+status: done steps: 2 elapsed 4.6s
+deepseek calls: 2 | jev calls: 3
+0 click English language link ... | changed True | effect 0.24
+1 done | done_check 0.97
+titles: ['Wikipedia, the free encyclopedia - Chromium']
+```
+
+JEV Box 在真实门户页上定位到 English 链接并成功跳转、最终 JEV 确认 0.97。
+注意：这一例 `effect_p=0.24`（低于 0.4 阈值）但动作其实成功——效果级 Noul 的判据还需要校准
+（可能对“点击生效”这种笼统问法太严），否则会因为误判累计 `verify_fail_streak`。
