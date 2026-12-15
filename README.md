@@ -427,3 +427,14 @@ live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常
   真实实现，不再返回 0；coordinator 新增 `/api/steps`。
 - 回归：eval 3/3（form 10.0s / 4 步 / 1042ms；nav 9.2s / 3 步 / 936ms；login_wall 6.6s blocked）；
   `tests/test_grounding.py` 3/3、`tests/test_site_limits.py` 通过；`/api/steps?task_id=1` 返回步骤、`steps_day count=4`。
+
+## P10：六项对照（PTC / 窗口作用域 / 并行 / a11y / 后台输入 / API-reference+reset）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| Code-as-action (PTC) | ✅ 已做 | planner 输出 `{"type":"run_code","code":"..."}`；受限 Python 沙箱（安全 builtin + 20s SIGALRM 超时），可用 `desk.click/move/type_text/press/scroll/wait/wait_change/size`，设 `result=` 返回。实测一段脚本在 form 页面完成 click/type/click，title 变 `EVAL:FORM_OK` |
+| API reference + reset | ✅ 已做 | SYSTEM prompt 写明 desk API 与全部动作；新增 `{"type":"reset"}` 清空 pending 与 streak |
+| App/窗口级作用域 + 授权 | ⚠️ 部分 | `Desktop.list_windows()` / `app_at(x,y)` / `Profile.allowed_apps`（WM_CLASS 白名单，click 前校验）；实测 Chromium 窗口被识别、白名单 click 通过。**仍整屏捕获，没有按窗口截图/键盘作用域** |
+| 并行工具调用 | ⚠️ 部分 | JEV 多题合并成一次请求已做（state+risk+box）；与 planner 并行未做 |
+| 可选 a11y 提示 | ❌ 未做 | 保持纯视觉路线，未接 AT-SPI |
+| 后台输入优先 | ❌ 未做 | 仍是 XTEST 前台输入 |

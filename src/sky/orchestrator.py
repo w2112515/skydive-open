@@ -177,7 +177,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
              risk_gate: bool = True, risk_threshold: float = 0.7,
              should_stop=None, plan_batch: int = 1, privacy: str = "full",
-             risk_review=None, initial_history: list | None = None) -> tuple[list, str]:
+             risk_review=None, initial_history: list | None = None,
+             run_code_timeout: float = 20.0) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -240,6 +241,15 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         kind = act.get("type")
         entry = {"step": step, "action": act}
 
+        if kind == "reset":
+            pending.clear()
+            no_change_streak = 0
+            premature_done = 0
+            outcome = {"reset": True}
+            history.append({"step": step, "action": act, "outcome": outcome})
+            record(step, act, outcome=outcome, before_path=before_path)
+            continue
+
         if kind == "done":
             p = 1.0
             if verify:
@@ -295,9 +305,15 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         # ---- act
         t0 = time.time()
         base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
-        grounded = _perform(desk, jev, jev_frame, act, planner=planner,
-                            ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf,
-                            pre_box=answers.get("box"))
+        rc_res = None
+        if kind == "run_code":
+            from .ptc import run_code as _run_code
+            rc_res = _run_code(desk, str(act.get("code", "")), timeout=run_code_timeout)
+            grounded = None
+        else:
+            grounded = _perform(desk, jev, jev_frame, act, planner=planner,
+                                ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf,
+                                pre_box=answers.get("box"))
         if kind == "wait":
             after = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
             changed, waited = False, float(act.get("ms", 500)) / 1000.0
@@ -313,6 +329,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         latency_ms = int((time.time() - t0) * 1000)
         outcome = {"changed": changed, "wait_s": round(waited, 2),
                    "no_change_streak": no_change_streak, "latency_ms": latency_ms}
+        if rc_res is not None:
+            outcome["run_code"] = rc_res
         if risk is not None:
             outcome["risk"] = risk
         if state is not None:

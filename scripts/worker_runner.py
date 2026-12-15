@@ -76,7 +76,7 @@ def main() -> int:
     pstore = ProfileStore(ROOT / ".profiles")
     profile = pstore.load(task["profile"])
     pstore.save(profile)
-    desk = Desktop(1366, 800, speed=profile.speed).start()
+    desk = Desktop(1366, 800, speed=profile.speed, allowed_apps=profile.allowed_apps).start()
     try:
         url = profile.start_url or (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
         desk.launch_browser(

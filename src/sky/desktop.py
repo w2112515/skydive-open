@@ -50,7 +50,8 @@ class Desktop:
     """One private Xvfb desktop. Grab frames with `grab()`, act with mouse/keyboard methods."""
 
     def __init__(self, width: int = 1366, height: int = 800, display: str | None = None,
-                 *, seed: int | None = None, speed: float = 1.0):
+                 *, seed: int | None = None, speed: float = 1.0,
+                 allowed_apps: list[str] | None = None):
         self.width = width
         self.height = height
         self._display_name = display
@@ -72,6 +73,7 @@ class Desktop:
         self._change_cond = threading.Condition(self._frame_lock)
         self._cap_stats = {"frames": 0, "changes": 0, "interval": 0.0}
         self._esc2_event = None
+        self.allowed_apps = [a.lower() for a in allowed_apps] if allowed_apps else None
 
     # -- lifecycle ----------------------------------------------------------
     @property
@@ -187,6 +189,38 @@ class Desktop:
                     last = self._change_seq
                     quiet_started = time.time()
             return self._frame, True, time.time() - t0
+
+    def list_windows(self) -> list[dict]:
+        """Top-level windows with an application class (for app-scoped permission checks)."""
+        out: list[dict] = []
+        try:
+            root = self.xd.screen().root
+            for w in root.query_tree().children:
+                try:
+                    if w.get_attributes().map_state != X.IsViewable:
+                        continue
+                    cls = w.get_wm_class()
+                    if not cls:
+                        continue
+                    g = w.get_geometry()
+                    title = w.get_wm_name()
+                    if isinstance(title, bytes):
+                        title = title.decode("utf-8", "ignore")
+                    out.append({"id": w.id, "class": str(cls[1]), "instance": str(cls[0]),
+                                "title": str(title or ""), "x": g.x, "y": g.y,
+                                "width": g.width, "height": g.height})
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def app_at(self, x: float, y: float) -> str | None:
+        """Which application class owns the window under (x, y)."""
+        for w in self.list_windows():
+            if w["x"] <= x < w["x"] + w["width"] and w["y"] <= y < w["y"] + w["height"]:
+                return w["class"]
+        return None
 
     def start_esc2_stop(self, *, interval: float = 1.0) -> threading.Event:
         """Global listener: pressing Escape twice within `interval` seconds sets the event."""
@@ -386,6 +420,10 @@ class Desktop:
         self._sync()
 
     def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1) -> None:
+        if self.allowed_apps is not None:
+            app = self.app_at(x, y)
+            if app is None or app.lower() not in self.allowed_apps:
+                raise PermissionError(f"app not allowed at ({x},{y}): {app!r}")
         self.move_to(x, y)
         for _ in range(clicks):
             self._sleep(self.rng.uniform(0.03, 0.14))

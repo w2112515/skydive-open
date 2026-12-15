@@ -31,7 +31,16 @@ Return EXACTLY ONE JSON object and nothing else. Allowed actions:
 {"type":"press","key":"<key or chord: Enter, Tab, Esc, ctrl+l ...>"}
 {"type":"scroll","dy":<pixels>}
 {"type":"wait","ms":<ms>}
+{"type":"run_code","code":"<short python using the desk API>"}
+{"type":"reset"}
 {"type":"done"}
+
+run_code: a python snippet runs in one model turn with the `desk` API (no imports, no file/network):
+  desk.click(x, y) / desk.move(x, y) / desk.type_text(text) / desk.press(key)
+  desk.scroll(dy) / desk.wait(ms) / desk.wait_change(timeout=6.0) -> bool / desk.size() -> (w, h)
+  Set `result = <something small>` to report back. Use it for multi-step sequences, loops or
+  conditionals (e.g. scroll until something appears). Plain actions remain fine for a single step.
+`reset` clears the pending plan and streak counters when you are stuck.
 
 Rules:
 - Prefer click with a semantic target; a separate grounding model will locate it and click.

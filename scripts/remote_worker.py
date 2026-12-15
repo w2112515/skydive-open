@@ -61,7 +61,7 @@ def process(claim: dict, store: RemoteStore) -> None:
     if aid is not None:
         threading.Thread(target=beat, daemon=True).start()
 
-    desk = Desktop(1366, 800, speed=profile.speed).start()
+    desk = Desktop(1366, 800, speed=profile.speed, allowed_apps=profile.allowed_apps).start()
     try:
         url = profile.start_url or (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
         desk.launch_browser(str(pstore.dir_for(profile.name)), url=url, proxy=profile.proxy,
