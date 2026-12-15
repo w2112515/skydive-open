@@ -490,3 +490,13 @@ JEV Box 在真实门户页上定位到 English 链接并成功跳转、最终 JE
 - 原因分析：流式动作是基于**旧画面**规划的，执行时画面已经变；加上我们的每步验证（等变化 + effect Noul）
   是串行阻塞的，流的“边写边做”收益被吞掉，还多了重规划导致的额外步数。
 - 结论：保留 `plan_stream` 能力但默认关（`stream_plan=True` 可试）；真正要发挥流式，需要把验证也做并行/异步。
+
+## P14：定位缓存（Stagehand 式 cache）
+
+- `box_cache` 表：`key, box(JSON), confidence, created_at`；key = `sha1(jev_frame)[:20] + "|" + target.lower()`。
+- `TaskStore.get_box_cache()` / `put_box_cache()`；coordinator 新增 `GET/POST /api/box_cache`；`RemoteStore` 同步补齐。
+- orchestrator：click 带 target 时先查缓存；命中就把缓存框直接当 `pre_box`，并且**合并请求里不再带 box 题**
+  （省 JEV 输入 token）；未命中则把新 box 回写缓存。无 store（如 eval）时退回进程内 `_BOX_MEM`（上限 500）。
+- 回归：eval 3/3（form 12.3s/4 步、nav 9.2s/3 步、login_wall 6.1s blocked）；store 命中/未命中的 get/put 单测通过。
+- 说明：缓存只对“同一画面 + 同一 target 反复出现”的场景生效（同页重试、多任务复用同一 profile/URL）；
+  跨进程/跨机命中需要走 coordinator 的 `/api/box_cache`。

@@ -61,3 +61,11 @@ class RemoteStore:
     def list_steps(self, task_id: int) -> list[dict]:
         data = self._call("GET", f"/api/steps?task_id={int(task_id)}")
         return list((data or {}).get("steps", []))
+
+    def get_box_cache(self, key: str) -> dict | None:
+        from urllib.parse import quote
+        data = self._call("GET", "/api/box_cache?key=" + quote(key))
+        return (data or {}).get("value")
+
+    def put_box_cache(self, key: str, box: dict, confidence: float | None = None) -> None:
+        self._call("POST", "/api/box_cache", {"key": key, "box": box, "confidence": confidence})

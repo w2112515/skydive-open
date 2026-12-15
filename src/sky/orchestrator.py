@@ -81,7 +81,40 @@ def _screen_state(jev: Jev, frame: bytes) -> dict:
     return jev.choice(frame, "What state is this screen in?", STATE_CRITERIA)
 
 
-def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = True) -> dict:
+_BOX_MEM: dict = {}
+
+
+def _box_key(frame: bytes, target: str) -> str:
+    return hashlib.sha1(frame).hexdigest()[:20] + "|" + target.strip().lower()
+
+
+def _box_cache_get(store, key: str) -> dict | None:
+    if store is not None and hasattr(store, "get_box_cache"):
+        try:
+            v = store.get_box_cache(key)
+            if v:
+                return v
+        except Exception:  # noqa: BLE001
+            pass
+    return _BOX_MEM.get(key)
+
+
+def _box_cache_put(store, key: str, box: dict | None) -> None:
+    if not box:
+        return
+    if store is not None and hasattr(store, "put_box_cache"):
+        try:
+            store.put_box_cache(key, box.get("box") or {}, box.get("confidence"))
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    if len(_BOX_MEM) > 500:
+        _BOX_MEM.clear()
+    _BOX_MEM[key] = box
+
+
+def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = True,
+                    ask_box: bool = True) -> dict:
     """ONE JEV request: screen state (Choice) + risk (Noul) + target box (Box, clicks only)."""
     questions: dict = {}
     if include_state:
@@ -95,7 +128,7 @@ def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = Tru
             "instructions": f"The next action is high-risk or irreversible: {kind} {desc} "
                             "(deleting data, paying, sending messages, changing security settings, logging out).",
         }
-    if kind == "click" and act.get("target"):
+    if ask_box and kind == "click" and act.get("target"):
         questions["box"] = {"type": "box", "instructions": act["target"]}
     data = jev.ask(frame, questions)
     return data.get("answers") or {}
@@ -358,13 +391,26 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 except Exception:  # noqa: BLE001
                     state = None
 
+        # ---- grounding cache: (jev_frame hash, target) -> box
+        box_cache_key = None
+        cached_box = None
+        if kind == "click" and act.get("target"):
+            box_cache_key = _box_key(jev_frame, str(act["target"]))
+            cached_box = _box_cache_get(store, box_cache_key)
+
         # ---- merged JEV request for risk + box (state included only in the serial path)
         answers: dict = {}
         if verify and jev is not None:
             try:
-                answers = _merged_answers(jev, jev_frame, act, include_state=not parallel_state)
+                answers = _merged_answers(jev, jev_frame, act, include_state=not parallel_state,
+                                          ask_box=cached_box is None)
             except Exception:  # noqa: BLE001
                 answers = {}
+        if (cached_box is None and box_cache_key is not None
+                and isinstance(answers.get("box"), dict)):
+            _box_cache_put(store, box_cache_key, answers["box"])
+        if box_cache_key is not None and cached_box is None and "box" in answers:
+            pass
         if not parallel_state:
             state = answers.get("state")
         if state and state.get("choice") != "normal" and float(state.get("confidence", 0)) >= blocked_confidence:
@@ -405,7 +451,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         else:
             grounded = _perform(desk, jev, jev_frame, act, planner=planner,
                                 ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf,
-                                pre_box=answers.get("box"))
+                                pre_box=(cached_box or answers.get("box")))
         if kind == "wait":
             after = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
             changed, waited = False, float(act.get("ms", 500)) / 1000.0

@@ -63,6 +63,11 @@ def make_handler(db_path: str, *, policy_path: str | None = None, token: str | N
                 if u.path == "/api/steps_day":
                     profile = (parse_qs(u.query).get("profile") or [""])[0]
                     return self._json(200, {"count": st.count_steps_day(profile)})
+                if u.path == "/api/box_cache":
+                    from urllib.parse import parse_qs as _pq
+                    key = (_pq(u.query).get("key") or [""])[0]
+                    v = st.get_box_cache(key) if key else None
+                    return self._json(200, {"hit": v is not None, "value": v})
                 if u.path == "/api/steps":
                     tid = int((parse_qs(u.query).get("task_id") or ["0"])[0])
                     return self._json(200, {"steps": st.list_steps(tid)})
@@ -124,6 +129,10 @@ def make_handler(db_path: str, *, policy_path: str | None = None, token: str | N
                     aid = st.raise_attention(int(body["task_id"]), str(body.get("kind", "blocked")),
                                              str(body.get("question", "")))
                     return self._json(200, {"ok": True, "id": aid})
+                if u.path == "/api/box_cache":
+                    st.put_box_cache(str(body.get("key", "")), body.get("box") or {},
+                                     body.get("confidence"))
+                    return self._json(200, {"ok": True})
                 if u.path == "/api/event":
                     st.add_event(str(body.get("type", "event")), body.get("detail"))
                     return self._json(200, {"ok": True})

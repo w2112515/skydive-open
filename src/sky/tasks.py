@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS workers (
   current_assignment INTEGER,
   tasks_done INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS box_cache (
+  key TEXT PRIMARY KEY,
+  box TEXT NOT NULL,
+  confidence REAL,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS plans (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id INTEGER NOT NULL,
@@ -379,6 +385,24 @@ class TaskStore:
             d["alive"] = bool(d.get("last_seen") and now - float(d["last_seen"]) <= alive_within)
             out.append(d)
         return out
+
+    # -- grounding cache -----------------------------------------------------
+    def get_box_cache(self, key: str) -> dict | None:
+        row = self.conn.execute("SELECT box, confidence FROM box_cache WHERE key=?", (key,)).fetchone()
+        if not row:
+            return None
+        try:
+            return {"box": json.loads(row["box"]), "confidence": row["confidence"]}
+        except (ValueError, TypeError):
+            return None
+
+    def put_box_cache(self, key: str, box: dict, confidence: float | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO box_cache(key, box, confidence, created_at) VALUES (?,?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET box=excluded.box, confidence=excluded.confidence,"
+            " created_at=excluded.created_at",
+            (key, json.dumps(box, ensure_ascii=False), confidence, _now()))
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
