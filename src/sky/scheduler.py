@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 
+from .policy import Policy
 from .tasks import TaskStore
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,9 +21,19 @@ DEFAULT_WORKER = ROOT / "scripts" / "worker_runner.py"
 def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None = None,
               worker_script: str | Path | None = None, stale_after: float = 600.0,
               poll: float = 0.5, env: dict | None = None, verbose: bool = True,
-              max_per_site: int | None = 1, site_cooldown: float = 0.0) -> dict:
+              max_per_site: int | None = 1, site_cooldown: float = 0.0,
+              policy_path: str | Path | None = None) -> dict:
     store = TaskStore(db_path)
     requeued = store.requeue_stale(stale_after)
+    policy = Policy.load(policy_path)
+
+    def accept(t):
+        return policy.site_allowed(t.get("site") or "")
+
+    # policy may have changed since enqueue: re-check queued tasks before claiming
+    for t in store.list("queued"):
+        if not accept(t):
+            store.mark_denied(t["id"], "site not allowed by current policy")
     if planner:
         # allow forcing the planner for every queued task (tests / scheduled runs)
         store.conn.execute("UPDATE tasks SET planner=? WHERE status='queued'", (planner,))
@@ -34,11 +45,14 @@ def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None 
         while len(procs) < max_workers:
             seq += 1
             task = store.claim_next(f"worker-{os.getpid()}-{seq}",
-                                    max_per_site=max_per_site, site_cooldown=site_cooldown)
+                                    max_per_site=max_per_site, site_cooldown=site_cooldown,
+                                    accept=accept)
             if task is None:
                 break
             cmd = [sys.executable, str(worker_script), "--db", str(db_path), "--task-id", str(task["id"]),
                    "--assignment-id", str(task["assignment_id"])]
+            if policy_path:
+                cmd += ["--policy", str(policy_path)]
             p = subprocess.Popen(cmd, env=env)
             procs[p.pid] = (p, task)
             if verbose:
@@ -56,10 +70,10 @@ def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None 
         if not procs and store.count("queued") == 0:
             break
         if not procs:
-            # queued but nothing claimed: avoid a busy loop
-            time.sleep(poll)
-            if store.count("queued") == 0:
+            # 剩下的 queued 全被 policy 拒了就直接退出,否则等冷却/限额
+            if not any(accept(t) for t in store.list("queued")):
                 break
+            time.sleep(poll)
         time.sleep(poll)
     summary = {
         "requeued": requeued,

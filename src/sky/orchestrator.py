@@ -126,7 +126,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              blocked_confidence: float = 0.7, no_change_limit: int = 2,
              change_timeout: float = 6.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
              ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
-             risk_gate: bool = True, risk_threshold: float = 0.7) -> tuple[list, str]:
+             risk_gate: bool = True, risk_threshold: float = 0.7,
+             should_stop=None) -> tuple[list, str]:
     history: list = []
     no_change_streak = 0
     premature_done = 0
@@ -141,6 +142,13 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
     for step in range(max_steps):
         frame = desk.grab(fmt="png")
         before_path = _save(shots, f"step-{step:02d}-before.png", frame)
+
+        if should_stop is not None and should_stop():
+            outcome = {"reason": "operator stop switch", "stopped": True}
+            history.append({"step": step, "action": {"type": "stopped"}, "outcome": outcome})
+            record(step, {"type": "stopped"}, outcome=outcome, before_path=before_path)
+            return history, "blocked"
+
         jev_frame = shrink_png(frame, jev_scale) if verify else frame
 
         state = None

@@ -13,6 +13,7 @@ class Policy:
     allowed_sites: list[str] | None = None          # None = allow any; e.g. ["example.com", ".reddit.com"]
     max_tasks_per_profile_per_day: int | None = None
     max_tasks_per_site_per_day: int | None = None
+    max_steps_per_profile_per_day: int | None = None
     max_steps_per_task: int = 15
     risk_threshold: float = 0.7
 

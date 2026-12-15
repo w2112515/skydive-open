@@ -101,7 +101,7 @@ class TaskStore:
         return int(cur.lastrowid)
 
     def claim_next(self, worker: str, *, max_per_site: int | None = None,
-                   site_cooldown: float = 0.0) -> dict | None:
+                   site_cooldown: float = 0.0, accept=None) -> dict | None:
         """Atomically hand out the next queued task that respects per-site limits."""
         self.conn.isolation_level = None
         try:
@@ -126,6 +126,8 @@ class TaskStore:
                         ).fetchone()
                         if st is not None and st[0] and now_ts - st[0] < site_cooldown:
                             continue
+                if accept is not None and not accept(cand):
+                    continue
                 row = cand
                 break
             if row is None:
@@ -300,6 +302,19 @@ class TaskStore:
             "INSERT INTO source_state(source_id, last_fired, cursor) VALUES (?,?,?)"
             " ON CONFLICT(source_id) DO UPDATE SET last_fired=excluded.last_fired, cursor=excluded.cursor",
             (source_id, lf, c))
+        self.conn.commit()
+
+    def count_steps_day(self, profile: str, day: str | None = None) -> int:
+        day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM steps s JOIN tasks t ON t.id=s.task_id"
+            " WHERE t.profile=? AND substr(s.created_at,1,10)=?", (profile, day)).fetchone()
+        return int(row[0])
+
+    def mark_denied(self, task_id: int, reason: str) -> None:
+        self.conn.execute("UPDATE tasks SET status='denied', report=?, updated_at=? WHERE id=? AND status='queued'",
+                          (reason, _now(), task_id))
+        self.add_event("policy_denied_at_claim", json.dumps({"task_id": task_id, "reason": reason}, ensure_ascii=False))
         self.conn.commit()
 
     def close(self) -> None:

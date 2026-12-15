@@ -1,0 +1,16 @@
+[
+  {
+    "id": "daily-open",
+    "type": "schedule",
+    "every_seconds": 86400,
+    "goal": "Open example.com, scroll the feed for a bit, then stop.",
+    "profile": "account-1",
+    "site": "example.com",
+    "planner": "auto"
+  },
+  {
+    "id": "inbox",
+    "type": "inbox",
+    "path": ".state/inbox.jsonl"
+  }
+]

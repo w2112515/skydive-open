@@ -1,0 +1,8 @@
+{
+  "allowed_sites": ["example.com", ".example.org"],
+  "max_tasks_per_profile_per_day": 50,
+  "max_tasks_per_site_per_day": 200,
+  "max_steps_per_profile_per_day": 2000,
+  "max_steps_per_task": 15,
+  "risk_threshold": 0.7
+}

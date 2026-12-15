@@ -301,3 +301,20 @@ window title（`EVAL:FORM_OK` 等，经 X11 `_NET_WM_NAME` 读取），不依赖
 - login_wall 任务 → `blocked` → attention 行 + 通知日志生成；
 - daemon `--once`：schedule 触发 → 入队 → worker 完成（`task 1 done steps=5`）；
 - 开启风险闸门后 eval 复跑 **3/3**（12.7s / 7.9s / 4.3s blocked）。
+
+## P3.5：claim 时重查 policy / 每日步数预算 / 急停 + 实时预览 / 代理出口自检
+
+- **claim 时重查 policy**：`scheduler.run_queue(..., policy_path=...)` 在领取前按当前 policy 过滤，
+  不再符合条件的 queued 任务标记为 `denied`（事件 `policy_denied_at_claim`）；`claim_next(accept=...)` 支持过滤。
+- **每账号每日步数预算**：`Policy.max_steps_per_profile_per_day`；worker 启动时用
+  `TaskStore.count_steps_day(profile)` 算剩余额度，超额直接 `blocked: daily step budget exhausted`，
+  否则把 `max_steps` 压到剩余额度内。
+- **急停开关**：`scripts/live_view.py`（默认 http://127.0.0.1:8765）——任务表 + 每任务最新截图；
+  `POST /stop?task=N` 写 `.state/STOP-<N>`（`/resume` 删除）。worker 的 `should_stop` 在每步开始时检查，
+  命中后本步记为 `operator stop switch` 并返回 blocked。
+- **worker 代理出口自检**：profile 配了 `proxy` 时，启动浏览器后过同一代理调 `check_egress`，
+  结果写 `events(egress)`，时区不一致会给 warning。
+- **示例配置**：`examples/policy.json`、`examples/sources.json`、`examples/inbox.jsonl`。
+
+实测：停止开关（`should_stop` → `blocked / operator stop switch`）；排队中的 `evil.com` 任务在 claim 时被 `denied`；
+live view 的 `/`、`/shot/1`（200，34KB）、`/stop`、`/resume` 全部正常。

@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from sky.desktop import Desktop  # noqa: E402
 from sky.orchestrator import run_task  # noqa: E402
+from sky.policy import Policy  # noqa: E402
 from sky.profiles import ProfileStore  # noqa: E402
 from sky.tasks import TaskStore  # noqa: E402
 
@@ -45,6 +46,7 @@ def main() -> int:
     ap.add_argument("--db", required=True)
     ap.add_argument("--task-id", type=int, required=True)
     ap.add_argument("--assignment-id", type=int, default=None)
+    ap.add_argument("--policy", default=None)
     args = ap.parse_args()
 
     store = TaskStore(args.db)
@@ -52,6 +54,8 @@ def main() -> int:
     if not task:
         print("task not found", args.task_id)
         return 2
+
+    policy = Policy.load(args.policy or (ROOT / ".state" / "policy.json"))
 
     # 心跳线程:用自己的连接,长任务不会被 requeue_stale 误回收
     stop_hb = threading.Event()
@@ -80,20 +84,45 @@ def main() -> int:
         )
         time.sleep(4)
 
+        if profile.proxy:
+            try:
+                from sky.egress import check_egress, summarize_egress
+                eg = summarize_egress(check_egress(profile.proxy), expected_timezone=profile.timezone_id)
+                store.add_event("egress", json.dumps(eg, ensure_ascii=False))
+                print(f"egress: {eg.get('ip')} {eg.get('country')} tz={eg.get('timezone')}", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                store.add_event("egress_error", str(exc))
+
+        def should_stop() -> bool:
+            return ((ROOT / ".state" / "STOP").exists()
+                    or (ROOT / ".state" / f"STOP-{task['id']}").exists())
+
+        budget_steps = 999
+        if policy.max_steps_per_profile_per_day is not None:
+            remaining = policy.max_steps_per_profile_per_day - store.count_steps_day(profile.name)
+            if remaining <= 0:
+                store.finish(task["id"], "blocked", "daily step budget exhausted",
+                             assignment_id=args.assignment_id)
+                print(f"task {task['id']} blocked: daily step budget exhausted", flush=True)
+                return 0
+            budget_steps = remaining
+
         shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
         planner_mode = (task.get("planner") or "auto").lower()
         if planner_mode == "auto":
             from sky.jev import Jev
             from sky.planner_deepseek import DeepSeekPlanner
             history, status = run_task(
-                desk, DeepSeekPlanner(), Jev(), task["goal"], max_steps=12, shots=shots,
-                store=store, task_id=task["id"], assignment_id=args.assignment_id,
+                desk, DeepSeekPlanner(), Jev(), task["goal"], max_steps=min(12, budget_steps),
+                shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
+                should_stop=should_stop,
             )
         else:
             history, status = run_task(
-                desk, ScriptedPlanner(profile.name), None, task["goal"], max_steps=8,
+                desk, ScriptedPlanner(profile.name), None, task["goal"],
+                max_steps=min(8, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
-                verify=False,
+                verify=False, should_stop=should_stop,
             )
 
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
