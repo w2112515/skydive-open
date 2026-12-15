@@ -35,7 +35,8 @@ def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None 
             task = store.claim_next(f"worker-{os.getpid()}-{seq}")
             if task is None:
                 break
-            cmd = [sys.executable, str(worker_script), "--db", str(db_path), "--task-id", str(task["id"])]
+            cmd = [sys.executable, str(worker_script), "--db", str(db_path), "--task-id", str(task["id"]),
+                   "--assignment-id", str(task["assignment_id"])]
             p = subprocess.Popen(cmd, env=env)
             procs[p.pid] = (p, task)
             if verbose:

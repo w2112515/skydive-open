@@ -14,8 +14,8 @@
 | Assignment | `assignments` 表一行：task → worker 租约 + heartbeat | 一个 task 可先后由不同 worker 执行 |
 | Executor | `scripts/worker_runner.py` 进程：Xvfb + Chromium + proxy | 不共享内存；通过 store 汇报 |
 | Engine 单写者 + 事务 | `TaskStore.claim_next()`：`BEGIN IMMEDIATE` 原子领取 | 多个 scheduler 共用一个 DB 也安全 |
-| Outbox / effects | **TODO**：动作先落库再执行（每步一条），用于审计与恢复 | 现在只有任务级记录 |
-| Question for a person | 验证码/登录墙 → task `blocked` + report，人工接管 | **TODO**：检测与状态流转 |
+| Outbox / effects | `steps` 表已记录每步 action/grounded/outcome/截图/耗时（执行后落库）；先落库再执行的真 Outbox 仍 **TODO** | 已可回放与统计 |
+| Question for a person | 每步 JEV Choice 检测 captcha/login/error → `blocked` + report；通知人工与回复恢复仍 **TODO** | 检测与状态已实现 |
 | Resume interrupted | `TaskStore.requeue_stale()`：心跳过期的 assignment 回收、任务重排 | 已实现 |
 
 ## 借来的几条原则

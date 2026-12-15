@@ -26,6 +26,9 @@ Rules:
 - Prefer click with a semantic target; a separate grounding model will locate it and click.
 - Use type only when the right element is already focused (or after you clicked it).
 - Say done only when the expected final state is visible on screen.
+- History entries carry "outcome": {"changed": bool, "done_check": float, "state": ...}.
+  If your last action produced changed=false, do not repeat it blindly - try another approach.
+  If a done_check was below 0.8, the page was not actually complete - keep fixing it.
 """
 
 

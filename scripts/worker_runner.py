@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""One task -> one worker process -> one private Xvfb desktop. Updates the task store."""
+"""One task -> one worker process -> one private Xvfb desktop. Heartbeat + step log + task store."""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from sky.agent_desktop import run_desktop_agent  # noqa: E402
 from sky.desktop import Desktop  # noqa: E402
+from sky.orchestrator import run_task  # noqa: E402
 from sky.profiles import ProfileStore  # noqa: E402
 from sky.tasks import TaskStore  # noqa: E402
 
@@ -20,25 +21,30 @@ INPUT_XY = (460, 474)
 SUBMIT_XY = (300, 574)
 
 
-def scripted_planner(name: str):
-    def planner(goal, frame, history):
+class ScriptedPlanner:
+    """Offline planner for the demo page (no model calls)."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def plan(self, goal, frame, history):
         n = len(history)
         if n == 0:
             return {"type": "click", "x": INPUT_XY[0], "y": INPUT_XY[1]}
         if n == 1:
-            return {"type": "type", "text": f"User {name}"}
+            return {"type": "type", "text": f"User {self.name}"}
         if n == 2:
             return {"type": "click", "x": SUBMIT_XY[0], "y": SUBMIT_XY[1]}
         if n == 3:
             return {"type": "wait", "ms": 200}
         return {"type": "done"}
-    return planner
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
     ap.add_argument("--task-id", type=int, required=True)
+    ap.add_argument("--assignment-id", type=int, default=None)
     args = ap.parse_args()
 
     store = TaskStore(args.db)
@@ -46,6 +52,21 @@ def main() -> int:
     if not task:
         print("task not found", args.task_id)
         return 2
+
+    # 心跳线程:用自己的连接,长任务不会被 requeue_stale 误回收
+    stop_hb = threading.Event()
+
+    def beat():
+        hb = TaskStore(args.db)
+        try:
+            while not stop_hb.wait(10):
+                if args.assignment_id is not None:
+                    hb.heartbeat(args.assignment_id)
+        finally:
+            hb.close()
+
+    if args.assignment_id is not None:
+        threading.Thread(target=beat, daemon=True).start()
 
     desk = Desktop(1366, 800).start()
     try:
@@ -59,28 +80,32 @@ def main() -> int:
         )
         time.sleep(4)
 
+        shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
         planner_mode = (task.get("planner") or "auto").lower()
         if planner_mode == "auto":
             from sky.jev import Jev
-            from sky.orchestrator import run_task
             from sky.planner_deepseek import DeepSeekPlanner
-            history, status = run_task(desk, DeepSeekPlanner(), Jev(), task["goal"], max_steps=12)
+            history, status = run_task(
+                desk, DeepSeekPlanner(), Jev(), task["goal"], max_steps=12, shots=shots,
+                store=store, task_id=task["id"], assignment_id=args.assignment_id,
+            )
         else:
-            history, status = run_desktop_agent(
-                desk, scripted_planner(profile.name), task["goal"], max_steps=8, fmt="png"
+            history, status = run_task(
+                desk, ScriptedPlanner(profile.name), None, task["goal"], max_steps=8,
+                shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
+                verify=False,
             )
 
-        shots = ROOT / ".screenshots" / "tasks"
-        shots.mkdir(parents=True, exist_ok=True)
-        (shots / f"task-{task['id']}-final.png").write_bytes(desk.grab(fmt="png"))
+        final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
         report = json.dumps({"status": status, "steps": len(history)}, ensure_ascii=False)
-        store.finish(task["id"], "done" if status == "done" else "failed", report)
+        store.finish(task["id"], final_status, report, assignment_id=args.assignment_id)
         print(f"task {task['id']} {status} display={desk.display} steps={len(history)}", flush=True)
     except Exception as exc:  # noqa: BLE001
-        store.finish(task["id"], "failed", f"error: {exc}")
+        store.finish(task["id"], "failed", f"error: {exc}", assignment_id=args.assignment_id)
         print(f"task {task['id']} failed: {exc}", flush=True)
         return 1
     finally:
+        stop_hb.set()
         desk.stop()
         store.close()
     return 0

@@ -223,3 +223,24 @@ requeued: 0
   task 2 sched-b: done
   task 3 sched-c: done
 ```
+
+## P0：每步验证 + 心跳 + 步骤落库 + blocked（已实现）
+
+- **屏幕状态闸门**：每步先让 JEV 做 Choice（normal / captcha_or_login / error），置信度 ≥0.7 的非 normal 直接 `blocked`。
+- **等待画面变化**：动作后用 `pixels.wait_for_change` 轮询截图（64×64 灰度差分，比例阈值 0.001，6s 超时），不再固定 sleep。
+- **done 校验**：planner 说 done 时让 JEV Noul 判断「截图显示任务已完成」，`< 0.8` 就把 done_check 回喂给 planner 继续；连续两次假完成 → blocked。
+- **卡住检测**：连续 2 步无画面变化 → `blocked`。
+- **步骤落库**：`steps` 表（task/assignment/step_no/action/grounded/outcome/before+after 截图路径/latency_ms），可回放、可统计。
+- **worker 心跳**：独立线程每 10s 更新 assignment heartbeat；scheduler 传 `--assignment-id`，finish 按租约关闭 assignment。
+
+实测（auto 路径，DeepSeek + JEV）：
+
+```
+task 1 done display=:0 steps=4
+0 click target="text input with placeholder 'Your name'" → JEV conf 0.86 (458,484) changed=true
+1 type "Ada Lovelace" changed=true
+2 click target="Submit button" → JEV conf 0.93 (307,576) changed=true
+3 done → done_check 1.0
+```
+
+离线调度器 3 并发复测同样通过，每任务 5 条步骤记录（含耗时与 before/after 截图路径）。

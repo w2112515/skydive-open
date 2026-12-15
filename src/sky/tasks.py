@@ -3,6 +3,7 @@ a task's lifecycle is independent of the worker that executes it. Only this modu
 writes the tables; claims are transactional so several schedulers can share a DB."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -18,6 +19,19 @@ CREATE TABLE IF NOT EXISTS tasks (
   report TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS steps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  assignment_id INTEGER,
+  step_no INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  grounded TEXT,
+  outcome TEXT,
+  before_path TEXT,
+  after_path TEXT,
+  latency_ms INTEGER,
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS assignments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,16 +105,47 @@ class TaskStore:
         )
         self.conn.commit()
 
-    def finish(self, task_id: int, status: str, report: str | None = None) -> None:
+    def finish(self, task_id: int, status: str, report: str | None = None,
+               assignment_id: int | None = None) -> None:
         now = _now()
         self.conn.execute(
             "UPDATE tasks SET status=?, report=?, updated_at=? WHERE id=?", (status, report, now, task_id)
         )
-        self.conn.execute(
-            "UPDATE assignments SET status='ended', ended_at=?, report=? WHERE task_id=? AND status='running'",
-            (now, report, task_id),
+        if assignment_id is not None:
+            self.conn.execute(
+                "UPDATE assignments SET status='ended', ended_at=?, report=? WHERE id=?",
+                (now, report, assignment_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE assignments SET status='ended', ended_at=?, report=? WHERE task_id=? AND status='running'",
+                (now, report, task_id),
+            )
+        self.conn.commit()
+
+    def assignment_alive(self, assignment_id: int) -> bool:
+        row = self.conn.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone()
+        return bool(row and row["status"] == "running")
+
+    def add_step(self, task_id: int, step_no: int, action: dict, *, assignment_id: int | None = None,
+                 grounded: dict | None = None, outcome: dict | None = None,
+                 before_path: str | None = None, after_path: str | None = None,
+                 latency_ms: int | None = None) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO steps(task_id, assignment_id, step_no, action, grounded, outcome, before_path, after_path, latency_ms, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (task_id, assignment_id, step_no,
+             json.dumps(action, ensure_ascii=False),
+             json.dumps(grounded, ensure_ascii=False) if grounded is not None else None,
+             json.dumps(outcome, ensure_ascii=False) if outcome is not None else None,
+             before_path, after_path, latency_ms, _now()),
         )
         self.conn.commit()
+        return int(cur.lastrowid)
+
+    def list_steps(self, task_id: int) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM steps WHERE task_id=? ORDER BY id", (task_id,))
+        return [dict(r) for r in rows]
 
     # -- reads --------------------------------------------------------------
     def get(self, task_id: int) -> dict | None:
