@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS workers (
   current_assignment INTEGER,
   tasks_done INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS sheets (
+  task_id INTEGER PRIMARY KEY,
+  sheet TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS box_cache (
   key TEXT PRIMARY KEY,
   box TEXT NOT NULL,
@@ -402,6 +407,23 @@ class TaskStore:
             " ON CONFLICT(key) DO UPDATE SET box=excluded.box, confidence=excluded.confidence,"
             " created_at=excluded.created_at",
             (key, json.dumps(box, ensure_ascii=False), confidence, _now()))
+        self.conn.commit()
+
+    # -- persistent task sheet ------------------------------------------------
+    def get_sheet(self, task_id: int) -> dict | None:
+        row = self.conn.execute("SELECT sheet FROM sheets WHERE task_id=?", (int(task_id),)).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["sheet"])
+        except (ValueError, TypeError):
+            return None
+
+    def set_sheet(self, task_id: int, sheet: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO sheets(task_id, sheet, updated_at) VALUES (?,?,?)"
+            " ON CONFLICT(task_id) DO UPDATE SET sheet=excluded.sheet, updated_at=excluded.updated_at",
+            (int(task_id), json.dumps(sheet, ensure_ascii=False), _now()))
         self.conn.commit()
 
     def close(self) -> None:

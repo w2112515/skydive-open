@@ -148,6 +148,7 @@ def main() -> int:
                 privacy=profile.privacy_mode, risk_review=risk_review,
                 initial_history=initial_history,
                 dry_run=(profile.mode == "guide"), review_all=(profile.mode == "review"),
+                use_sheet=os.environ.get("SKY_USE_SHEET", "0") == "1",
             )
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:

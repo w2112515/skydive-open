@@ -69,7 +69,7 @@ def process(claim: dict, store: RemoteStore) -> None:
         time.sleep(4)
 
         mode = (task.get("planner") or "auto").lower()
-        max_steps = 12 if mode == "auto" else 8
+        max_steps = 30 if mode == "auto" else 8
         if budget is not None:
             max_steps = min(max_steps, int(budget))
         if max_steps <= 0:
@@ -117,7 +117,8 @@ def process(claim: dict, store: RemoteStore) -> None:
                                        should_stop=should_stop, privacy=profile.privacy_mode,
                                        risk_review=risk_review, initial_history=initial_history,
                                        dry_run=(profile.mode == "guide"),
-                                       review_all=(profile.mode == "review"))
+                                       review_all=(profile.mode == "review"),
+                                       use_sheet=os.environ.get("SKY_USE_SHEET", "0") == "1")
             usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
         else:
             history, status = run_task(desk, ScriptedPlanner(profile.name), None, task["goal"],

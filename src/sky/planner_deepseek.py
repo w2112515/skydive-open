@@ -10,7 +10,18 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from .tasksheet import sheet_block
+
 API = "https://api.deepseek.com/anthropic/v1/messages"
+
+
+def _sheet_and_hint(sheet, hint: str = "") -> str:
+    parts = []
+    if sheet:
+        parts.append("\n" + sheet_block(sheet))
+    if hint:
+        parts.append("\nNOTE: " + hint)
+    return "".join(parts)
 
 
 def _session() -> requests.Session:
@@ -47,6 +58,7 @@ Return EXACTLY ONE JSON object and nothing else. Allowed actions:
 {"type":"scroll","dy":<pixels>}
 {"type":"wait","ms":<ms>}
 {"type":"run_code","code":"<short python using the desk API>"}
+{"type":"checkpoint","id":<N>}
 {"type":"reset"}
 {"type":"done"}
 
@@ -57,7 +69,10 @@ run_code: a python snippet runs in one model turn with the `desk` API (no import
   conditionals (e.g. scroll until something appears). Prefer run_code when you can already plan
   2+ deterministic UI steps in one go (e.g. click a field then type); use single actions when the
   next step depends on seeing the result. Plain actions remain fine for a single step.
-`reset` clears the pending plan and streak counters when you are stuck.
+`checkpoint` marks the current TASK SHEET checkpoint as done (after it is visibly complete) and moves
+the current objective to the next one. `reset` clears the pending plan and streak counters when stuck.
+TASK SHEET (when present) is authoritative: every action must serve the CURRENT checkpoint; never work
+on later checkpoints early; if you are stuck, change approach instead of repeating yourself.
 
 Rules:
 - Prefer click with a semantic target; a separate grounding model will locate it and click.
@@ -131,7 +146,8 @@ class DeepSeekPlanner:
         self.usage["calls"] += 1
         return "\n".join(c.get("text", "") for c in data.get("content", []) if c.get("type") == "text").strip()
 
-    def plan(self, goal: str, frame: bytes, history: list, recent_plans: list | None = None) -> dict:
+    def plan(self, goal: str, frame: bytes, history: list, recent_plans: list | None = None,
+             sheet: dict | None = None, hint: str = "") -> dict:
         recent = history[-10:]
         plans_txt = ""
         if recent_plans:
@@ -139,7 +155,7 @@ class DeepSeekPlanner:
                          "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
         prompt = ("TASK: " + goal
                   + "\nHISTORY (actions already taken): " + json.dumps(recent, ensure_ascii=False)
-                  + plans_txt
+                  + plans_txt + _sheet_and_hint(sheet, hint)
                   + "\nReturn the next JSON action only.")
         text = self._chat(frame, prompt)
         obj = _first_json(text)
@@ -148,7 +164,8 @@ class DeepSeekPlanner:
         return obj
 
     def plan_batch(self, goal: str, frame: bytes, history: list, n: int = 3,
-                   recent_plans: list | None = None) -> list[dict]:
+                   recent_plans: list | None = None, sheet: dict | None = None,
+                   hint: str = "") -> list[dict]:
         """Ask for up to `n` actions at once; returns a list of action dicts (first is next)."""
         recent = history[-8:]
         plans_txt = ""
@@ -162,7 +179,7 @@ class DeepSeekPlanner:
                   + "\nPut {\"type\":\"done\"} last only if the task will be complete after these steps."
                   + "\nTASK: " + goal
                   + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False)
-                  + plans_txt)
+                  + plans_txt + _sheet_and_hint(sheet, hint))
         text = self._chat(frame, prompt)
         d = _first_json(text)
         if not isinstance(d, dict):
@@ -175,7 +192,7 @@ class DeepSeekPlanner:
 
 
     def plan_stream(self, goal: str, frame: bytes, history: list, n: int = 3,
-                    recent_plans: list | None = None):
+                    recent_plans: list | None = None, sheet: dict | None = None, hint: str = ""):
         """Stream actions as JSON lines (NDJSON); yields each action as soon as its line is complete."""
         recent = history[-8:]
         plans_txt = ""
@@ -189,6 +206,7 @@ class DeepSeekPlanner:
                   "worked as expected. Use the same action rules as before."
                   + "\nTASK: " + goal
                   + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False) + plans_txt
+                  + _sheet_and_hint(sheet, hint)
                   + "\nOutput one JSON object per line now.")
         media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
         body = {
@@ -259,6 +277,22 @@ class DeepSeekPlanner:
                 if isinstance(a, dict) and a.get("type"):
                     self.usage["calls"] += 1
                     yield a
+
+    def plan_sheet(self, goal: str, frame: bytes) -> dict | None:
+        """Create the initial persistent task sheet (3-6 ordered checkpoints) from goal + screenshot."""
+        prompt = ("You are setting up a persistent TASK SHEET for this desktop task.\nFINAL GOAL: " + goal
+                  + "\nLook at the screenshot and split the goal into 2-5 COARSE ordered milestones. Each milestone "
+                    "must group several UI actions and be verifiable from one screenshot - never one checkpoint per "
+                    "click or per field. Return ONLY JSON: {\"checkpoints\":[{\"title\":\"...\",\"done_when\":\"...\"}, ...]}"
+                    " with at most 5 checkpoints and no extra text.")
+        text = self._chat(frame, prompt)
+        d = _first_json(text)
+        if not isinstance(d, dict):
+            return None
+        cps = d.get("checkpoints")
+        if not isinstance(cps, list) or not cps:
+            return None
+        return {"checkpoints": cps[:6]}
 
     def locate(self, frame: bytes, target: str) -> dict | None:
         """Fallback grounding: ask DeepSeek directly for pixel coordinates of `target`."""

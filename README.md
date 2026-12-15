@@ -576,3 +576,25 @@ titles: ['Automation Exercise - Checkout - Chromium']
 - 走了一些弯路（重复搜索、重复加购、等广告）→ 43 步、6.9 分钟；说明**长任务的回调/收束仍然靠模型临场判断，没有结构化进度跟踪**
 - 多处成功动作的 `effect_p` 只有 0.06–0.25，阈值 0.1 + `>=0.2` 覆盖是关键
 - 修复：`wait` 动作不改变画面属于正常，不再触发“no-change 清空 pending”（之前每次 wait 都会丢计划重新调用 DeepSeek）
+
+## P16：常驻任务单（Task Sheet）+ checkpoint 进度追踪 + 重复动作提醒
+
+思路参考：Anthropic 的“todo list / 进度文件 + 每一步重读目标”、Manus 的 `todo.md` recitation、OpenHands 的 plan 事件、
+Skyvern 的 workflow blocks、OSWorld 的 checkpoint 评分。
+
+- `src/sky/tasksheet.py`：`{goal, checkpoints:[{id,title,done_when,status,done}], current}`
+  - 每个 planner 调用都注入 `TASK SHEET` 块：FINAL GOAL + 各 checkpoint 状态 + CURRENT CHECKPOINT
+  - 指令：每个动作必须服务当前 checkpoint；完成后发 `{"type":"checkpoint","id":N}`；卡住时换方法而非重复
+- `tasks.py` 新表 `sheets(task_id, sheet, updated_at)`，`get_sheet/set_sheet` 持久化（重排后可恢复）
+- 首次进入任务（`use_sheet`）时 `planner.plan_sheet()` 生成 **2–5 个粗粒度 milestone**（原先生成的过细，5 个
+  “点字段/输入” 的微步骤，已改 prompt 要求每 checkpoint 覆盖多个 UI 动作）
+- `checkpoint` 动作会经 JEV Noul 验证（<0.5 拒绝推进），通过后 `advance()` 并写库
+- 重复动作提醒：同一动作连续无进展时，下一轮 prompt 注入 NOTE（`You repeated the same action with no progress ...`）
+- worker 的 `max_steps` 从 12 提到 **30**（真实注册需要 30 步）；`use_sheet` 默认 **False**，用 `SKY_USE_SHEET=1` 开启
+
+实测（SauceDemo 登录，verify=True，max_steps 10–12）：
+- 第一轮 10 步 max_steps：sheet = Focus Username / Enter username / Enter password / Click Login / Verify Products；
+  第 1 步 checkpoint 被拒（0.02），第 5 步（0.94）、第 8 步（0.51）通过
+- 粗粒度 prompt 后：sheet = Fill in the login form / Submit login and verify inventory；
+  第 6 步被拒（0.07），第 10 步通过（0.77），第 11 步被拒（0.37）—— 12 步内没有跑完（无 sheet 时同样登录只需 2 步）
+- 结论：机制工作正常，但**在短任务上增加了明显步数和调用成本**；默认关闭，只在长任务/多阶段任务开

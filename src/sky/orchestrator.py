@@ -16,6 +16,8 @@ from PIL import Image
 from .desktop import Desktop
 from .jev import Jev
 from .pixels import shrink_png, to_jpeg, wait_for_change
+from .tasksheet import advance as sheet_advance
+from .tasksheet import current_checkpoint, new_sheet
 
 STATE_CRITERIA = {
     "normal": "an ordinary usable page or application",
@@ -251,7 +253,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              run_code_timeout: float = 20.0, verify_effect: bool = True,
              verify_threshold: float = 0.1, verify_fail_limit: int = 3,
              parallel_state: bool = False, stream_plan: bool = False,
-             dry_run: bool = False, review_all: bool = False) -> tuple[list, str]:
+             dry_run: bool = False, review_all: bool = False, use_sheet: bool = False) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -263,6 +265,25 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             recent_plans = store.recent_plans(task_id, 3)
         except Exception:  # noqa: BLE001
             recent_plans = []
+
+    sheet = None
+    if use_sheet and store is not None and task_id is not None:
+        try:
+            sheet = store.get_sheet(task_id)
+        except Exception:  # noqa: BLE001
+            sheet = None
+        if sheet is None and hasattr(planner, "plan_sheet") and verify:
+            try:
+                f0 = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
+                cps = planner.plan_sheet(goal, to_jpeg(f0, planner_jpeg_quality))
+                if cps and cps.get("checkpoints"):
+                    sheet = new_sheet(goal, cps["checkpoints"])
+                    store.set_sheet(task_id, sheet)
+            except Exception:  # noqa: BLE001
+                sheet = None
+    last_sig = None
+    repeat_count = 0
+    focus_hint = ""
 
     def record(step_no: int, action: dict, *, grounded=None, outcome=None,
                before_path=None, after_path=None, latency_ms=None):
@@ -289,17 +310,24 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         acts: list[dict] = []
         if plan_batch > 1 and hasattr(planner, "plan_batch"):
             try:
-                acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans)
+                acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans,
+                                          sheet=sheet, hint=focus_hint)
             except TypeError:
                 try:
-                    acts = planner.plan_batch(goal, img, history, plan_batch)
+                    acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans)
+                except TypeError:
+                    try:
+                        acts = planner.plan_batch(goal, img, history, plan_batch)
+                    except Exception:  # noqa: BLE001
+                        acts = []
                 except Exception:  # noqa: BLE001
                     acts = []
             except Exception:  # noqa: BLE001
                 acts = []
         if not acts:
             try:
-                acts = [planner.plan(goal, img, history, recent_plans=recent_plans)]
+                acts = [planner.plan(goal, img, history, recent_plans=recent_plans,
+                                     sheet=sheet, hint=focus_hint)]
             except TypeError:
                 acts = [planner.plan(goal, img, history)]
         return acts
@@ -342,10 +370,13 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 _img = to_jpeg(frame, planner_jpeg_quality)
                 _hist = list(history)
                 _rp = list(recent_plans)
+                _sheet = sheet
+                _hint = focus_hint
 
-                def _stream_worker(q=stream_q, img=_img, hist=_hist, rp=_rp):
+                def _stream_worker(q=stream_q, img=_img, hist=_hist, rp=_rp, sh=_sheet, hi=_hint):
                     try:
-                        for a in planner.plan_stream(goal, img, hist, plan_batch, recent_plans=rp):
+                        for a in planner.plan_stream(goal, img, hist, plan_batch, recent_plans=rp,
+                                                     sheet=sh, hint=hi):
                             q.put(a)
                     except Exception:  # noqa: BLE001
                         pass
@@ -376,6 +407,33 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 recent_plans = (recent_plans + [{"steps": acts}])[-3:]
         kind = act.get("type")
         entry = {"step": step, "action": act}
+
+        if kind == "checkpoint":
+            cid = act.get("id")
+            cur = current_checkpoint(sheet) if sheet else None
+            pc = None
+            ok = True
+            if verify and jev is not None and cur is not None:
+                try:
+                    pc = round(float(jev.noul(jev_frame, "The current checkpoint is complete: "
+                                              + str(cur.get("title", "")))), 3)
+                except Exception:  # noqa: BLE001
+                    pc = None
+                if pc is not None and pc < 0.5:
+                    ok = False
+            if ok and sheet is not None:
+                sheet = sheet_advance(sheet, cid)
+                if store is not None and task_id is not None:
+                    try:
+                        store.set_sheet(task_id, sheet)
+                    except Exception:  # noqa: BLE001
+                        pass
+                outcome = {"checkpoint": cid, "done_check": pc, "sheet_status": "advanced"}
+            else:
+                outcome = {"checkpoint": cid, "done_check": pc, "sheet_status": "rejected"}
+            history.append({"step": step, "action": act, "outcome": outcome})
+            record(step, act, outcome=outcome, before_path=before_path)
+            continue
 
         if kind == "reset":
             pending.clear()
@@ -542,6 +600,19 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
             outcome["state"] = state
         entry["grounded"] = grounded
         entry["outcome"] = outcome
+        sig = json.dumps([act.get("type"), act.get("target"), act.get("text"), act.get("key")],
+                         ensure_ascii=False, sort_keys=True)
+        progressed = bool(changed) or (effect_p is not None and effect_p >= 0.2) or kind == "wait"
+        if sig == last_sig and not progressed:
+            repeat_count += 1
+        else:
+            repeat_count = 0
+        last_sig = sig
+        if repeat_count >= 1:
+            focus_hint = ("You repeated the same action with no progress - do NOT repeat it; change approach "
+                          "or target, and re-read the TASK SHEET.")
+        elif progressed:
+            focus_hint = ""
         history.append(entry)
         record(step, act, grounded=grounded, outcome=outcome, before_path=before_path,
                after_path=after_path, latency_ms=latency_ms)
