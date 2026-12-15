@@ -502,7 +502,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
         else:
             after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
             no_change_streak = 0 if changed else no_change_streak + 1
-        if not changed:
+        if not changed and kind != "wait":
             pending.clear()  # state changed less than expected -> re-plan from a fresh frame
             _drain_stream()
         effect_p = None

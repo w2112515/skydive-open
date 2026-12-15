@@ -558,3 +558,21 @@ titles: ['Swag Labs - Chromium']
   4. 点击输入框/单选按钮的视觉变化小于像素阈值、误判 no-change → 用 JEV `effect_p >= 0.2` 作为有效覆盖；
   5. 状态闸门把普通登录页判为 captcha → 增加 `login_form`。
 - 风险闸门在 Create Account 处触发（reviewed=1），经 `risk_review` 批准后继续 —— 人工审阅流程工作正常。
+
+## 真实站点长任务：登录 → 搜索 → 加购 → 结账（Automation Exercise）
+
+账号 `skydive.tester.978450@mailinator.com`（此前注册），经 VLESS socks5 代理，max_steps=45：
+
+```
+status: done  steps: 43  elapsed 414.5s
+deepseek calls: 29 | jev calls: 63 | reviews: 2
+titles: ['Automation Exercise - Checkout - Chromium']
+```
+
+截图确认：`/checkout` 页面、`Logged in as Skydive Tester`、Address Details 已出现。
+
+观察：
+- 中途有广告弹窗/保存密码弹窗/未登录跳转，agent 都能绕回来；真正登录发生在第 20–27 步（进入 checkout 才要求登录）
+- 走了一些弯路（重复搜索、重复加购、等广告）→ 43 步、6.9 分钟；说明**长任务的回调/收束仍然靠模型临场判断，没有结构化进度跟踪**
+- 多处成功动作的 `effect_p` 只有 0.06–0.25，阈值 0.1 + `>=0.2` 覆盖是关键
+- 修复：`wait` 动作不改变画面属于正常，不再触发“no-change 清空 pending”（之前每次 wait 都会丢计划重新调用 DeepSeek）
