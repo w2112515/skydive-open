@@ -39,6 +39,22 @@ def to_jpeg(data: bytes, quality: int = 80) -> bytes:
     return buf.getvalue()
 
 
+def montage_jpeg(frames: list[bytes], cols: int = 2, scale: float = 0.5, quality: int = 80) -> bytes:
+    """Compose recent frames (oldest first, last = current) into one JPEG grid."""
+    imgs = [Image.open(io.BytesIO(f)).convert("RGB") for f in frames]
+    if not imgs:
+        raise ValueError("no frames")
+    w, h = imgs[0].size
+    tw, th = max(1, int(w * scale)), max(1, int(h * scale))
+    rows = (len(imgs) + cols - 1) // cols
+    canvas = Image.new("RGB", (tw * cols, th * rows), (245, 245, 245))
+    for i, im in enumerate(imgs):
+        canvas.paste(im.resize((tw, th)), ((i % cols) * tw, (i // cols) * th))
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
 def shrink_png(data: bytes, scale: float = 0.75) -> bytes:
     """Downscale a screenshot (JEV returns normalised boxes, so coordinates stay valid)."""
     if scale >= 1.0:

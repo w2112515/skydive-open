@@ -737,3 +737,21 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
 - 验证3（把 `checkpoint_conf` 降到 0.7）：3/3，23/31/45 步，80.0/136.6/342.2s，DS 15/20/36，JEV 47/59/53
 - **G++ 合计 8/9 成功**；中位 31 步 / 136.6s / DS 20 / JEV 49（G 基线 n=3：2/3，中位 28 步 / 115.5s / DS 20 / JEV 58）
 - 结论：G++ 成功率更高，JEV 调用略低；步数与耗时没有全面优势（还有一次 45 步循环）。下一步应针对循环本身（重复动作/滚动循环检测）而不是继续调阈值。
+
+## P27：接入 DeepSeek 官方能力（Tool Calls / OCR / Files API / 多帧 / Search-Fetch）
+
+- **Tool Calls（默认开，SKY_USE_TOOLS=0 可关）**：planner 新增 `_tool_schema()`（工具 `computer_actions`，
+  `steps:[action...]`，覆盖 click/type/press/scroll/run_code/checkpoint/search/fetch/reset/done）与 `_chat_tool()`；
+  `plan()` / `plan_batch()` 优先走官方 Anthropic 格式 tool calling，失败回退旧的 JSON 文本解析。
+- **图像多帧（multi_frame 默认 2）**：`pixels.montage_jpeg()` 把最近帧按时间顺序拼一张 2×1 网格（0.5 缩放，最后一格=当前画面），
+  planner 收到“历史帧+当前帧”而不是单张；SYSTEM 说明“最后一张是当前屏幕”。
+- **官方 OCR（默认开，SKY_DS_OCR=0 可关）**：`candidates.ocr_lines_deepseek()` 调 `POST /v1/tools/ocr`
+  （purpose=text_recognition）。OCR 只给文字无坐标 → 自主模式候选点击改用 JEV Box 定位；失败回退本地 tesseract（带坐标）。
+- **Files API（SKY_USE_FILES_API=1 开）**：planner 上传图片一次（sha1 缓存 64 条）→ 请求用
+  `{"type":"image","source":{"type":"file","file_id":...}}` + `anthropic-beta: files-api-2025-04-14`；
+  手动验证：上传 200、文件引用 200、planner.plan 成功。
+- **Search / Fetch**：`src/sky/websearch.py`（POST /v1/tools/search、/v1/tools/fetch）；新动作
+  `{"type":"search","query":...}`、`{"type":"fetch","url":...}`，结果（标题/链接/摘要 或 Markdown 正文前 1500 字）
+  写入 history 供 planner 参考；SYSTEM 已列出。
+- 回归：eval 3/3（form 10.9s/4 步；nav 23.7s/3 步，一次 fallback——多帧拼图下 locator 置信度偏低；
+  login_wall 7.2s blocked）；Tool calls / Files API / OCR / Search 均单独 smoke 通过。

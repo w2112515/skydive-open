@@ -110,8 +110,14 @@ def run_jev_task(desk, jev, goal: str, *, planner=None, max_steps: int = 30,
         base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
         t0 = time.time()
         if kind == "click":
-            b = pick["box"]
-            desk.click((b["left"] + b["right"]) / 2.0, (b["top"] + b["bottom"]) / 2.0)
+            b = pick.get("box")
+            if b:
+                desk.click((b["left"] + b["right"]) / 2.0, (b["top"] + b["bottom"]) / 2.0)
+            else:
+                bb = jev.box(jev_frame, pick.get("target") or pick.get("text") or pick["label"])
+                bx = bb.get("box") or {}
+                desk.click((bx.get("left", 0.45) + bx.get("right", 0.55)) / 2.0 * desk.width,
+                           (bx.get("top", 0.45) + bx.get("bottom", 0.55)) / 2.0 * desk.height)
         elif kind == "type":
             desk.type_text(str(act.get("text", "")))
         elif kind == "press":

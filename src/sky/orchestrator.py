@@ -15,7 +15,7 @@ from PIL import Image
 
 from .desktop import Desktop
 from .jev import Jev
-from .pixels import shrink_png, to_jpeg, wait_for_change
+from .pixels import montage_jpeg, shrink_png, to_jpeg, wait_for_change
 from .tasksheet import advance as sheet_advance
 from .tasksheet import current_checkpoint, new_sheet
 
@@ -259,7 +259,8 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              dry_run: bool = False, review_all: bool = False, use_sheet: bool = False,
              auto_sheet: bool = True, auto_sheet_after: int = 8,
              monitor_sheet: bool = False, monitor_interval: int = 3,
-             on_demand_sheet: bool = False, checkpoint_conf: float = 0.7) -> tuple[list, str]:
+             on_demand_sheet: bool = False, checkpoint_conf: float = 0.7,
+             multi_frame: int = 2) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
@@ -301,6 +302,14 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                            before_path=before_path, after_path=after_path, latency_ms=latency_ms)
 
     stream_q = None
+    prev_frames: list[bytes] = []
+
+    def _planner_img() -> bytes:
+        fr = prev_frames[-max(1, multi_frame):] if prev_frames else []
+        if len(fr) > 1:
+            return montage_jpeg(fr, cols=2, scale=0.5, quality=planner_jpeg_quality)
+        cur = fr[-1] if fr else (desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png"))
+        return to_jpeg(cur, planner_jpeg_quality)
 
     def _drain_stream():
         nonlocal stream_q
@@ -342,6 +351,9 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
     for step in range(max_steps):
         frame = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
+        if multi_frame > 1:
+            prev_frames.append(frame)
+            prev_frames = prev_frames[-multi_frame:]
         before_path = _save(shots, f"step-{step:02d}-before.png", frame, privacy)
 
         if should_stop is not None and should_stop():
@@ -413,7 +425,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 import queue as _queue
                 import threading as _threading
                 stream_q = _queue.Queue()
-                _img = to_jpeg(frame, planner_jpeg_quality)
+                _img = _planner_img()
                 _hist = list(history)
                 _rp = list(recent_plans)
                 _sheet = sheet
@@ -436,13 +448,13 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 item = None
             if item is None:
                 stream_q = None
-                acts = _sync_plan(to_jpeg(frame, planner_jpeg_quality))
+                acts = _sync_plan(_planner_img())
                 act = acts[0]
                 pending = list(acts[1:])
             else:
                 act = item
         else:
-            acts = _sync_plan(to_jpeg(frame, planner_jpeg_quality))
+            acts = _sync_plan(_planner_img())
             act = acts[0]
             pending = list(acts[1:])
             if store is not None and task_id is not None:
@@ -480,6 +492,31 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
 
         kind = act.get("type")
         entry = {"step": step, "action": act}
+
+        if kind in ("search", "fetch"):
+            from .websearch import fetch as _fetch
+            from .websearch import search as _search
+            try:
+                if kind == "search":
+                    res = _search(str(act.get("query") or ""))
+                    items = res.get("results")
+                    if isinstance(items, list):
+                        brief = [{"title": it.get("title"), "url": it.get("url"),
+                                  "summary": (it.get("summary") or it.get("snippet") or "")[:400]}
+                                 for it in items[:5] if isinstance(it, dict)]
+                    else:
+                        brief = str(res)[:800]
+                    outcome = {"search": str(act.get("query") or "")[:200], "results": brief}
+                else:
+                    res = _fetch(str(act.get("url") or ""))
+                    outcome = {"fetch": str(act.get("url") or "")[:300],
+                               "title": (res.get("title") or "")[:200],
+                               "content": str(res.get("content") or "")[:1500]}
+            except Exception as exc:  # noqa: BLE001
+                outcome = {"error": f"{type(exc).__name__}: {exc}"}
+            history.append({"step": step, "action": act, "outcome": outcome})
+            record(step, act, outcome=outcome, before_path=before_path)
+            continue
 
         if kind == "checkpoint":
             cid = act.get("id")
