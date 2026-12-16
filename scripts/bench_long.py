@@ -28,9 +28,13 @@ GOAL = ("Log in with Email Address 'skydive.tester.978450@mailinator.com' and Pa
         "Then open the Products page, search for 'Blue Top', add the first result to the cart, open the Cart page, "
         "and click 'Proceed To Checkout'. The task is done when the Checkout page (address details) is shown.")
 
+_G_BASE = dict(use_sheet=False, auto_sheet=False, monitor_sheet=True, monitor_interval=3, on_demand_sheet=False)
 CONFIGS = {
     "I": dict(use_sheet=False, auto_sheet=False, monitor_sheet=False, on_demand_sheet=True),
-    "G": dict(use_sheet=False, auto_sheet=False, monitor_sheet=True, monitor_interval=3, on_demand_sheet=False),
+    "G": dict(_G_BASE, multi_frame=2),
+    "GJ": dict(_G_BASE, multi_frame=1, _planner=dict(use_tools=False)),
+    "GT": dict(_G_BASE, multi_frame=1, _planner=dict(use_tools=True)),
+    "GM": dict(_G_BASE, multi_frame=2, _planner=dict(use_tools=True)),
 }
 
 
@@ -49,11 +53,13 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int) -> dict:
     try:
         d.launch_browser(str(ps.dir_for(name)), url="https://automationexercise.com/login", proxy=prof.proxy)
         time.sleep(7)
-        p = DeepSeekPlanner(reasoning_effort="low")
+        run_kw = dict(CONFIGS[cfg])
+        plan_kw = run_kw.pop("_planner", {})
+        p = DeepSeekPlanner(reasoning_effort="low", **plan_kw)
         j = Jev()
         t0 = time.time()
         h, status = run_task(d, p, j, GOAL, max_steps=max_steps, plan_batch=3, store=st, task_id=1,
-                             risk_review=lambda info: True, **CONFIGS[cfg])
+                             risk_review=lambda info: True, **run_kw)
         rec.update(status=status, steps=len(h), seconds=round(time.time() - t0, 1),
                    ds_calls=p.usage["calls"], jev_calls=j.usage["calls"])
         sheet = st.get_sheet(1)

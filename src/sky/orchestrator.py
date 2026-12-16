@@ -260,7 +260,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              auto_sheet: bool = True, auto_sheet_after: int = 8,
              monitor_sheet: bool = False, monitor_interval: int = 3,
              on_demand_sheet: bool = False, checkpoint_conf: float = 0.7,
-             multi_frame: int = 2) -> tuple[list, str]:
+             multi_frame: int = 1) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0

@@ -755,3 +755,18 @@ deepseek calls: 17 | jev calls: 50 | reviews: 1
   写入 history 供 planner 参考；SYSTEM 已列出。
 - 回归：eval 3/3（form 10.9s/4 步；nav 23.7s/3 步，一次 fallback——多帧拼图下 locator 置信度偏低；
   login_wall 7.2s blocked）；Tool calls / Files API / OCR / Search 均单独 smoke 通过。
+
+## P28：官方能力（Tool Calls / 多帧）对比基准 + 默认值回退
+
+`scripts/bench_long.py --runs 3 --configs GJ,GT,GM`（同一长任务，新 profile，经 VLESS，effort=low，
+G++ 机制 monitor+high sheet 不变），结果在 `docs/bench-results.jsonl` 第 19–27 行：
+
+| 配置 | 成功 | 各次（状态/步/秒/DS/JEV） | 中位步 | 中位秒 | 中位 DS | 中位 JEV |
+|---|---|---|---|---|---|---|
+| **GJ** JSON 文本 + 单帧（旧路径） | **3/3** | done 16/123.7/13/30；done 18/106.5/11/33；done 26/141.4/18/50 | **18** | 123.7 | 13 | **33** |
+| GT 官方 Tool Calls + 单帧 | 1/3 | max_steps 45/343.9/46/55；done 22/65.0/14/40；blocked 4/32.2/5/8 | 22 | 65.0 | 14 | 40 |
+| GM Tool Calls + 双帧拼图 | 2/3 | done 22/88.5/16/43；done 25/105.2/16/46；blocked 16/91.3/10/33 | 22 | 91.3 | 16 | 43 |
+
+- 这一轮 **旧路径 GJ 反而 3/3 且中位步数/JEV 最少**；官方 Tool Calls + 多帧没有显示出准确率优势（n=3，噪声大，不能当定论）。
+- 结论：**默认回退**为 `use_tools=False`（SKY_USE_TOOLS=1 可开）、`multi_frame=1`（参数可设 2）；官方能力保持可选。
+- 注：官方 OCR/Files API/Search-Fetch 的单独 smoke 都通过，但它们不参与这条 G++ 基准路径（OCR 只用于自主模式候选）。

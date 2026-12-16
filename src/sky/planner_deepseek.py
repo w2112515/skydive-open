@@ -109,7 +109,7 @@ class DeepSeekPlanner:
         self.reasoning_effort = reasoning_effort or os.environ.get("SKY_DEEPSEEK_EFFORT")
         self.session = _session()
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "calls": 0}
-        self.use_tools = (os.environ.get("SKY_USE_TOOLS", "1") == "1") if use_tools is None else use_tools
+        self.use_tools = (os.environ.get("SKY_USE_TOOLS", "0") == "1") if use_tools is None else use_tools
         self.use_files_api = (os.environ.get("SKY_USE_FILES_API", "0") == "1") if use_files_api is None else use_files_api
         self._file_cache: dict = {}
 
