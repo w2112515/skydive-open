@@ -1,32 +1,165 @@
-"""Verify a profile's proxy exit IP/country/timezone before running tasks through it."""
+"""Pre-flight HTTPS proxy egress verification, 30-minute TTL cache, and anti-leak hard circuit breaker.
+
+Runs BEFORE launching any browser window so broken proxies or timezone mismatches never expose host datacenter IPs.
+"""
 from __future__ import annotations
+
+from contextlib import contextmanager
+import threading
+import time
+from typing import Any, Iterator
 
 import requests
 
-DEFAULT_URL = ("http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,"
-               "timezone,isp,org,as,query")
+# Encrypted HTTPS endpoints (eliminates plaintext http://ip-api.com sniffing & 45 req/min bottleneck)
+HTTPS_PROVIDERS = (
+    "https://ipwho.is/",
+    "https://ipinfo.io/json",
+)
+
+_COUNTRY_TO_LOCALE = {
+    "US": "en-US", "GB": "en-GB", "CA": "en-CA", "AU": "en-AU",
+    "CN": "zh-CN", "HK": "zh-HK", "TW": "zh-TW", "SG": "en-SG",
+    "JP": "ja-JP", "KR": "ko-KR", "DE": "de-DE", "FR": "fr-FR",
+}
+
+_EGRESS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE_LOCK = threading.Lock()
 
 
-def check_egress(proxy: str | None, *, url: str = DEFAULT_URL, timeout: float = 15.0) -> dict:
-    """Fetch IP info through `proxy` (http://[user:pass@]host:port). Returns parsed JSON."""
-    proxies = {"http": proxy, "https": proxy} if proxy else None
-    r = requests.get(url, proxies=proxies, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+class EgressMeltdownError(RuntimeError):
+    """Raised when a profile's proxy fails pre-flight check, preventing raw IP leaks."""
+
+
+def _normalize_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    # Unify `ipwho.is`, `ipinfo.io`, and legacy `ip-api.com` schemas
+    if "ip" in raw and ("timezone" in raw or "country_code" in raw):
+        tz_val = raw.get("timezone")
+        if isinstance(tz_val, dict):
+            tz_id = tz_val.get("id")
+        else:
+            tz_id = tz_val
+        conn = raw.get("connection") if isinstance(raw.get("connection"), dict) else {}
+        return {
+            "status": "success" if raw.get("success", True) else "fail",
+            "message": raw.get("message") or "",
+            "query": raw.get("ip"),
+            "country": raw.get("country") or raw.get("country_code"),
+            "countryCode": (raw.get("country_code") or raw.get("country") or "")[:2].upper(),
+            "city": raw.get("city"),
+            "timezone": tz_id,
+            "isp": conn.get("isp") or raw.get("org"),
+            "as": str(conn.get("asn") or raw.get("org") or ""),
+        }
+    return raw
+
+
+@contextmanager
+def bridged_requests_proxies(proxy: str | None) -> Iterator[dict[str, str] | None]:
+    """Bridge `socks5://` / `socks5h://` upstreams via `LocalProxyBridge` so `requests` needs zero PySocks."""
+    if not proxy:
+        yield None
+        return
+    if proxy.lower().startswith(("socks5://", "socks5h://")):
+        from .proxy import LocalProxyBridge
+        with LocalProxyBridge(proxy) as bridge:
+            yield {"http": bridge.url, "https": bridge.url}
+        return
+    yield {"http": proxy, "https": proxy}
+
+
+def check_egress(
+    proxy: str | None,
+    *,
+    url: str | None = None,
+    timeout: float = 8.0,
+    cache_ttl: float = 1800.0,
+) -> dict:
+    """Fetch exit IP & timezone through `proxy` over HTTPS with a 30-minute per-proxy cache."""
+    cache_key = f"{proxy or 'DIRECT'}|{url or 'AUTO'}"
+    now = time.time()
+    if cache_ttl > 0:
+        with _CACHE_LOCK:
+            hit = _EGRESS_CACHE.get(cache_key)
+            if hit and now - hit[0] < cache_ttl:
+                return dict(hit[1])
+
+    urls = (url,) if url else HTTPS_PROVIDERS
+    last_err: Exception | None = None
+    try:
+        with bridged_requests_proxies(proxy) as proxies:
+            for candidate_url in urls:
+                try:
+                    r = requests.get(
+                        candidate_url,
+                        proxies=proxies,
+                        headers={"Accept": "application/json", "User-Agent": "curl/8.5.0"},
+                        timeout=timeout,
+                    )
+                    r.raise_for_status()
+                    norm = _normalize_payload(r.json() or {})
+                    if norm.get("status") == "fail":
+                        raise RuntimeError(f"egress lookup failed: {norm.get('message')}")
+                    with _CACHE_LOCK:
+                        _EGRESS_CACHE[cache_key] = (now, norm)
+                    return dict(norm)
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    continue
+    except Exception as exc:  # noqa: BLE001
+        last_err = exc
+    raise EgressMeltdownError(f"Proxy egress unreachable ({proxy or 'direct'}): {last_err}")
 
 
 def summarize_egress(info: dict, *, expected_timezone: str | None = None) -> dict:
+    norm = _normalize_payload(info)
     out = {
-        "ip": info.get("query"),
-        "country": info.get("country"),
-        "city": info.get("city"),
-        "timezone": info.get("timezone"),
-        "isp": info.get("isp"),
-        "as": info.get("as"),
+        "ip": norm.get("query"),
+        "country": norm.get("country"),
+        "country_code": norm.get("countryCode"),
+        "city": norm.get("city"),
+        "timezone": norm.get("timezone"),
+        "isp": norm.get("isp"),
+        "as": norm.get("as"),
         "warnings": [],
     }
-    if info.get("status") not in (None, "success"):
-        out["warnings"].append(f"ip-api status: {info.get('status')} {info.get('message', '')}".strip())
-    if expected_timezone and info.get("timezone") and info["timezone"] != expected_timezone:
-        out["warnings"].append(f"timezone mismatch: proxy={info['timezone']} profile={expected_timezone}")
+    if norm.get("status") not in (None, "success"):
+        out["warnings"].append(f"egress status: {norm.get('status')} {norm.get('message', '')}".strip())
+    if expected_timezone and norm.get("timezone") and norm["timezone"] != expected_timezone:
+        out["warnings"].append(f"timezone mismatch: proxy={norm['timezone']} profile={expected_timezone}")
     return out
+
+
+def preflight_egress_gate(
+    profile: Any,
+    *,
+    auto_align_timezone: bool = True,
+    checker=check_egress,
+) -> dict[str, Any]:
+    """Mandatory pre-launch gate: verifies proxy BEFORE browser starts and aligns timezone/locale.
+
+    Raises `EgressMeltdownError` if `profile.proxy` is configured and unreachable (or mismatched when
+    `auto_align_timezone=False` and `profile.strict_egress=True`).
+    """
+    if not getattr(profile, "proxy", None):
+        return {"mode": "direct", "aligned": True, "timezone": profile.timezone_id, "locale": profile.locale}
+
+    info = checker(profile.proxy)
+    summary = summarize_egress(info, expected_timezone=profile.timezone_id)
+    if not summary.get("ip"):
+        raise EgressMeltdownError("Proxy returned empty exit IP during pre-flight verification")
+
+    detected_tz = summary.get("timezone")
+    cc = (summary.get("country_code") or "").upper()
+    if detected_tz and detected_tz != profile.timezone_id:
+        if auto_align_timezone:
+            profile.timezone_id = detected_tz
+            if cc in _COUNTRY_TO_LOCALE:
+                profile.locale = _COUNTRY_TO_LOCALE[cc]
+            summary["warnings"] = [w for w in summary["warnings"] if not w.startswith("timezone mismatch")]
+            summary["auto_aligned"] = True
+        elif getattr(profile, "strict_egress", True):
+            raise EgressMeltdownError(
+                f"Proxy timezone {detected_tz!r} mismatches profile timezone {profile.timezone_id!r}"
+            )
+    return summary

@@ -1,0 +1,859 @@
+"""Dual-Tier Active & `cgroup.freeze` Rescue Slot Pool + Pure-Graphics Dumb Sandbox Executor.
+
+Prevents head-of-line deadlocks: when a slot enters `waiting_rescue` (QR login / CAPTCHA) and no human
+currently has the rescue stream open, the slot is immediately frozen (`docker pause` / `cgroup.freeze`
+or `SIGSTOP`, 0% CPU) and moved to the independent `frozen_rescue_slots` tier—instantly releasing its
+active compute quota so queued healthy accounts keep running without stalling!
+"""
+from __future__ import annotations
+
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .desktop import _FORBIDDEN_BROWSER_FLAGS, Desktop, clean_singleton_locks
+from .profiles import VOLATILE_CACHE_DIRS, Profile, ProfileStore
+from .proxy import LocalProxyBridge
+
+
+class SlotBusyError(RuntimeError):
+    """Raised when a profile already holds an exclusive active or frozen lease."""
+
+
+class RescueSlotsExhaustedError(RuntimeError):
+    """Raised when `max_frozen_rescue_slots` (or per-tenant rescue quota) is full."""
+
+
+@dataclass
+class DesktopSlotLease:
+    slot_id: str
+    tenant_id: str
+    profile_name: str
+    backend: str  # "docker" | "process" | "mock"
+    width: int = 1366
+    height: int = 768
+    state: str = "active"  # "active" | "frozen_rescue" | "live_rescue" | "closed"
+    desk: Any = None
+    container_name: str | None = None
+    display_num: int | None = None
+    host_xsock_link: Path | None = None
+    staged_workspace: Path | None = None
+    persistent_browser_dir: Path | None = None
+    warm_claimed: bool = False
+    proxy_bridge: LocalProxyBridge | None = None
+    socket_root: Path | None = None
+    created_at: float = field(default_factory=time.time)
+    frozen_at: float | None = None
+
+    @property
+    def profile_key(self) -> str:
+        return f"{self.tenant_id}:{self.profile_name}"
+
+
+class DualTierSlotManager:
+    """Manages `max_active_slots` compute slots + `max_frozen_rescue_slots` zero-CPU frozen slots.
+
+    Also enforces strict `per-profile` mutual exclusion so `pulse_24x7` and `on_demand` can never
+    corrupt a profile's SQLite `Cookies` by opening two browsers on the same `browser_data/` folder.
+    """
+
+    def __init__(
+        self,
+        profile_store: ProfileStore,
+        *,
+        max_active_slots: int = 2,
+        max_frozen_rescue_slots: int = 8,
+        max_rescue_per_tenant: int = 4,
+        warm_pool_size: int | None = None,
+        backend: str | None = None,
+        docker_image: str = "skydive-slot:latest",
+        runtime_dir: str | Path | None = None,
+        host_x11_dir: str | Path = "/tmp/.X11-unix",
+    ):
+        self.profile_store = profile_store
+        self.max_active_slots = max(1, int(max_active_slots))
+        self.max_frozen_rescue_slots = max(1, int(max_frozen_rescue_slots))
+        self.max_rescue_per_tenant = max(1, int(max_rescue_per_tenant))
+        self.backend = (backend or os.environ.get("SKY_EXECUTOR") or self._auto_backend()).lower()
+        self.docker_image = docker_image
+        self.runtime_dir = Path(runtime_dir or (profile_store.root / ".runtime_slots"))
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.host_x11_dir = Path(host_x11_dir)
+        if warm_pool_size is None:
+            warm_pool_size = int(os.environ.get("SKY_WARM_POOL_SIZE", "0"))
+        self.warm_pool_size = max(0, int(warm_pool_size))
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._active: dict[str, DesktopSlotLease] = {}
+        self._frozen: dict[str, DesktopSlotLease] = {}
+        self._profile_leases: dict[str, str] = {}  # "tenant:profile" -> slot_id
+        self._allocated_displays: set[int] = set()
+        self._resuming_waiters: int = 0
+        self._warm_standby: list[dict[str, Any]] = []
+        self._closed = False
+        if self.backend == "docker" and self.warm_pool_size > 0:
+            threading.Thread(target=self.replenish_warm_pool, name="sky-warm-pool", daemon=True).start()
+
+    @staticmethod
+    def _auto_backend() -> str:
+        if shutil.which("docker"):
+            return "docker"
+        if shutil.which("Xvfb"):
+            return "process"
+        return "mock"
+
+    def snapshot_stats(self, *, tenant_id: str | None = None, include_profiles: bool = False) -> dict[str, Any]:
+        with self._lock:
+            stats: dict[str, Any] = {
+                "backend": self.backend,
+                "active_slots": len(self._active),
+                "max_active_slots": self.max_active_slots,
+                "frozen_rescue_slots": len(self._frozen),
+                "max_frozen_rescue_slots": self.max_frozen_rescue_slots,
+                "warm_standby_slots": len(self._warm_standby),
+                "resuming_waiters": self._resuming_waiters,
+            }
+            if include_profiles:
+                if tenant_id is not None:
+                    prefix = f"{tenant_id}:"
+                    stats["leased_profiles"] = sorted(
+                        k[len(prefix):] for k in self._profile_leases if k.startswith(prefix)
+                    )
+                else:
+                    stats["leased_profiles"] = sorted(self._profile_leases.keys())
+            return stats
+
+    def has_resuming_waiters(self) -> bool:
+        with self._lock:
+            return self._resuming_waiters > 0
+
+    def _alloc_display_num(self) -> int:
+        """Allocate a collision-free X11 display number `:110`..`:899` compatible with `python-xlib`."""
+        with self._lock:
+            for num in range(110, 900):
+                if num in self._allocated_displays:
+                    continue
+                cand_sock = self.host_x11_dir / f"X{num}"
+                cand_lock = Path(f"/tmp/.X{num}-lock")
+                if cand_sock.exists() or cand_sock.is_symlink() or cand_lock.exists():
+                    continue
+                self._allocated_displays.add(num)
+                return num
+        raise RuntimeError("No free X11 display numbers available in range 110..899")
+
+    def _release_display_num(self, num: int | None, link_path: Path | None) -> None:
+        if link_path is not None:
+            try:
+                if link_path.is_symlink():
+                    link_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if num is not None:
+            with self._lock:
+                self._allocated_displays.discard(num)
+
+    def is_profile_busy(self, tenant_id: str, profile_name: str) -> bool:
+        with self._lock:
+            return f"{tenant_id}:{profile_name}" in self._profile_leases
+
+    def acquire(
+        self,
+        profile: Profile,
+        *,
+        url: str | None = None,
+        timeout: float = 30.0,
+    ) -> DesktopSlotLease:
+        """Wait for an available `active_slot` and exclusive `per-profile` lock, then boot the sandbox."""
+        pkey = f"{profile.tenant_id}:{profile.name}"
+        deadline = time.time() + max(0.05, timeout)
+        slot_id = f"slot-{secrets.token_hex(4)}"
+
+        with self._cond:
+            if pkey in self._profile_leases:
+                raise SlotBusyError(f"Profile {pkey!r} is already running or awaiting rescue")
+            # Yield priority to human-rescued slots waiting in `resume_to_active()`!
+            while len(self._active) >= self.max_active_slots or self._resuming_waiters > 0:
+                rem = deadline - time.time()
+                if rem <= 0:
+                    raise TimeoutError("Timed out waiting for an available active desktop slot")
+                self._cond.wait(min(rem, 0.5))
+                if pkey in self._profile_leases:
+                    raise SlotBusyError(f"Profile {pkey!r} became leased while queued")
+
+            w, h = profile.window or (1366, 768)
+            lease = DesktopSlotLease(
+                slot_id=slot_id,
+                tenant_id=profile.tenant_id,
+                profile_name=profile.name,
+                backend=self.backend,
+                width=int(w),
+                height=int(h),
+                state="active",
+            )
+            self._active[slot_id] = lease
+            self._profile_leases[pkey] = slot_id
+
+        try:
+            self._boot_sandbox(lease, profile, url=url or profile.start_url)
+            return lease
+        except BaseException:
+            self.release(lease)
+            raise
+
+    def freeze_for_rescue(self, lease: DesktopSlotLease) -> None:
+        """Freeze container/process (0% CPU) and move out of `active_slots` so queued tasks proceed immediately!"""
+        with self._cond:
+            if lease.state == "frozen_rescue":
+                return
+            tenant_frozen = sum(1 for s in self._frozen.values() if s.tenant_id == lease.tenant_id)
+            if len(self._frozen) >= self.max_frozen_rescue_slots or tenant_frozen >= self.max_rescue_per_tenant:
+                raise RescueSlotsExhaustedError("Frozen rescue slot pool quota reached")
+
+            self._suspend_compute(lease)
+            self._active.pop(lease.slot_id, None)
+            lease.state = "frozen_rescue"
+            lease.frozen_at = time.time()
+            self._frozen[lease.slot_id] = lease
+            # Wake queued healthy accounts waiting in `acquire()`!
+            self._cond.notify_all()
+
+    def thaw_for_live_rescue(self, lease: DesktopSlotLease) -> None:
+        """Unfreeze `<5ms` when human clicks 'Activate Rescue Stream' in `/rescue/<token>`."""
+        with self._cond:
+            if lease.state == "closed":
+                raise RuntimeError("Slot has already been closed")
+            self._resume_compute(lease)
+            lease.state = "live_rescue"
+
+    def resume_to_active(self, lease: DesktopSlotLease, *, timeout: float = 900.0) -> None:
+        """Re-claim an `active_slot` with strict priority over queued tasks after human clicks 'Hand back to AI'."""
+        deadline = time.time() + max(0.1, timeout)
+        with self._cond:
+            if lease.slot_id in self._active:
+                self._resume_compute(lease)
+                lease.state = "active"
+                return
+            self._resuming_waiters += 1
+            try:
+                while len(self._active) >= self.max_active_slots:
+                    rem = deadline - time.time()
+                    if rem <= 0:
+                        raise TimeoutError("Timed out reclaiming active compute slot after rescue")
+                    self._cond.wait(min(rem, 0.4))
+                self._frozen.pop(lease.slot_id, None)
+                self._resume_compute(lease)
+                lease.state = "active"
+                lease.frozen_at = None
+                self._active[lease.slot_id] = lease
+            finally:
+                self._resuming_waiters = max(0, self._resuming_waiters - 1)
+                self._cond.notify_all()
+
+    def release(self, lease: DesktopSlotLease) -> None:
+        """Gracefully flush browser cookies, destroy sandbox, prune caches, and wake next queued task."""
+        with self._cond:
+            if lease.state == "closed":
+                return
+            was_frozen = lease.state == "frozen_rescue"
+            lease.state = "closed"
+            self._active.pop(lease.slot_id, None)
+            self._frozen.pop(lease.slot_id, None)
+            if self._profile_leases.get(lease.profile_key) == lease.slot_id:
+                self._profile_leases.pop(lease.profile_key, None)
+            self._cond.notify_all()
+
+        if was_frozen:
+            # Must unfreeze briefly so Chromium can handle WM_DELETE_WINDOW & flush SQLite WAL cleanly!
+            self._resume_compute(lease)
+        self._teardown_sandbox(lease)
+        self.profile_store.prune_volatile_caches(lease.profile_name, tenant_id=lease.tenant_id)
+        if self.backend == "docker" and self.warm_pool_size > 0 and not self._closed:
+            threading.Thread(target=self.replenish_warm_pool, name="sky-warm-replenish", daemon=True).start()
+
+    def shutdown(self) -> None:
+        """Destroy any idle warm standby containers on engine stop."""
+        with self._lock:
+            self._closed = True
+            warm_list = list(self._warm_standby)
+            self._warm_standby.clear()
+        for item in warm_list:
+            subprocess.run(["docker", "rm", "-f", item["container_name"]],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            self._release_display_num(item.get("display_num"), item.get("host_xsock_link"))
+            shutil.rmtree(item["slot_dir"], ignore_errors=True)
+
+    # -- warm standby container pool (`CMD ["standby"]`) --------------------
+    def replenish_warm_pool(self, *, width: int = 1366, height: int = 768) -> int:
+        """Pre-boot pure-graphics `--network=none` standby containers (~22MB RAM, 0% CPU, 0 tenant data)."""
+        if self.backend != "docker" or self.warm_pool_size <= 0 or self._closed:
+            return 0
+        spawned = 0
+        while not self._closed:
+            with self._lock:
+                if len(self._warm_standby) >= self.warm_pool_size:
+                    break
+            try:
+                item = self._spawn_one_warm_standby(width=width, height=height)
+            except Exception:  # noqa: BLE001
+                break
+            with self._lock:
+                if self._closed or len(self._warm_standby) >= self.warm_pool_size:
+                    subprocess.run(["docker", "rm", "-f", item["container_name"]],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    self._release_display_num(item["display_num"], item["host_xsock_link"])
+                    shutil.rmtree(item["slot_dir"], ignore_errors=True)
+                    break
+                self._warm_standby.append(item)
+                spawned += 1
+        return spawned
+
+    def _spawn_one_warm_standby(self, *, width: int = 1366, height: int = 768) -> dict[str, Any]:
+        warm_id = f"warm-{secrets.token_hex(4)}"
+        disp_num = self._alloc_display_num()
+        slot_dir = (self.runtime_dir / warm_id).resolve()
+        x11_dir = slot_dir / "x11"
+        proxy_dir = slot_dir / "proxy"
+        ws_dir = slot_dir / "workspace"
+        (ws_dir / "browser_data").mkdir(parents=True, exist_ok=True)
+        (ws_dir / "media").mkdir(parents=True, exist_ok=True)
+        x11_dir.mkdir(parents=True, exist_ok=True)
+        proxy_dir.mkdir(parents=True, exist_ok=True)
+
+        self.host_x11_dir.mkdir(parents=True, exist_ok=True)
+        host_link = self.host_x11_dir / f"X{disp_num}"
+        xsock = x11_dir / f"X{disp_num}"
+        cname = f"sky-{warm_id}"
+        uid_gid = f"{os.getuid()}:{os.getgid()}"
+        cmd = [
+            "docker", "run", "-d", "--rm",
+            "--name", cname,
+            "--hostname", "sky-slot",
+            "--user", uid_gid,
+            "--network", "none",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--shm-size", "256m",
+            "--memory", "512m",
+            "--memory-swap", "768m",
+            "-e", "HOME=/tmp",
+            "-e", f"SKY_WIDTH={width}",
+            "-e", f"SKY_HEIGHT={height}",
+            "-e", f"SKY_DISPLAY_NUM={disp_num}",
+            "-v", f"{x11_dir}:/tmp/.X11-unix:rw",
+            "-v", f"{ws_dir}:/workspace:rw",
+            "-v", f"{proxy_dir}:/run/sky-proxy:ro",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=96m",
+            self.docker_image,
+            "standby",
+        ]
+        try:
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15.0)
+            for _ in range(120):
+                if xsock.exists():
+                    break
+                time.sleep(0.03)
+            host_link.unlink(missing_ok=True)
+            host_link.symlink_to(xsock)
+            return {
+                "warm_id": warm_id,
+                "container_name": cname,
+                "display_num": disp_num,
+                "slot_dir": slot_dir,
+                "x11_dir": x11_dir,
+                "proxy_dir": proxy_dir,
+                "ws_dir": ws_dir,
+                "host_xsock_link": host_link,
+                "width": width,
+                "height": height,
+            }
+        except BaseException:
+            subprocess.run(["docker", "rm", "-f", cname],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            self._release_display_num(disp_num, host_link)
+            shutil.rmtree(slot_dir, ignore_errors=True)
+            raise
+
+    @staticmethod
+    def _sync_tree(src: Path, dst: Path, *, exclude_top: frozenset[str] = frozenset()) -> None:
+        dst.mkdir(parents=True, exist_ok=True)
+        if not src.exists():
+            return
+        src_root = src.resolve()
+        skip_locks = frozenset({"SingletonLock", "SingletonCookie", "SingletonSocket", ".parentlock", "lock"})
+
+        def _ignore(cur_dir: str, names: list[str]) -> set[str]:
+            rel_base = Path(cur_dir).resolve().relative_to(src_root)
+            ignored: set[str] = set()
+            for nm in names:
+                if nm in skip_locks:
+                    ignored.add(nm)
+                    continue
+                rel_p = (rel_base / nm).as_posix()
+                if rel_p in exclude_top or nm in exclude_top:
+                    ignored.add(nm)
+            return ignored
+
+        for item in src_root.iterdir():
+            if item.name in exclude_top or item.name in skip_locks:
+                continue
+            target = dst / item.name
+            if item.is_dir():
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                shutil.copytree(item, target, symlinks=True, ignore=_ignore, ignore_dangling_symlinks=True)
+            elif item.is_file():
+                shutil.copy2(item, target)
+
+    # -- low-level sandbox boot / freeze / teardown -------------------------
+    def _boot_sandbox(self, lease: DesktopSlotLease, profile: Profile, *, url: str | None) -> None:
+        bdir = self.profile_store.browser_data_dir(profile.name, tenant_id=profile.tenant_id).resolve()
+        mdir = self.profile_store.media_dir(profile.name, tenant_id=profile.tenant_id).resolve()
+        clean_singleton_locks(bdir)
+
+        if lease.backend == "mock":
+            lease.desk = _MockDesktop(lease.width, lease.height, media_dir=mdir)
+            return
+
+        if lease.backend == "docker":
+            # Fast path 1: claim a pre-warmed standby container if resolution matches!
+            warm_item = None
+            with self._lock:
+                for idx, cand in enumerate(self._warm_standby):
+                    if cand["width"] == lease.width and cand["height"] == lease.height:
+                        warm_item = self._warm_standby.pop(idx)
+                        break
+
+            if warm_item is not None:
+                lease.socket_root = warm_item["slot_dir"]
+                lease.container_name = warm_item["container_name"]
+                lease.display_num = warm_item["display_num"]
+                lease.host_xsock_link = warm_item["host_xsock_link"]
+                lease.staged_workspace = warm_item["ws_dir"]
+                lease.persistent_browser_dir = bdir
+                lease.warm_claimed = True
+
+                proxy_sock = warm_item["proxy_dir"] / "proxy.sock"
+                in_container_proxy = None
+                if profile.proxy:
+                    lease.proxy_bridge = LocalProxyBridge(profile.proxy, unix_socket_path=proxy_sock).start()
+                    in_container_proxy = "http://127.0.0.1:31280"
+
+                staged_bdir = warm_item["ws_dir"] / "browser_data"
+                staged_mdir = warm_item["ws_dir"] / "media"
+                self._sync_tree(bdir, staged_bdir, exclude_top=VOLATILE_CACHE_DIRS)
+                self._sync_tree(mdir, staged_mdir)
+                self._prepare_camoufox_prefs(staged_bdir, profile, in_container_proxy)
+
+                browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
+                exec_env = ["-e", f"DISPLAY=:{lease.display_num}", "-e", f"TZ={profile.timezone_id or 'UTC'}"]
+                if in_container_proxy:
+                    exec_env += [
+                        "-e", f"HTTP_PROXY={in_container_proxy}",
+                        "-e", f"HTTPS_PROXY={in_container_proxy}",
+                        "-e", f"ALL_PROXY={in_container_proxy}",
+                        "-e", "NO_PROXY=localhost,127.0.0.1",
+                    ]
+                subprocess.run(
+                    ["docker", "exec", "-d", *exec_env, lease.container_name, *browser_cmd],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10.0,
+                )
+                desk = Desktop(
+                    lease.width, lease.height,
+                    display=f":{lease.display_num}",
+                    speed=profile.speed,
+                    allowed_apps=profile.allowed_apps,
+                    socket_dir=self.host_x11_dir,
+                    manage_xvfb=False,
+                ).start()
+                desk.wait_until_ready(timeout=4.0)
+                lease.desk = desk
+                return
+
+            # Standard cold-boot path: unique `DISPLAY=:{disp_num}` with isolated X11 symlink in `/tmp/.X11-unix`
+            disp_num = self._alloc_display_num()
+            slot_dir = (self.runtime_dir / lease.slot_id).resolve()
+            x11_dir = slot_dir / "x11"
+            proxy_dir = slot_dir / "proxy"
+            x11_dir.mkdir(parents=True, exist_ok=True)
+            proxy_dir.mkdir(parents=True, exist_ok=True)
+            self.host_x11_dir.mkdir(parents=True, exist_ok=True)
+            host_link = self.host_x11_dir / f"X{disp_num}"
+            lease.socket_root = slot_dir
+            lease.display_num = disp_num
+            lease.host_xsock_link = host_link
+
+            proxy_sock = proxy_dir / "proxy.sock"
+            in_container_proxy = None
+            if profile.proxy:
+                lease.proxy_bridge = LocalProxyBridge(profile.proxy, unix_socket_path=proxy_sock).start()
+                in_container_proxy = "http://127.0.0.1:31280"
+
+            self._prepare_camoufox_prefs(bdir, profile, in_container_proxy)
+            cname = f"sky-{lease.slot_id}"
+            lease.container_name = cname
+            browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
+
+            tmpfs_mounts = ["--tmpfs", "/tmp:rw,nosuid,nodev,size=96m"]
+            for rel in VOLATILE_CACHE_DIRS:
+                (bdir / rel).mkdir(parents=True, exist_ok=True)
+                tmpfs_mounts.extend(["--tmpfs", f"/workspace/browser_data/{rel}:rw,noexec,nosuid,size=32m"])
+
+            env_flags = [
+                "-e", "HOME=/tmp",
+                "-e", f"SKY_WIDTH={lease.width}",
+                "-e", f"SKY_HEIGHT={lease.height}",
+                "-e", f"SKY_DISPLAY_NUM={disp_num}",
+                "-e", f"TZ={profile.timezone_id or 'UTC'}",
+            ]
+            if in_container_proxy:
+                env_flags += [
+                    "-e", f"HTTP_PROXY={in_container_proxy}",
+                    "-e", f"HTTPS_PROXY={in_container_proxy}",
+                    "-e", f"ALL_PROXY={in_container_proxy}",
+                    "-e", "NO_PROXY=localhost,127.0.0.1",
+                ]
+
+            uid_gid = f"{os.getuid()}:{os.getgid()}"
+            cmd = [
+                "docker", "run", "-d", "--rm",
+                "--name", cname,
+                "--hostname", "sky-slot",
+                "--user", uid_gid,
+                "--network", "none",
+                "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges",
+                "--shm-size", "256m",
+                "--memory", "512m",
+                "--memory-swap", "768m",
+                *env_flags,
+                "-v", f"{x11_dir}:/tmp/.X11-unix:rw",
+                "-v", f"{bdir}:/workspace/browser_data:rw",
+                "-v", f"{mdir}:/workspace/media:rw",
+                "-v", f"{proxy_dir}:/run/sky-proxy:ro",
+                *tmpfs_mounts,
+                self.docker_image,
+                *browser_cmd,
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15.0)
+            xsock = x11_dir / f"X{disp_num}"
+            for _ in range(120):
+                if xsock.exists():
+                    break
+                time.sleep(0.03)
+            host_link.unlink(missing_ok=True)
+            host_link.symlink_to(xsock)
+            # Connect host Desktop via standard `:{disp_num}` (100% compatible with python-xlib, mss & xclip!)
+            desk = Desktop(
+                lease.width, lease.height,
+                display=f":{disp_num}",
+                speed=profile.speed,
+                allowed_apps=profile.allowed_apps,
+                socket_dir=self.host_x11_dir,
+                manage_xvfb=False,
+            ).start()
+            desk.wait_until_ready(timeout=4.0)
+            lease.desk = desk
+            return
+
+        # `process` backend (Linux host with Xvfb, no Docker)
+        desk = Desktop(
+            lease.width, lease.height,
+            speed=profile.speed,
+            allowed_apps=profile.allowed_apps,
+        ).start()
+        desk.launch_browser(
+            str(bdir),
+            url=url,
+            engine=profile.browser_engine,
+            proxy=profile.proxy,
+            locale=profile.locale,
+            timezone_id=profile.timezone_id,
+            download_dir=str(mdir),
+            extra_args=profile.args,
+        )
+        desk.wait_until_ready(timeout=4.0)
+        lease.desk = desk
+
+    @staticmethod
+    def _prepare_camoufox_prefs(bdir: Path, profile: Profile, proxy_url: str | None) -> None:
+        if (profile.browser_engine or "chromium").lower() != "camoufox":
+            return
+        bdir.mkdir(parents=True, exist_ok=True)
+        user_js = bdir / "user.js"
+        marker = "// skydive-open-managed-proxy"
+        existing_lines: list[str] = []
+        if user_js.exists():
+            existing_lines = [
+                ln for ln in user_js.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if marker not in ln
+            ]
+        if proxy_url:
+            from urllib.parse import urlparse
+            u = urlparse(proxy_url)
+            host = u.hostname or "127.0.0.1"
+            port = int(u.port or 31280)
+            existing_lines.extend([
+                f'user_pref("network.proxy.type", 1); {marker}',
+                f'user_pref("network.proxy.http", "{host}"); {marker}',
+                f'user_pref("network.proxy.http_port", {port}); {marker}',
+                f'user_pref("network.proxy.ssl", "{host}"); {marker}',
+                f'user_pref("network.proxy.ssl_port", {port}); {marker}',
+                f'user_pref("network.proxy.no_proxies_on", ""); {marker}',
+                f'user_pref("media.peerconnection.ice.proxy_only", true); {marker}',
+            ])
+        if existing_lines:
+            user_js.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+        elif user_js.exists():
+            user_js.unlink(missing_ok=True)
+
+    @staticmethod
+    def _container_browser_cmd(profile: Profile, proxy_url: str | None, url: str | None) -> list[str]:
+        extra = list(profile.args or [])
+        for a in extra:
+            if any(a.startswith(bad) for bad in _FORBIDDEN_BROWSER_FLAGS):
+                raise ValueError(f"Forbidden automation flag rejected by zero-CDP redline: {a!r}")
+
+        if (profile.browser_engine or "chromium").lower() == "camoufox":
+            cmd = [
+                "camoufox",
+                "--profile", "/workspace/browser_data",
+                "--width", str(profile.window[0]),
+                "--height", str(profile.window[1]),
+                *extra,
+            ]
+            if url:
+                cmd.append(url)
+            return cmd
+
+        cmd = [
+            "chromium",
+            "--user-data-dir=/workspace/browser_data",
+            "--password-store=basic",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--hide-crash-restore-bubble",
+            f"--window-size={profile.window[0]},{profile.window[1]}",
+            "--window-position=0,0",
+            f"--lang={profile.locale or 'en-US'}",
+            "--renderer-process-limit=2",
+            "--process-per-site",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--mute-audio",
+            "--disk-cache-size=33554432",
+            "--media-cache-size=16777216",
+            "--disable-features=SpareRendererForSitePerProcess,BackForwardCache,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion",
+        ]
+        # Inside `--cap-drop ALL --security-opt no-new-privileges` container, disable nested userns zygote crash
+        if os.environ.get("SKY_CONTAINER_CHROMIUM_SANDBOX") != "1":
+            cmd.append("--no-sandbox")
+        if proxy_url:
+            cmd += [
+                f"--proxy-server={proxy_url}",
+                "--proxy-bypass-list=<-loopback>",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ]
+        cmd.extend(extra)
+        if url:
+            cmd.append(url)
+        return cmd
+
+    def _suspend_compute(self, lease: DesktopSlotLease) -> None:
+        if lease.desk is not None and hasattr(lease.desk, "stop_capture"):
+            try:
+                lease.desk.stop_capture()
+            except Exception:  # noqa: BLE001
+                pass
+        if lease.backend == "docker" and lease.container_name:
+            subprocess.run(["docker", "pause", lease.container_name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        elif lease.backend == "process" and lease.desk is not None:
+            for p in getattr(lease.desk, "_procs", []):
+                if p.poll() is None:
+                    try:
+                        os.killpg(p.pid, signal.SIGSTOP)
+                    except OSError:
+                        pass
+
+    def _resume_compute(self, lease: DesktopSlotLease) -> None:
+        if lease.backend == "docker" and lease.container_name:
+            subprocess.run(["docker", "unpause", lease.container_name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        elif lease.backend == "process" and lease.desk is not None:
+            for p in getattr(lease.desk, "_procs", []):
+                if p.poll() is None:
+                    try:
+                        os.killpg(p.pid, signal.SIGCONT)
+                    except OSError:
+                        pass
+        if lease.desk is not None and hasattr(lease.desk, "start_capture"):
+            try:
+                lease.desk.start_capture()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _teardown_sandbox(self, lease: DesktopSlotLease) -> None:
+        if lease.desk is not None:
+            try:
+                lease.desk.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            lease.desk = None
+        if lease.container_name:
+            # Give browser inside container up to 2s to flush SQLite Cookies cleanly before force-remove
+            subprocess.run(["docker", "stop", "-t", "2", lease.container_name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.run(["docker", "rm", "-f", lease.container_name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            lease.container_name = None
+        if lease.warm_claimed and lease.staged_workspace and lease.persistent_browser_dir:
+            staged_bdir = lease.staged_workspace / "browser_data"
+            if staged_bdir.exists():
+                self._sync_tree(staged_bdir, lease.persistent_browser_dir, exclude_top=VOLATILE_CACHE_DIRS)
+        if lease.proxy_bridge is not None:
+            try:
+                lease.proxy_bridge.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            lease.proxy_bridge = None
+        self._release_display_num(lease.display_num, lease.host_xsock_link)
+        lease.display_num = None
+        lease.host_xsock_link = None
+        if lease.socket_root and lease.socket_root.exists():
+            shutil.rmtree(lease.socket_root, ignore_errors=True)
+
+
+class _MockDesktop:
+    """In-memory synthetic X11 desktop used on macOS / headless CI without Xvfb/Docker."""
+
+    def __init__(self, width: int = 1366, height: int = 768, *, media_dir: Path | None = None):
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        self.width = width
+        self.height = height
+        self.media_dir = media_dir
+        self._clip = ""
+        self._seq = 1
+        self._actions: list[dict] = []
+        self._titles = ["Sky Synthetic Browser"]
+        self._img = Image.new("RGB", (width, height), (244, 246, 249))
+        d = ImageDraw.Draw(self._img)
+        d.rectangle((0, 0, width, 44), fill=(26, 31, 39))
+        d.text((18, 14), "skydive-open isolated slot // ready", fill=(230, 236, 245))
+        d.rounded_rectangle((120, 120, width - 120, height - 120), radius=8, fill=(255, 255, 255), outline=(210, 216, 224))
+        self._BytesIO = BytesIO
+
+    def start_capture(self) -> None:
+        pass
+
+    def stop_capture(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def capture_change_seq(self) -> int:
+        return self._seq
+
+    def human_moved(self) -> bool:
+        return False
+
+    def abrupt_overlay_detected(self, *, clear: bool = False) -> bool:
+        del clear
+        return False
+
+    def expect_visual_jump(self, grace_seconds: float = 0.8) -> None:
+        del grace_seconds
+
+    def window_titles(self) -> list[str]:
+        return list(self._titles)
+
+    def get_pil_image(self):
+        return self._img.copy()
+
+    def get_frame(self, *, fmt: str = "jpeg", quality: int = 78, max_width: int | None = None) -> bytes:
+        from .pixels import prepare_planner_jpeg
+        if fmt == "jpeg":
+            return prepare_planner_jpeg(self._img, max_width=max_width or self.width, quality=quality)
+        buf = self._BytesIO()
+        self._img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def grab(self, *, fmt: str = "jpeg", quality: int = 78, max_width: int | None = None) -> bytes:
+        return self.get_frame(fmt=fmt, quality=quality, max_width=max_width)
+
+    def wait_for_change(self, **kwargs):
+        del kwargs
+        return self.get_frame(fmt="jpeg"), True, 0.05
+
+    def move_to(self, x: float, y: float, duration: float | None = None):
+        del duration
+        self._actions.append({"op": "move", "x": round(x, 1), "y": round(y, 1)})
+        self._seq += 1
+
+    def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1):
+        from PIL import ImageDraw
+        self._actions.append({"op": "click", "x": round(x, 1), "y": round(y, 1), "button": button, "clicks": clicks})
+        d = ImageDraw.Draw(self._img)
+        d.ellipse((x - 5, y - 5, x + 5, y + 5), outline=(37, 99, 235), width=2)
+        self._seq += 1
+
+    def click_box(self, box, *, button: int = 1, clicks: int = 1):
+        from .desktop import sample_box_point
+        px, py = sample_box_point(box, self.width, self.height)
+        self.click(px, py, button=button, clicks=clicks)
+        return px, py
+
+    def double_click(self, x: float, y: float, *, button: int = 1):
+        self.click(x, y, button=button, clicks=2)
+
+    def replay_pointer_trace(self, trace: list[dict], *, button: int = 1):
+        self._actions.append({"op": "trace", "points": len(trace), "button": button})
+        if trace:
+            last = trace[-1]
+            self.click(float(last.get("x", 100)), float(last.get("y", 100)))
+
+    def scroll(self, dy: float, x: float | None = None, y: float | None = None):
+        del x, y
+        self._actions.append({"op": "scroll", "dy": dy})
+        self._seq += 1
+
+    def press(self, key: str):
+        self._actions.append({"op": "press", "key": key})
+        self._seq += 1
+
+    def type_text(self, text: str):
+        from PIL import ImageDraw, ImageFont
+        self._actions.append({"op": "type", "text": text})
+        d = ImageDraw.Draw(self._img)
+        d.rectangle((140, 220, self.width - 140, 256), fill=(248, 250, 252))
+        font = None
+        for fp in (
+            "/System/Library/Fonts/PingFang.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ):
+            if Path(fp).exists():
+                try:
+                    font = ImageFont.truetype(fp, 15)
+                    break
+                except Exception:  # noqa: BLE001
+                    pass
+        d.text((148, 228), text[:60], fill=(17, 24, 39), font=font)
+        self._seq += 1
+
+    def write_clipboard(self, text: str) -> bool:
+        self._clip = str(text)
+        return True
+
+    def read_clipboard(self) -> str:
+        return self._clip

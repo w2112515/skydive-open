@@ -30,7 +30,10 @@ def latest_shot(task_id: int) -> Path | None:
     d = SHOTS / f"task-{task_id}"
     if not d.exists():
         return None
-    files = sorted(d.glob("*.png"), key=lambda p: p.stat().st_mtime)
+    files = sorted(
+        [*d.glob("*.jpg"), *d.glob("*.jpeg"), *d.glob("*.png")],
+        key=lambda p: p.stat().st_mtime,
+    )
     return files[-1] if files else None
 
 
@@ -76,7 +79,8 @@ def make_handler(db_path: str):
                 f = latest_shot(tid)
                 if not f:
                     return self._send(404, "no screenshot", "text/plain")
-                self._send(200, f.read_bytes(), "image/png")
+                mime = "image/png" if f.suffix.lower() == ".png" else "image/jpeg"
+                self._send(200, f.read_bytes(), mime)
             else:
                 self._send(404, "not found", "text/plain")
 

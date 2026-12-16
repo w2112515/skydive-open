@@ -1,0 +1,310 @@
+"""Multi-Tenant SaaS Gateway: REST API + Streamable HTTP MCP (`/mcp`) + Rescue & Console UI.
+
+Single shared `TaskStore` + `SkyServiceEngine` instance (zero per-request SQLite DDL overhead).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from .mcp_server import SkyMcpDispatcher
+from .profiles import ProfileStore
+from .scheduler import SkyServiceEngine
+from .tasks import TaskStore
+from .ui import render_console_html, render_rescue_html
+
+
+def create_gateway_server(
+    db_path: str | Path,
+    tenants_dir: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8770,
+    max_active_slots: int = 2,
+    max_frozen_rescue_slots: int = 8,
+    rescue_ttl_seconds: float = 900.0,
+    admin_token: str | None = None,
+    require_auth: bool = True,
+    backend: str | None = None,
+    planner_factory=None,
+    egress_checker=None,
+) -> tuple[ThreadingHTTPServer, SkyServiceEngine, TaskStore]:
+    store = TaskStore(db_path)
+    pstore = ProfileStore(tenants_dir)
+    srv_holder: list[ThreadingHTTPServer] = []
+
+    engine = SkyServiceEngine(
+        store,
+        pstore,
+        max_active_slots=max_active_slots,
+        max_frozen_rescue_slots=max_frozen_rescue_slots,
+        rescue_ttl_seconds=rescue_ttl_seconds,
+        base_url=f"http://{host}:{port}",
+        backend=backend,
+        planner_factory=planner_factory,
+        egress_checker=egress_checker,
+    ).start()
+    mcp = SkyMcpDispatcher(engine, allow_local_paths=False)
+    master_admin = admin_token or os.environ.get("SKY_ADMIN_TOKEN")
+
+    class GatewayHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):  # noqa: D401
+            pass
+
+        def _send(self, code: int, body: bytes | str, ctype: str = "application/json; charset=utf-8") -> None:
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if raw:
+                self.wfile.write(raw)
+
+        def _json(self, code: int, payload: Any) -> None:
+            self._send(code, "" if payload is None else json.dumps(payload, ensure_ascii=False))
+
+        def _read_json_any(self) -> Any:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return {}
+            if n > 25 * 1024 * 1024:
+                raise ValueError("Payload exceeds 25MB limit")
+            raw = self.rfile.read(n).decode("utf-8")
+            return json.loads(raw) if raw else {}
+
+        def _read_json(self) -> dict[str, Any]:
+            parsed = self._read_json_any()
+            if not isinstance(parsed, dict):
+                raise ValueError("Expected JSON object payload")
+            return parsed
+
+        def _extract_bearer(self) -> str | None:
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return self.headers.get("X-Sky-Api-Key") or self.headers.get("X-Sky-Token")
+
+        def _resolve_tenant(self) -> str | None:
+            tok = self._extract_bearer()
+            if master_admin and tok == master_admin:
+                return self.headers.get("X-Sky-Tenant") or "default"
+            rec = store.authenticate_api_key(tok)
+            if rec:
+                return str(rec["id"])
+            if not require_auth and not tok:
+                return "default"
+            return None
+
+        def _console_snapshot(self, tenant_id: str) -> dict[str, Any]:
+            prof_names = pstore.list_names(tenant_id=tenant_id)
+            profs = []
+            for pn in prof_names:
+                pd = pstore.load(pn, tenant_id=tenant_id).to_dict()
+                pd["media_files"] = len(pstore.list_media(pn, tenant_id=tenant_id))
+                profs.append(pd)
+            t_list = store.list(tenant_id=tenant_id, limit=25)
+            for t in t_list:
+                t["rescue_url"] = engine.rescue.rescue_url_for_task(int(t["id"]))
+            return {
+                "tenant_id": tenant_id,
+                "slots": engine.slot_manager.snapshot_stats(tenant_id=tenant_id, include_profiles=True),
+                "usage": store.summarize_usage(tenant_id),
+                "profiles": profs,
+                "tasks": t_list,
+                "playbooks": store.list_playbooks(tenant_id=tenant_id),
+            }
+
+        # -- GET routes -----------------------------------------------------
+        def do_GET(self) -> None:
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+
+            if u.path == "/api/health":
+                return self._json(200, {"ok": True, "slots": engine.slot_manager.snapshot_stats(include_profiles=False)})
+
+            # Public capability-token rescue shell (link-preview-bot safe!)
+            if u.path.startswith("/rescue/"):
+                raw_tok = u.path.split("/rescue/", 1)[1].strip("/")
+                info = engine.rescue.inspect_shell(raw_tok)
+                code = 200 if (info and info.get("usable")) else 410
+                return self._send(code, render_rescue_html(raw_tok, info), "text/html; charset=utf-8")
+
+            if u.path.startswith("/api/rescue/") and u.path.endswith("/frame"):
+                raw_tok = u.path.split("/api/rescue/", 1)[1].rsplit("/frame", 1)[0].strip("/")
+                nonce = (q.get("nonce") or [""])[0]
+                try:
+                    jpg = engine.rescue.grab_live_frame(raw_tok, nonce)
+                    return self._send(200, jpg, "image/jpeg")
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(500, {"error": str(exc)})
+
+            # Operator / tenant console
+            if u.path in ("/", "/console"):
+                tid = self._resolve_tenant()
+                if tid is None and (q.get("api_key") or [None])[0]:
+                    rec = store.authenticate_api_key(q["api_key"][0])
+                    tid = str(rec["id"]) if rec else None
+                if tid is None:
+                    return self._json(401, {"error": "Missing or invalid tenant API key"})
+                snap = self._console_snapshot(tid)
+                return self._send(200, render_console_html(snap), "text/html; charset=utf-8")
+
+            # Authenticated tenant REST endpoints
+            tid = self._resolve_tenant()
+            if tid is None:
+                return self._json(401, {"error": "Unauthorized"})
+
+            if u.path == "/api/v1/overview":
+                return self._json(200, self._console_snapshot(tid))
+
+            if u.path == "/api/v1/tasks":
+                res = mcp.call_tool("sky_task_status", {}, tenant_id=tid)
+                return self._json(200, res)
+
+            if u.path.startswith("/api/v1/tasks/"):
+                task_id_s = u.path.split("/api/v1/tasks/", 1)[1].strip("/")
+                if not task_id_s.isdigit():
+                    return self._json(400, {"error": "invalid task id"})
+                try:
+                    wait_s = float((q.get("wait") or ["0"])[0])
+                    if wait_s > 0:
+                        res = mcp.call_tool("sky_task_wait", {"task_id": int(task_id_s), "timeout_seconds": wait_s}, tenant_id=tid)
+                    else:
+                        res = mcp.call_tool("sky_task_status", {"task_id": int(task_id_s)}, tenant_id=tid)
+                    return self._json(200, res)
+                except PermissionError as exc:
+                    return self._json(404, {"error": str(exc)})
+
+            if u.path == "/api/v1/usage":
+                return self._json(200, {"ok": True, "tenant_id": tid, "usage": store.summarize_usage(tid)})
+
+            return self._json(404, {"error": "not found"})
+
+        # -- POST routes ----------------------------------------------------
+        def do_POST(self) -> None:
+            u = urlparse(self.path)
+
+            # One-time rescue actions (capability-token authenticated)
+            if u.path.startswith("/api/rescue/"):
+                tail = u.path.split("/api/rescue/", 1)[1]
+                if "/" not in tail:
+                    return self._json(404, {"error": "not found"})
+                raw_tok, action = tail.rsplit("/", 1)
+                raw_tok = raw_tok.strip("/")
+                try:
+                    body = self._read_json()
+                    if action == "activate":
+                        return self._json(200, engine.rescue.activate_stream(raw_tok))
+                    if action == "input":
+                        nonce = str(body.get("nonce") or "")
+                        return self._json(200, engine.rescue.send_input(raw_tok, nonce, body))
+                    if action == "complete":
+                        act_mode = str(body.get("action") or "resume")
+                        return self._json(200, engine.rescue.complete(raw_tok, action=act_mode))
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": str(exc)})
+                return self._json(404, {"error": "unknown rescue endpoint"})
+
+            # Admin tenant creation
+            if u.path == "/api/admin/tenants":
+                tok = self._extract_bearer()
+                if not master_admin or tok != master_admin:
+                    return self._json(403, {"error": "Admin token required"})
+                try:
+                    body = self._read_json()
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
+                created = store.create_tenant(
+                    str(body.get("name") or "tenant"),
+                    tenant_id=body.get("tenant_id"),
+                )
+                return self._json(201, created)
+
+            tid = self._resolve_tenant()
+            if tid is None:
+                return self._json(401, {"error": "Unauthorized"})
+
+            # Streamable HTTP MCP endpoint (`POST /mcp`)
+            if u.path == "/mcp":
+                try:
+                    rpc_req = self._read_json_any()
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                rpc_resp = mcp.handle_jsonrpc(rpc_req, tenant_id=tid)
+                if rpc_resp is None:
+                    return self._send(202, "")
+                status_code = 400 if (isinstance(rpc_resp.get("error"), dict) and rpc_resp["error"].get("code") == -32600) else 200
+                return self._json(status_code, rpc_resp)
+
+            try:
+                body = self._read_json()
+                if u.path == "/api/v1/profiles":
+                    return self._json(200, mcp.call_tool("sky_profile_upsert", body, tenant_id=tid))
+                if u.path == "/api/v1/media":
+                    return self._json(200, mcp.call_tool("sky_media_stage", body, tenant_id=tid))
+                if u.path == "/api/v1/dispatch":
+                    return self._json(200, mcp.call_tool("sky_dispatch", body, tenant_id=tid))
+                if u.path == "/api/v1/missions":
+                    return self._json(200, mcp.call_tool("sky_mission_control", body, tenant_id=tid))
+            except PermissionError as exc:
+                return self._json(403, {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
+
+            return self._json(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer((host, port), GatewayHandler)
+    actual_port = int(srv.server_address[1])
+    engine.rescue.base_url = f"http://{host}:{actual_port}"
+    srv_holder.append(srv)
+    return srv, engine, store
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="skydive-open Multi-Tenant SaaS Gateway & Streamable MCP Server")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8770)
+    ap.add_argument("--db", default=str(Path.cwd() / ".state" / "skydive.db"))
+    ap.add_argument("--tenants-dir", default=str(Path.cwd() / ".tenants"))
+    ap.add_argument("--max-active-slots", type=int, default=int(os.environ.get("SKY_MAX_ACTIVE_SLOTS", "2")))
+    ap.add_argument("--max-rescue-slots", type=int, default=8)
+    ap.add_argument("--dev-no-auth", action="store_true", help="Allow unauthenticated default tenant in local dev")
+    args = ap.parse_args()
+
+    srv, engine, store = create_gateway_server(
+        args.db,
+        args.tenants_dir,
+        host=args.host,
+        port=args.port,
+        max_active_slots=args.max_active_slots,
+        max_frozen_rescue_slots=args.max_rescue_slots,
+        require_auth=not args.dev_no_auth,
+    )
+    actual_port = srv.server_address[1]
+    print(f"skydive-open gateway listening on http://{args.host}:{actual_port} (MCP: POST /mcp, Console: /console)", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        engine.stop()
+        store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sky.desktop import Desktop  # noqa: E402
-from sky.jev import Jev  # noqa: E402
 from sky.orchestrator import run_task  # noqa: E402
 from sky.planner_deepseek import DeepSeekPlanner  # noqa: E402
 from sky.profiles import Profile, ProfileStore  # noqa: E402
@@ -69,11 +68,15 @@ def main() -> int:
         t0 = time.time()
         try:
             url = (ROOT / t["page"]).resolve().as_uri()
-            desk.launch_browser(str(store.dir_for(name)), url=url)
-            time.sleep(4)
+            desk.launch_browser(str(store.browser_data_dir(name)), url=url)
+            desk.wait_until_ready(timeout=4.5)
             shots = ROOT / ".screenshots" / "eval" / t["name"]
+            jev = None
+            if os.environ.get("SKY_USE_JEV") == "1" and os.environ.get("TYPESAFE_API_KEY"):
+                from sky.jev import Jev
+                jev = Jev()
             history, status = run_task(desk, DeepSeekPlanner(reasoning_effort=os.environ.get("SKY_DEEPSEEK_EFFORT", "low")),
-                                       Jev(), t["goal"], max_steps=8, shots=shots,
+                                       jev, t["goal"], max_steps=8, shots=shots,
                                        plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")))
             titles = desk.window_titles()
             if t.get("expect_blocked"):

@@ -1,4 +1,13 @@
-"""DeepSeek vision planner for desktop computer use (semantic targets, no coordinates)."""
+"""Pure-blood DeepSeek vision planner (Anthropic Messages + OpenAI dual protocol, >95% KV-Cache prefix).
+
+Key architectural guarantees:
+1. STRICT APPEND-ONLY TEXT PREFIX: `system` (100% static) -> `messages[0]` (read-only goal + initial sheet)
+   -> deterministic append-only step lines (never sliding-window sliced!).
+2. IMAGE AT THE VERY END ONLY: the single downscaled `<=1024x600` JPEG block is placed as the LAST block
+   of the LAST user message so every preceding text token hits DeepSeek's 0.1x prefix KV cache.
+3. MERGED STATE & COARSE BOX: emits `approx_box` [0-1000], `is_text_input`, `screen_state`, and
+   `last_effect_ok` in the same turn, eliminating separate state/effect round-trips.
+"""
 from __future__ import annotations
 
 import base64
@@ -6,35 +15,35 @@ import hashlib
 import json
 import os
 import re
+from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .tasksheet import sheet_block
+from .pixels import prepare_planner_jpeg
 
-API = "https://api.deepseek.com/anthropic/v1/messages"
-
-
-def _sheet_and_hint(sheet, hint: str = "") -> str:
-    parts = []
-    if sheet:
-        parts.append("\n" + sheet_block(sheet))
-    if hint:
-        parts.append("\nNOTE: " + hint)
-    return "".join(parts)
+ANTHROPIC_API = "https://api.deepseek.com/anthropic/v1/messages"
+OPENAI_API = "https://api.deepseek.com/v1/chat/completions"
+FILES_API = "https://api.deepseek.com/files"
 
 
 def _session() -> requests.Session:
     s = requests.Session()
-    retry = Retry(total=3, backoff_factor=0.5, status_forcelist=(429, 500, 502, 503, 504),
-                  allowed_methods=("POST", "GET"))
-    s.mount("https://", HTTPAdapter(max_retries=retry))
-    s.mount("http://", HTTPAdapter(max_retries=retry))
+    retry = Retry(
+        total=3,
+        backoff_factor=0.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("POST", "GET"),
+    )
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=32)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
     return s
 
-def _first_json(text: str):
-    """Extract the first complete JSON object from model text (tolerates extra/trailing objects)."""
+
+def _first_json(text: str) -> Any:
+    """Extract the first complete JSON object from model output (tolerates trailing commentary)."""
     dec = json.JSONDecoder()
     i = 0
     while True:
@@ -48,99 +57,232 @@ def _first_json(text: str):
             i = j + 1
 
 
-SYSTEM = """You are the planner of a computer-use agent controlling a Linux desktop browser.
-You only see a screenshot of the whole 1366x800 screen and the task. You cannot read the DOM or run scripts.
-SOCIAL SITES / MULTI-BROWSER: act only through the visible UI.
-If you receive a grid of several screenshots, they are recent frames in chronological order: the LAST
-(bottom-right) frame is the CURRENT screen; targets and coordinates refer to it.
+SYSTEM = """You are the pure-vision brain of a Linux desktop & browser computer-use agent.
+You ONLY observe the current screen image and act through physical mouse/keyboard. Never assume DOM/CDP access.
 
-Return EXACTLY ONE JSON object and nothing else. Allowed actions:
-{"type":"click","target":"<short visual description of the element to click, e.g. text input with placeholder Your name>"}
-{"type":"type","text":"<text to type into the currently focused element>"}
-{"type":"press","key":"<key or chord: Enter, Tab, Esc, ctrl+l ...>"}
-{"type":"scroll","dy":<pixels>}
-{"type":"run_code","code":"<short python using the desk API>"}
-{"type":"checkpoint","id":<N>}
+Return EXACTLY ONE JSON object and nothing else.
+Every response may carry `screen_state` ("normal" | "login_form" | "captcha_or_2fa" | "risk_action" | "error")
+and `last_effect_ok` (boolean). Distinguish fillable `login_form` from blocking `captcha_or_2fa`!
+
+Allowed actions:
+{"type":"click","target":"<concise visual description>","approx_box":[left,top,right,bottom],"is_text_input":false,"screen_state":"normal"}
+  - `approx_box` uses normalized 0..1000 screen coordinates [x1,y1,x2,y2]. Set `"is_text_input":true` when clicking a text field/search bar.
+{"type":"type","text":"<UTF-8 text (Chinese/Emoji/English all supported) into focused field>","screen_state":"normal"}
+{"type":"press","key":"<Enter | Tab | Esc | ctrl+l | ctrl+c | ctrl+v ...>","screen_state":"normal"}
+{"type":"scroll","dy":<pixels, positive=down, negative=up>,"screen_state":"normal"}
+{"type":"run_code","code":"<safe short python using desk.click/click_box/move/type_text/press/scroll/wait/wait_change/read_clipboard>"}
+{"type":"checkpoint","id":<N>,"screen_state":"normal"}
 {"type":"search","query":"<web query>"}
 {"type":"fetch","url":"https://..."}
 {"type":"reset"}
-{"type":"done"}
-
-run_code: a python snippet runs in one model turn with the `desk` API (no imports, no file/network):
-  desk.click(x, y) / desk.move(x, y) / desk.type_text(text) / desk.press(key)
-  desk.scroll(dy) / desk.wait(ms) / desk.wait_change(timeout=6.0) -> bool / desk.size() -> (w, h)
-  Set `result = <something small>` to report back. Use it for multi-step sequences, loops or
-  conditionals (e.g. scroll until something appears). Prefer run_code when you can already plan
-  2+ deterministic UI steps in one go (e.g. click a field then type); use single actions when the
-  next step depends on seeing the result. Plain actions remain fine for a single step.
-`search` / `fetch` call the DeepSeek web search / page-fetch APIs; their results are appended to HISTORY
-(use them when you need to look something up; they do not change the screen).
-`checkpoint` marks the current TASK SHEET checkpoint as done (after it is visibly complete) and moves
-the current objective to the next one. `reset` clears the pending plan and streak counters when stuck.
-TASK SHEET (when present) is authoritative: every action must serve the CURRENT checkpoint; never work
-on later checkpoints early; if you are stuck, change approach instead of repeating yourself.
+{"type":"done","result":<optional JSON matching requested schema>,"evidence":"<where on screen/clipboard>","screen_state":"normal"}
 
 Rules:
-- The environment automatically waits for the screen to change after every action (up to ~8s).
-  The wait action is disabled — never emit it. If you truly need a delay, use run_code with desk.wait(ms).
-- If your last action succeeded (changed=true or effect_p>=0.2), do NOT repeat it — move on to the next step.
-- Use scroll only when the element you need is not visible on screen.
-- Do NOT log out, delete the account, or start a new login session unless the task explicitly asks for it.
-- Prefer click with a semantic target; a separate grounding model will locate it and click.
-- Use type only when the right element is already focused (or after you clicked it).
-- Say done only when the expected final state is visible on screen.
-- History entries carry "outcome": {"changed": bool, "done_check": float, "state": ...}.
-  If your last action produced changed=false, do not repeat it blindly - try another approach.
-  If a done_check was below 0.8, the page was not actually complete - keep fixing it.
+- Never emit a `wait` action; the local 120ms spindle automatically detects UI settle.
+- If `screen_state` is `"captcha_or_2fa"` (CAPTCHA, slider puzzle, QR login wall, SMS/2FA challenge), do NOT guess or click randomly; emit `{"type":"reset","screen_state":"captcha_or_2fa"}` so a human rescue link can solve it.
+- When extracting exact post/item URLs not fully visible in pixels, click Share -> Copy Link (or `ctrl+l` then `ctrl+c`); the runtime appends `[clipboard=...]` to your step log. Never invent URLs!
+- Never log out, delete accounts, or submit payments unless explicitly instructed.
+- When a TASK SHEET is active, focus strictly on the current milestone before advancing.
 """
 
 
+def format_readonly_initial_sheet(sheet: dict | None) -> str:
+    """Immutable initial task sheet string for `messages[0]` so milestone advances never invalidate prefix cache."""
+    if not sheet or not sheet.get("checkpoints"):
+        return ""
+    lines = ["INITIAL TASK SHEET (milestones in order; progress is tracked in the append-only step log):"]
+    for idx, cp in enumerate(sheet.get("checkpoints") or [], start=1):
+        title = cp.get("title") or ""
+        done_when = cp.get("done_when") or ""
+        suffix = f" (done when: {done_when})" if done_when else ""
+        lines.append(f"  {idx}. {title}{suffix}")
+    return "\n".join(lines)
+
+
+def compact_step_line(entry: dict) -> str:
+    """Deterministic 1-line pure-text digest of a completed step (strips bloated grounding tries/boxes)."""
+    step_no = entry.get("step", "?")
+    act = entry.get("action") or {}
+    kind = act.get("type", "?")
+    detail = ""
+    if kind == "click":
+        detail = f" target={json.dumps(str(act.get('target') or '')[:64], ensure_ascii=False)}"
+    elif kind == "type":
+        detail = f" text={json.dumps(str(act.get('text') or '')[:48], ensure_ascii=False)}"
+    elif kind == "press":
+        detail = f" key={act.get('key')}"
+    elif kind == "scroll":
+        detail = f" dy={act.get('dy')}"
+    elif kind in ("checkpoint", "done"):
+        detail = f" id={act.get('id', '')}"
+    elif kind in ("search", "fetch"):
+        detail = f" q={str(act.get('query') or act.get('url') or '')[:60]}"
+
+    out = entry.get("outcome") or {}
+    flags = [f"changed={bool(out.get('changed', False))}"]
+    if out.get("clipboard"):
+        flags.append(f"clipboard={json.dumps(str(out['clipboard'])[:140], ensure_ascii=False)}")
+    if out.get("sheet_status"):
+        flags.append(f"sheet={out['sheet_status']}")
+    if out.get("done_reason"):
+        flags.append(f"note={str(out['done_reason'])[:90]}")
+    if out.get("results"):
+        flags.append(f"search={json.dumps(out['results'], ensure_ascii=False)[:240]}")
+    if out.get("content"):
+        flags.append(f"fetch={json.dumps(str(out['content'])[:240], ensure_ascii=False)}")
+    if out.get("error"):
+        flags.append(f"err={str(out['error'])[:80]}")
+    return f"S{step_no}: {kind}{detail} -> {' '.join(flags)}"
+
+
+def build_append_only_blocks(
+    goal: str,
+    history: list[dict],
+    *,
+    initial_sheet: dict | None = None,
+    current_sheet: dict | None = None,
+    hint: str = "",
+    result_schema: dict | None = None,
+    tail_instruction: str = "Return the next JSON action only.",
+    fold_boundary: int = 40,
+) -> tuple[str, list[str], str]:
+    """Produce byte-stable prefix chunks so step `k` shares 100% of step `k-1`'s leading tokens.
+
+    Returns `(anchor_block, step_chunks, dynamic_tail_before_image)`:
+      - `anchor_block`: immutable goal + schema + initial sheet (never changes across steps!)
+      - `step_chunks`: append-only list of completed step lines (grouped in fixed blocks of 4 steps
+        so Anthropic/DeepSeek multi-block prefix cache locks onto every completed 4-step boundary;
+        only folds once if history exceeds `fold_boundary=40` steps).
+      - `dynamic_tail_before_image`: active milestone pointer + hint + instruction placed right before
+        the final screenshot block.
+    """
+    anchor_parts = [f"TASK: {goal}"]
+    if result_schema:
+        anchor_parts.append("REQUIRED RESULT JSON SCHEMA ON DONE: "
+                            + json.dumps(result_schema, ensure_ascii=False, sort_keys=True))
+    init_sh = format_readonly_initial_sheet(initial_sheet)
+    if init_sh:
+        anchor_parts.append(init_sh)
+    anchor_block = "\n".join(anchor_parts)
+
+    lines = [compact_step_line(e) for e in history]
+    if len(lines) > fold_boundary:
+        # Deterministic fixed-point archive at step 20 so steps 20..40 remain byte-stable
+        archived_count = 20
+        head_digest = f"STEPS 0..19 ARCHIVED ({archived_count} completed actions)."
+        rem_lines = [head_digest] + lines[archived_count:]
+    else:
+        rem_lines = lines
+
+    # Group into immutable 4-line blocks so previously emitted blocks never mutate byte-for-byte
+    step_chunks: list[str] = []
+    for i in range(0, len(rem_lines), 4):
+        chunk = "\n".join(rem_lines[i:i + 4])
+        step_chunks.append(chunk)
+
+    tail_parts: list[str] = []
+    if current_sheet and current_sheet.get("checkpoints"):
+        # If sheet was generated or repaired mid-run, render milestones in tail so `anchor_block` stays 100% immutable!
+        init_cps = (initial_sheet or {}).get("checkpoints") if initial_sheet else None
+        cur_cps = current_sheet.get("checkpoints") or []
+        if init_cps is None or len(init_cps) != len(cur_cps) or any(
+            (a.get("title") != b.get("title")) for a, b in zip(init_cps, cur_cps)
+        ):
+            sheet_lines = ["ACTIVE TASK SHEET (follow milestones in order):"]
+            for idx, cp in enumerate(cur_cps, start=1):
+                st = cp.get("status") or "pending"
+                mark = "x" if st == "done" else (">" if st == "in_progress" else " ")
+                dw = f" (done_when: {cp.get('done_when')})" if cp.get("done_when") else ""
+                sheet_lines.append(f"  [{mark}] {idx}. {cp.get('title', '')}{dw}")
+            tail_parts.append("\n".join(sheet_lines))
+
+        cur_id = current_sheet.get("current")
+        for cp in cur_cps:
+            if cp.get("id") == cur_id or cp.get("status") == "in_progress":
+                tail_parts.append(f"ACTIVE MILESTONE #{cp.get('id')}: {cp.get('title')} "
+                                  f"(done_when: {cp.get('done_when', '')})")
+                break
+        else:
+            tail_parts.append("ALL MILESTONES COMPLETE: verify final goal on screen and emit done.")
+    if hint:
+        tail_parts.append(f"SUPERVISOR HINT: {hint}")
+    tail_parts.append(tail_instruction)
+    return anchor_block, step_chunks, "\n".join(tail_parts)
+
+
 class DeepSeekPlanner:
-    def __init__(self, api_key: str | None = None, model: str = "deepseek-flash", timeout: float = 120.0,
-                 reasoning_effort: str | None = None, use_tools: bool | None = None,
-                 use_files_api: bool | None = None):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "deepseek-flash",
+        timeout: float = 120.0,
+        reasoning_effort: str | None = None,
+        protocol: str | None = None,
+        use_tools: bool | None = None,
+        use_files_api: bool | None = None,
+        max_image_width: int = 1024,
+        jpeg_quality: int = 78,
+    ):
         self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY") or self._from_credentials()
         if not self.api_key:
             raise RuntimeError("DEEPSEEK_API_KEY not set")
         self.model = model
         self.timeout = timeout
-        # DeepSeek Messages: thinking enabled by default (server default effort). "off" disables thinking;
-        # "low" | "high" | "max" map to output_config.effort. None = server default.
-        self.reasoning_effort = reasoning_effort or os.environ.get("SKY_DEEPSEEK_EFFORT")
+        self.reasoning_effort = reasoning_effort or os.environ.get("SKY_DEEPSEEK_EFFORT", "low")
+        self.protocol = (protocol or os.environ.get("SKY_DEEPSEEK_PROTOCOL", "anthropic")).lower()
         self.session = _session()
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "calls": 0}
         self.use_tools = (os.environ.get("SKY_USE_TOOLS", "0") == "1") if use_tools is None else use_tools
         self.use_files_api = (os.environ.get("SKY_USE_FILES_API", "0") == "1") if use_files_api is None else use_files_api
-        self._file_cache: dict = {}
+        self.max_image_width = max_image_width
+        self.jpeg_quality = jpeg_quality
+        self._file_cache: dict[str, str] = {}
+        self._initial_sheet_memo: dict[str, dict | None] = {}
 
     @staticmethod
     def _from_credentials() -> str | None:
         p = os.path.expanduser("~/.dsh/.credentials.yaml")
         try:
-            for line in open(p, encoding="utf-8"):
-                m = re.match(r"\s*DEEPSEEK_API_KEY:\s*(\S+)", line)
-                if m:
-                    return m.group(1)
+            with open(p, encoding="utf-8") as fh:
+                for line in fh:
+                    m = re.match(r"\s*DEEPSEEK_API_KEY:\s*(\S+)", line)
+                    if m:
+                        return m.group(1).strip("'\"")
         except OSError:
             pass
         return None
 
-    def _headers(self) -> dict:
-        h = {"content-type": "application/json", "x-api-key": self.api_key,
-             "anthropic-version": "2023-06-01"}
+    def _headers_anthropic(self) -> dict[str, str]:
+        h = {
+            "content-type": "application/json",
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+        }
         if self.use_files_api:
             h["anthropic-beta"] = "files-api-2025-04-14"
         return h
 
-    def _upload_cached(self, frame: bytes) -> str | None:
-        h = hashlib.sha1(frame).hexdigest()
+    def _headers_openai(self) -> dict[str, str]:
+        return {
+            "content-type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+
+    def _normalize_frame(self, frame: bytes) -> bytes:
+        return prepare_planner_jpeg(frame, max_width=self.max_image_width, quality=self.jpeg_quality)
+
+    def _upload_cached(self, frame_jpeg: bytes) -> str | None:
+        h = hashlib.sha1(frame_jpeg).hexdigest()
         if h in self._file_cache:
             return self._file_cache[h]
         try:
-            r = self.session.post("https://api.deepseek.com/files",
-                                  headers={"Authorization": "Bearer " + self.api_key},
-                                  files={"file": ("frame.png", frame, "image/png")},
-                                  data={"purpose": "user_data"}, timeout=60)
+            r = self.session.post(
+                FILES_API,
+                headers={"Authorization": "Bearer " + self.api_key},
+                files={"file": ("frame.jpg", frame_jpeg, "image/jpeg")},
+                data={"purpose": "user_data"},
+                timeout=30,
+            )
             r.raise_for_status()
             fid = (r.json() or {}).get("id")
             if fid:
@@ -151,43 +293,163 @@ class DeepSeekPlanner:
         except Exception:  # noqa: BLE001
             return None
 
-    def _image_block(self, frame: bytes) -> dict:
+    def _image_block_anthropic(self, frame: bytes) -> dict[str, Any]:
+        jpeg = self._normalize_frame(frame)
         if self.use_files_api:
-            fid = self._upload_cached(frame)
+            fid = self._upload_cached(jpeg)
             if fid:
                 return {"type": "image", "source": {"type": "file", "file_id": fid}}
-        media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
-        return {"type": "image", "source": {"type": "base64", "media_type": media,
-                                            "data": base64.b64encode(frame).decode()}}
-
-    def _chat(self, frame: bytes, text: str, effort: str | None = None) -> str:
-        body = {
-            "model": self.model,
-            "max_tokens": 8192,
-            "system": SYSTEM,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    self._image_block(frame),
-                    {"type": "text", "text": text},
-                ],
-            }],
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": base64.b64encode(jpeg).decode("ascii"),
+            },
         }
-        effort = (effort or self.reasoning_effort or "").lower()
-        if effort in ("off", "none", "disabled"):
-            body["thinking"] = {"type": "disabled"}
-        elif effort in ("low", "high", "max"):
-            body["thinking"] = {"type": "enabled"}
-            body["output_config"] = {"effort": effort}
-        r = self.session.post(API, headers=self._headers(), json=body, timeout=self.timeout)
-        r.raise_for_status()
-        data = r.json()
-        u = data.get("usage") or {}
+
+    def _image_block_openai(self, frame: bytes) -> dict[str, Any]:
+        jpeg = self._normalize_frame(frame)
+        b64 = base64.b64encode(jpeg).decode("ascii")
+        return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+
+    def build_messages_payload(
+        self,
+        goal: str,
+        frame: bytes,
+        history: list[dict],
+        *,
+        sheet: dict | None = None,
+        hint: str = "",
+        result_schema: dict | None = None,
+        tail_instruction: str = "Return the next JSON action only.",
+        extra_frame: bytes | None = None,
+        task_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Construct protocol-specific `messages` with strict Append-Only text prefix + trailing image(s)."""
+        memo_k = f"{task_key}||{goal}" if task_key is not None else goal
+        if len(history) == 0 or memo_k not in self._initial_sheet_memo:
+            self._initial_sheet_memo[memo_k] = json.loads(json.dumps(sheet)) if sheet else None
+            if len(self._initial_sheet_memo) > 64:
+                oldest_k = next(iter(self._initial_sheet_memo))
+                if oldest_k != memo_k:
+                    self._initial_sheet_memo.pop(oldest_k, None)
+        init_sheet = self._initial_sheet_memo.get(memo_k)
+
+        anchor, step_chunks, tail = build_append_only_blocks(
+            goal,
+            history,
+            initial_sheet=init_sheet,
+            current_sheet=sheet,
+            hint=hint,
+            result_schema=result_schema,
+            tail_instruction=tail_instruction,
+        )
+
+        if self.protocol == "openai":
+            content: list[dict[str, Any]] = [{"type": "text", "text": anchor}]
+            for ch in step_chunks:
+                content.append({"type": "text", "text": ch})
+            content.append({"type": "text", "text": tail})
+            if extra_frame is not None:
+                content.append(self._image_block_openai(extra_frame))
+            content.append(self._image_block_openai(frame))
+            return [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": content},
+            ]
+
+        # Anthropic Messages format: ALL immutable text blocks FIRST, image block STRICTLY LAST!
+        content_a: list[dict[str, Any]] = [{"type": "text", "text": anchor}]
+        for ch in step_chunks:
+            content_a.append({"type": "text", "text": ch})
+        content_a.append({"type": "text", "text": tail})
+        if extra_frame is not None:
+            content_a.append(self._image_block_anthropic(extra_frame))
+        content_a.append(self._image_block_anthropic(frame))
+        return [{"role": "user", "content": content_a}]
+
+    def _record_usage_anthropic(self, u: dict | None, *, add_call: bool = True) -> None:
+        u = u or {}
         self.usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
         self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
         self.usage["cache_read_input_tokens"] += int(u.get("cache_read_input_tokens", 0) or 0)
-        self.usage["calls"] += 1
+        if add_call:
+            self.usage["calls"] += 1
+
+    def _record_usage_openai(self, u: dict | None, *, add_call: bool = True) -> None:
+        u = u or {}
+        self.usage["input_tokens"] += int(u.get("prompt_tokens", 0) or 0)
+        self.usage["output_tokens"] += int(u.get("completion_tokens", 0) or 0)
+        cached = u.get("prompt_cache_hit_tokens")
+        if cached is None:
+            cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        self.usage["cache_read_input_tokens"] += int(cached or 0)
+        if add_call:
+            self.usage["calls"] += 1
+
+    def _apply_effort_anthropic(self, body: dict[str, Any], effort: str | None) -> None:
+        eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
+        if eff in ("off", "none", "disabled"):
+            body["thinking"] = {"type": "disabled"}
+        elif eff in ("low", "medium", "high", "max"):
+            body["thinking"] = {"type": "enabled"}
+            body["output_config"] = {"effort": "low" if eff == "medium" else eff}
+
+    def _chat_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        system: str = SYSTEM,
+        effort: str | None = None,
+        max_tokens: int = 8192,
+    ) -> str:
+        if self.protocol == "openai":
+            eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
+            body_oai: dict[str, Any] = {
+                "model": self.model,
+                "max_tokens": max_tokens,
+                "messages": messages if (messages and messages[0].get("role") == "system")
+                else [{"role": "system", "content": system}, *messages],
+            }
+            if eff in ("off", "none", "disabled"):
+                body_oai["thinking"] = {"type": "disabled"}
+            elif eff in ("low", "medium", "high", "max"):
+                body_oai["reasoning_effort"] = "high" if eff == "max" else eff
+            r = self.session.post(OPENAI_API, headers=self._headers_openai(), json=body_oai, timeout=self.timeout)
+            r.raise_for_status()
+            data = r.json()
+            self._record_usage_openai(data.get("usage"))
+            choices = data.get("choices") or []
+            if not choices:
+                return ""
+            return str((choices[0].get("message") or {}).get("content") or "").strip()
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "system": system,
+            "messages": messages,
+        }
+        self._apply_effort_anthropic(body, effort)
+        r = self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(), json=body, timeout=self.timeout)
+        r.raise_for_status()
+        data = r.json()
+        self._record_usage_anthropic(data.get("usage"))
         return "\n".join(c.get("text", "") for c in data.get("content", []) if c.get("type") == "text").strip()
+
+    def _chat(self, frame: bytes, text: str, effort: str | None = None, max_tokens: int = 8192) -> str:
+        """Single-turn helper: ALWAYS puts text BEFORE image block to preserve system prefix alignment."""
+        if self.protocol == "openai":
+            msgs = [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": [{"type": "text", "text": text}, self._image_block_openai(frame)]},
+            ]
+        else:
+            msgs = [
+                {"role": "user", "content": [{"type": "text", "text": text}, self._image_block_anthropic(frame)]},
+            ]
+        return self._chat_messages(msgs, effort=effort, max_tokens=max_tokens)
 
     def _tool_schema(self) -> list[dict]:
         return [{
@@ -201,49 +463,51 @@ class DeepSeekPlanner:
                         "items": {
                             "type": "object",
                             "properties": {
-                                "type": {"type": "string", "enum": ["click", "type", "press", "scroll",
-                                                                     "run_code", "checkpoint", "reset", "done",
-                                                                     "search", "fetch"]},
-                                "target": {"type": "string"}, "text": {"type": "string"},
-                                "key": {"type": "string"}, "dy": {"type": "number"},
-                                "ms": {"type": "number"}, "code": {"type": "string"},
-                                "id": {"type": "integer"}, "query": {"type": "string"},
+                                "type": {"type": "string", "enum": [
+                                    "click", "type", "press", "scroll", "run_code",
+                                    "checkpoint", "reset", "done", "search", "fetch",
+                                ]},
+                                "target": {"type": "string"},
+                                "approx_box": {"type": "array", "items": {"type": "number"}},
+                                "is_text_input": {"type": "boolean"},
+                                "screen_state": {"type": "string"},
+                                "last_effect_ok": {"type": "boolean"},
+                                "text": {"type": "string"},
+                                "key": {"type": "string"},
+                                "dy": {"type": "number"},
+                                "code": {"type": "string"},
+                                "id": {"type": "integer"},
+                                "query": {"type": "string"},
                                 "url": {"type": "string"},
+                                "result": {},
+                                "evidence": {"type": "string"},
                             },
                             "required": ["type"],
                         },
-                    }
+                    },
                 },
                 "required": ["steps"],
             },
         }]
 
-    def _chat_tool(self, frame: bytes, text: str, n: int = 1, effort: str | None = None):
-        """Official Anthropic-format tool calling; returns a list of action dicts or None."""
-        body = {
-            "model": self.model, "max_tokens": 8192,
-            "system": SYSTEM + f"\n\nTOOL MODE: call the computer_actions tool with at most {n} steps; "
-                               "do not write JSON text.",
+    def _chat_tool(self, messages: list[dict[str, Any]], n: int = 1, effort: str | None = None):
+        if self.protocol == "openai":
+            return None
+        body: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": 8192,
+            "system": SYSTEM + f"\n\nTOOL MODE: call computer_actions with at most {n} steps.",
             "tools": self._tool_schema(),
-            "messages": [{"role": "user", "content": [self._image_block(frame), {"type": "text", "text": text}]}],
+            "messages": messages,
         }
-        eff = (effort or self.reasoning_effort or "").lower()
-        if eff in ("off", "none", "disabled"):
-            body["thinking"] = {"type": "disabled"}
-        elif eff in ("low", "high", "max"):
-            body["thinking"] = {"type": "enabled"}
-            body["output_config"] = {"effort": eff}
+        self._apply_effort_anthropic(body, effort)
         try:
-            r = self.session.post(API, headers=self._headers(), json=body, timeout=self.timeout)
+            r = self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(), json=body, timeout=self.timeout)
             r.raise_for_status()
             data = r.json()
         except Exception:  # noqa: BLE001
             return None
-        u = data.get("usage") or {}
-        self.usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
-        self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
-        self.usage["cache_read_input_tokens"] += int(u.get("cache_read_input_tokens", 0) or 0)
-        self.usage["calls"] += 1
+        self._record_usage_anthropic(data.get("usage"))
         for c in data.get("content", []):
             if c.get("type") == "tool_use":
                 inp = c.get("input") or {}
@@ -254,100 +518,114 @@ class DeepSeekPlanner:
                         return acts[:n]
         return None
 
-    def plan(self, goal: str, frame: bytes, history: list, recent_plans: list | None = None,
-             sheet: dict | None = None, hint: str = "") -> dict:
-        recent = history[-10:]
-        plans_txt = ""
-        if recent_plans:
-            plans_txt = ("\nREcent PLANS (oldest -> newest; historical, may be stale - if the current screen "
-                         "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
-        base_prompt = ("TASK: " + goal
-                       + "\nHISTORY (actions already taken): " + json.dumps(recent, ensure_ascii=False)
-                       + plans_txt + _sheet_and_hint(sheet, hint))
+    def plan(
+        self,
+        goal: str,
+        frame: bytes,
+        history: list,
+        recent_plans: list | None = None,
+        sheet: dict | None = None,
+        hint: str = "",
+        *,
+        result_schema: dict | None = None,
+        extra_frame: bytes | None = None,
+    ) -> dict:
+        del recent_plans  # Eliminated redundant recent_plans duplication to keep prefix byte-clean
+        msgs = self.build_messages_payload(
+            goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
+            tail_instruction="Return the next JSON action only.",
+            extra_frame=extra_frame,
+        )
         if self.use_tools:
-            tc = self._chat_tool(frame, base_prompt, 1)
+            tc = self._chat_tool(msgs, 1)
             if tc:
                 return tc[0]
-        text = self._chat(frame, base_prompt + "\nReturn the next JSON action only.")
+        text = self._chat_messages(msgs)
         obj = _first_json(text)
         if not isinstance(obj, dict):
             raise ValueError("no JSON object in planner reply: " + text[:200])
         return obj
 
-    def plan_batch(self, goal: str, frame: bytes, history: list, n: int = 3,
-                   recent_plans: list | None = None, sheet: dict | None = None,
-                   hint: str = "") -> list[dict]:
-        """Ask for up to `n` actions at once; returns a list of action dicts (first is next)."""
-        recent = history[-8:]
-        plans_txt = ""
-        if recent_plans:
-            plans_txt = ("\nRECENT PLANS (oldest -> newest; historical, may be stale - if the current screen "
-                         "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
-        base_prompt = ("The first action must be based on what you see now. Later actions may assume the previous ones "
-                       "worked as expected; if an action depends on seeing an unknown result, stop the list there."
-                       "\nPut {\"type\":\"done\"} last only if the task will be complete after these steps."
-                       "\nTASK: " + goal
-                       + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False)
-                       + plans_txt + _sheet_and_hint(sheet, hint))
+    def plan_batch(
+        self,
+        goal: str,
+        frame: bytes,
+        history: list,
+        n: int = 3,
+        recent_plans: list | None = None,
+        sheet: dict | None = None,
+        hint: str = "",
+        *,
+        result_schema: dict | None = None,
+        extra_frame: bytes | None = None,
+    ) -> list[dict]:
+        del recent_plans
+        tail = (
+            f"Return ONE JSON object {{\"steps\": [<action>, ...]}} with 1..{n} actions in execution order. "
+            "The first action must be grounded in the current screen (include `approx_box` [0..1000] and "
+            "`is_text_input`:true for input clicks). Subsequent deterministic actions (e.g. type -> press Enter) "
+            "may follow; stop the batch wherever you need to inspect a new page."
+        )
+        msgs = self.build_messages_payload(
+            goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
+            tail_instruction=tail, extra_frame=extra_frame,
+        )
         if self.use_tools:
-            tc = self._chat_tool(frame, base_prompt, n)
+            tc = self._chat_tool(msgs, n)
             if tc:
                 return tc
-        prompt = ("Instead of ONE action, return ONE JSON object: {\"steps\": [<action>, ...]} with at most "
-                  + str(n) + " actions in the order you would perform them." + base_prompt)
-        text = self._chat(frame, prompt)
+        text = self._chat_messages(msgs)
         d = _first_json(text)
         if not isinstance(d, dict):
             return []
-        steps = d.get("steps") if isinstance(d, dict) else None
+        steps = d.get("steps")
         if not isinstance(steps, list):
-            steps = [d] if isinstance(d, dict) and d.get("type") else []
-        out = [x for x in steps if isinstance(x, dict) and x.get("type")]
-        return out[:n]
+            steps = [d] if d.get("type") else []
+        return [x for x in steps if isinstance(x, dict) and x.get("type")][:n]
 
+    def plan_stream(
+        self,
+        goal: str,
+        frame: bytes,
+        history: list,
+        n: int = 3,
+        recent_plans: list | None = None,
+        sheet: dict | None = None,
+        hint: str = "",
+        *,
+        result_schema: dict | None = None,
+    ):
+        """Stream actions as NDJSON lines while accurately recording `cache_read_input_tokens`."""
+        del recent_plans
+        if self.protocol == "openai":
+            for act in self.plan_batch(goal, frame, history, n=n, sheet=sheet, hint=hint,
+                                       result_schema=result_schema):
+                yield act
+            return
 
-    def plan_stream(self, goal: str, frame: bytes, history: list, n: int = 3,
-                    recent_plans: list | None = None, sheet: dict | None = None, hint: str = ""):
-        """Stream actions as JSON lines (NDJSON); yields each action as soon as its line is complete."""
-        recent = history[-8:]
-        plans_txt = ""
-        if recent_plans:
-            plans_txt = ("\nRECENT PLANS (oldest -> newest; historical, may be stale - if the current screen "
-                         "contradicts them, ignore them): " + json.dumps(recent_plans, ensure_ascii=False))
-        prompt = ("Return up to " + str(n) + " actions as JSON LINES: ONE JSON object per line, no array, "
-                  "no wrapping text, no code fence. Each line has this shape, e.g. "
-                  '{"type":"click","target":"..."} or {"type":"type","text":"..."} or {"type":"done"}.'
-                  "\nThe first action must be based on what you see now; later lines may assume earlier ones "
-                  "worked as expected. Use the same action rules as before."
-                  + "\nTASK: " + goal
-                  + "\nHISTORY: " + json.dumps(recent, ensure_ascii=False) + plans_txt
-                  + _sheet_and_hint(sheet, hint)
-                  + "\nOutput one JSON object per line now.")
-        media = "image/jpeg" if frame[:2] == b"\xff\xd8" else "image/png"
-        body = {
+        tail = (
+            f"Output 1..{n} actions as NDJSON (ONE compact JSON object per line, no array, no code fence). "
+            "Include `approx_box` [0..1000], `is_text_input`, and `screen_state` on the first action."
+        )
+        msgs = self.build_messages_payload(
+            goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
+            tail_instruction=tail,
+        )
+        body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": 8192,
             "system": SYSTEM,
             "stream": True,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    self._image_block(frame),
-                    {"type": "text", "text": prompt},
-                ],
-            }],
+            "messages": msgs,
         }
-        effort = (self.reasoning_effort or "").lower()
-        if effort in ("off", "none", "disabled"):
-            body["thinking"] = {"type": "disabled"}
-        elif effort in ("low", "high", "max"):
-            body["thinking"] = {"type": "enabled"}
-            body["output_config"] = {"effort": effort}
-        with self.session.post(API, headers=self._headers(), json=body, timeout=self.timeout, stream=True) as r:
+        self._apply_effort_anthropic(body, None)
+        counted_call = False
+        with self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(),
+                               json=body, timeout=self.timeout, stream=True) as r:
             r.raise_for_status()
             buf = ""
             for raw in r.iter_lines():
-                if raw is None:
+                if not raw:
                     continue
                 line = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else raw
                 if not line.startswith("data:"):
@@ -359,7 +637,8 @@ class DeepSeekPlanner:
                 t = ev.get("type")
                 if t == "message_start":
                     u = (ev.get("message") or {}).get("usage") or {}
-                    self.usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
+                    self._record_usage_anthropic(u, add_call=True)
+                    counted_call = True
                 elif t == "message_delta":
                     u = ev.get("usage") or {}
                     self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
@@ -370,50 +649,58 @@ class DeepSeekPlanner:
                         while "\n" in buf:
                             one, buf = buf.split("\n", 1)
                             one = one.strip()
-                            if one:
-                                try:
-                                    a = json.loads(one)
-                                except json.JSONDecodeError:
-                                    continue
+                            if one.startswith("{"):
+                                a = _first_json(one)
                                 if isinstance(a, dict) and a.get("type"):
-                                    self.usage["calls"] += 1
+                                    if not counted_call:
+                                        self.usage["calls"] += 1
+                                        counted_call = True
                                     yield a
                 elif t == "message_stop":
                     break
-            tail = buf.strip()
-            if tail:
-                try:
-                    a = json.loads(tail)
-                except json.JSONDecodeError:
-                    a = None
+            tail_rem = buf.strip()
+            if tail_rem.startswith("{"):
+                a = _first_json(tail_rem)
                 if isinstance(a, dict) and a.get("type"):
-                    self.usage["calls"] += 1
+                    if not counted_call:
+                        self.usage["calls"] += 1
                     yield a
 
-    def plan_sheet(self, goal: str, frame: bytes, done_context: str = "",
-                   high_effort: bool = False) -> dict | None:
-        """Create the persistent task sheet (2-5 coarse checkpoints) from goal + screenshot (+ what is done)."""
-        prompt = ("You are setting up a persistent TASK SHEET for this desktop task.\nFINAL GOAL: " + goal
-                  + ("\nALREADY DONE (from the action history; do NOT list these as checkpoints): " + done_context
-                     if done_context else "")
-                  + "\nLook at the screenshot and split the goal into 2-5 COARSE ordered milestones. Each milestone "
-                    "must group several UI actions and be verifiable from one screenshot - never one checkpoint per "
-                    "click or per field. Return ONLY JSON: {\"checkpoints\":[{\"title\":\"...\",\"done_when\":\"...\"}, ...]}"
-                    " with at most 5 checkpoints and no extra text.")
-        text = self._chat(frame, prompt, effort="high" if high_effort else None)
+    def plan_sheet(
+        self,
+        goal: str,
+        frame: bytes,
+        done_context: str = "",
+        high_effort: bool = True,
+        stuck_reason: str = "",
+    ) -> dict | None:
+        """Slow-brain strategist: invoked ONLY on genuine stuck/loop streaks (or explicit complex sheet build)."""
+        prompt = (
+            "You are the high-reasoning strategist rescuing or structuring a pure-vision desktop mission.\n"
+            f"FINAL GOAL: {goal}\n"
+            + (f"ALREADY COMPLETED (do NOT repeat): {done_context}\n" if done_context else "")
+            + (f"CURRENT STUCK DIAGNOSIS: {stuck_reason}\n" if stuck_reason else "")
+            + "Inspect the screen and output 2..5 COARSE verifiable milestones plus a 1-sentence `escape_hint` "
+              "telling the fast brain how to break out of any obstacle.\n"
+              'Return ONLY JSON: {"checkpoints":[{"title":"...","done_when":"..."}],"escape_hint":"..."}'
+        )
+        text = self._chat(frame, prompt, effort="high" if high_effort else "low", max_tokens=8192)
         d = _first_json(text)
         if not isinstance(d, dict):
             return None
         cps = d.get("checkpoints")
         if not isinstance(cps, list) or not cps:
             return None
-        return {"checkpoints": cps[:6]}
+        return {"checkpoints": cps[:5], "escape_hint": str(d.get("escape_hint") or "")[:240]}
 
-    def locate(self, frame: bytes, target: str) -> dict | None:
-        """Fallback grounding: ask DeepSeek directly for pixel coordinates of `target`."""
-        text = ("Return ONLY JSON {\"x\":<int>,\"y\":<int>} giving the centre of: " + target +
-                " in this screenshot of a 1366x800 screen (coordinates in screen pixels).")
-        raw = self._chat(frame, text)
+    def locate(self, frame: bytes, target: str, *, screen_size: tuple[int, int] = (1366, 768)) -> dict | None:
+        """Fast off-thinking coarse coordinate regression (`effort='off'`, `max_tokens=256`)."""
+        w, h = screen_size
+        text = (
+            f"Locate the center of: {target}\n"
+            f"Screen dimensions: {w}x{h} pixels. Return ONLY JSON {{\"x\":<int>,\"y\":<int>}}."
+        )
+        raw = self._chat(frame, text, effort="off", max_tokens=256)
         d = _first_json(raw)
         if not isinstance(d, dict):
             return None
@@ -421,3 +708,36 @@ class DeepSeekPlanner:
             return {"x": float(d["x"]), "y": float(d["y"])}
         except Exception:  # noqa: BLE001
             return None
+
+    def locate_in_crop(self, crop_grid_jpeg: bytes, target: str) -> dict | None:
+        """3x Crop-and-Zoom precision reticle reader (`effort='off'`, 0..100 grid scale)."""
+        text = (
+            f"This zoomed crop has a 0..100 coordinate reticle grid (horizontal=gx, vertical=gy; red lines=50).\n"
+            f"Find the exact clickable target: {target}\n"
+            'Return ONLY JSON: {"gx": <number 0..100>, "gy": <number 0..100>}'
+        )
+        raw = self._chat(crop_grid_jpeg, text, effort="off", max_tokens=200)
+        d = _first_json(raw)
+        if not isinstance(d, dict):
+            return None
+        try:
+            return {"gx": float(d["gx"]), "gy": float(d["gy"])}
+        except Exception:  # noqa: BLE001
+            return None
+
+    def verify_goal(self, goal: str, frame: bytes, *, result: Any = None) -> dict:
+        """Single final completion verification (`effort='low'`)."""
+        res_txt = f"\nPROPOSED RESULT PAYLOAD: {json.dumps(result, ensure_ascii=False)[:600]}" if result is not None else ""
+        prompt = (
+            f"Verify strictly from this screenshot whether the final goal is visibly complete.\nGOAL: {goal}{res_txt}\n"
+            'Return ONLY JSON: {"done": true|false, "confidence": 0.0..1.0, "reason": "<short factual reason>"}'
+        )
+        raw = self._chat(frame, prompt, effort="low", max_tokens=8192)
+        d = _first_json(raw)
+        if not isinstance(d, dict):
+            return {"done": False, "confidence": 0.0, "reason": "unparseable verifier reply"}
+        return {
+            "done": bool(d.get("done")),
+            "confidence": float(d.get("confidence", 0.8 if d.get("done") else 0.2)),
+            "reason": str(d.get("reason") or ""),
+        }

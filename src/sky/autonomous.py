@@ -11,12 +11,34 @@ from .pixels import shrink_png, to_jpeg
 from .tasksheet import sheet_block
 
 
+def _expectation_text(act: dict) -> str:
+    kind = act.get("type", "")
+    if kind == "click":
+        return f"The UI responded to clicking '{act.get('target', '')}'."
+    if kind == "type":
+        return f"The focused input now contains '{act.get('text', '')}'."
+    if kind == "press":
+        return f"The UI responded to pressing {act.get('key', '')}."
+    if kind == "scroll":
+        return "The viewport scrolled to reveal new content."
+    return "The screen updated after the action."
+
+
 def run_jev_task(desk, jev, goal: str, *, planner=None, max_steps: int = 30,
                    shots: Path | None = None, store=None, task_id: int | None = None,
                    privacy: str = "full", should_stop=None, change_timeout: float = 8.0,
                    jev_scale: float = 0.75, no_change_limit: int = 3,
                    choice_min_conf: float = 0.45) -> tuple[list, str]:
-    from .orchestrator import _expectation_text, _save, _screen_state
+    from .orchestrator import _save, _screen_state, run_task
+
+    if jev is None:
+        if planner is None:
+            raise RuntimeError("Either `planner` (DeepSeekPlanner) or `jev` must be provided")
+        return run_task(
+            desk, planner, None, goal, max_steps=max_steps, shots=shots,
+            store=store, task_id=task_id, privacy=privacy, should_stop=should_stop,
+            change_timeout=change_timeout, no_change_limit=no_change_limit,
+        )
 
     history: list = []
     no_change = 0

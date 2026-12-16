@@ -61,12 +61,20 @@ def process(claim: dict, store: RemoteStore) -> None:
     if aid is not None:
         threading.Thread(target=beat, daemon=True).start()
 
-    desk = Desktop(1366, 800, speed=profile.speed, allowed_apps=profile.allowed_apps).start()
+    w, h = profile.window or (1366, 768)
+    desk = Desktop(w, h, speed=profile.speed, allowed_apps=profile.allowed_apps).start()
     try:
         url = profile.start_url or (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
-        desk.launch_browser(str(pstore.dir_for(profile.name)), url=url, proxy=profile.proxy,
-                            locale=profile.locale, timezone_id=profile.timezone_id)
-        time.sleep(4)
+        desk.launch_browser(
+            str(pstore.browser_data_dir(profile.name, tenant_id=profile.tenant_id)),
+            url=url,
+            engine=profile.browser_engine,
+            proxy=profile.proxy,
+            locale=profile.locale,
+            timezone_id=profile.timezone_id,
+            download_dir=str(pstore.media_dir(profile.name, tenant_id=profile.tenant_id)),
+        )
+        desk.wait_until_ready(timeout=4.5)
 
         mode = (task.get("planner") or "auto").lower()
         max_steps = 30 if mode == "auto" else 8
@@ -108,18 +116,21 @@ def process(claim: dict, store: RemoteStore) -> None:
         initial_history = history_from_steps(prior[-8:])
         usage = None
         if mode == "auto":
-            from sky.jev import Jev
             from sky.planner_deepseek import DeepSeekPlanner
             planner = DeepSeekPlanner()
-            jev = Jev()
+            jev = None
+            if os.environ.get("SKY_USE_JEV") == "1" and os.environ.get("TYPESAFE_API_KEY"):
+                from sky.jev import Jev
+                jev = Jev()
             history, status = run_task(desk, planner, jev, task["goal"], max_steps=max_steps,
                                        shots=shots, store=store, task_id=task["id"], assignment_id=aid,
+                                       tenant_id=profile.tenant_id,
                                        should_stop=should_stop, privacy=profile.privacy_mode,
                                        risk_review=risk_review, initial_history=initial_history,
                                        dry_run=(profile.mode == "guide"),
                                        review_all=(profile.mode == "review"),
                                        use_sheet=os.environ.get("SKY_USE_SHEET", "0") == "1")
-            usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage)}
+            usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage) if jev else None}
         else:
             history, status = run_task(desk, ScriptedPlanner(profile.name), None, task["goal"],
                                        max_steps=max_steps, shots=shots, store=store, task_id=task["id"],

@@ -1,0 +1,420 @@
+"""Unified visual Grounder & Verifier layer: pure-DeepSeek Crop-and-Zoom + anti-hallucination evidence check.
+
+Works 100% standalone with only `DEEPSEEK_API_KEY`. TypeSafe JEV is strictly an optional plugin.
+"""
+from __future__ import annotations
+
+import io
+import os
+import re
+from typing import Any, Callable
+
+from PIL import Image, ImageDraw
+
+from .pixels import dhash_bytes, prepare_planner_jpeg
+
+try:
+    import pytesseract
+except Exception:  # pragma: no cover
+    pytesseract = None
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+")
+
+
+def normalize_box_01(box: dict | list | tuple | None) -> dict[str, float] | None:
+    """Convert `[l, t, r, b]` or `{left, top, right, bottom}` in 0..1 or 0..1000 into 0..1 dict."""
+    if not box:
+        return None
+    try:
+        if isinstance(box, dict):
+            l, t = float(box["left"]), float(box["top"])
+            r, b = float(box["right"]), float(box["bottom"])
+        else:
+            l, t, r, b = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    scale = 1000.0 if max(abs(l), abs(t), abs(r), abs(b)) > 1.5 else 1.0
+    l, t, r, b = l / scale, t / scale, r / scale, b / scale
+    if r < l:
+        l, r = r, l
+    if b < t:
+        t, b = b, t
+    l = max(0.0, min(0.995, l))
+    t = max(0.0, min(0.995, t))
+    r = max(l + 0.004, min(1.0, r))
+    b = max(t + 0.004, min(1.0, b))
+    return {"left": round(l, 4), "top": round(t, 4), "right": round(r, 4), "bottom": round(b, 4)}
+
+
+def render_crop_zoom_grid(
+    img: Image.Image,
+    approx_box_01: dict[str, float],
+    *,
+    zoom: int = 3,
+    pad_px: int = 56,
+) -> tuple[bytes, tuple[int, int, int, int]]:
+    """Crop around `approx_box_01`, upscale 3x, and draw a crisp 0..100 micro-reticle grid.
+
+    Returns `(jpeg_bytes, (x0, y0, x1, y1))` where `(x0, y0, x1, y1)` are full-screen pixel bounds.
+    """
+    w, h = img.size
+    bx0 = int(approx_box_01["left"] * w)
+    by0 = int(approx_box_01["top"] * h)
+    bx1 = int(approx_box_01["right"] * w)
+    by1 = int(approx_box_01["bottom"] * h)
+
+    cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+    half_w = max(48, (bx1 - bx0) // 2 + pad_px)
+    half_h = max(48, (by1 - by0) // 2 + pad_px)
+
+    x0 = max(0, cx - half_w)
+    y0 = max(0, cy - half_h)
+    x1 = min(w, cx + half_w)
+    y1 = min(h, cy + half_h)
+    if x1 - x0 < 32:
+        x0, x1 = 0, w
+    if y1 - y0 < 32:
+        y0, y1 = 0, h
+
+    crop = img.crop((x0, y0, x1, y1)).convert("RGB")
+    zw = max(64, (x1 - x0) * zoom)
+    zh = max(64, (y1 - y0) * zoom)
+    if zw > 960:
+        sc = 960.0 / zw
+        zw, zh = 960, max(64, int(zh * sc))
+    zoomed = crop.resize((zw, zh), Image.Resampling.BICUBIC)
+
+    draw = ImageDraw.Draw(zoomed)
+    # Subtle 10% reticle grid (0, 20, 40, 60, 80, 100 labeled) so off-thinking flash reads exact coords
+    for step in range(10, 100, 10):
+        gx = int(round(zw * step / 100.0))
+        gy = int(round(zh * step / 100.0))
+        col = (225, 45, 65) if step == 50 else ((55, 130, 235) if step % 20 == 0 else (150, 160, 175))
+        draw.line([(gx, 0), (gx, zh)], fill=col, width=1)
+        draw.line([(0, gy), (zw, gy)], fill=col, width=1)
+        if step % 20 == 0:
+            draw.rectangle((gx + 2, 2, gx + 22, 14), fill=(18, 20, 24))
+            draw.text((gx + 4, 2), str(step), fill=(245, 248, 255))
+            draw.rectangle((2, gy + 2, 22, gy + 14), fill=(18, 20, 24))
+            draw.text((4, gy + 2), str(step), fill=(245, 248, 255))
+
+    buf = io.BytesIO()
+    zoomed.save(buf, format="JPEG", quality=85)
+    return buf.getvalue(), (x0, y0, x1, y1)
+
+
+def map_crop_point_to_screen(
+    gx_0_100: float,
+    gy_0_100: float,
+    crop_bounds: tuple[int, int, int, int],
+    screen_w: int,
+    screen_h: int,
+) -> tuple[float, float]:
+    """Convert `[0..100]` reticle coordinates from `render_crop_zoom_grid` back to full-screen pixels."""
+    x0, y0, x1, y1 = crop_bounds
+    u = max(0.0, min(1.0, float(gx_0_100) / 100.0))
+    v = max(0.0, min(1.0, float(gy_0_100) / 100.0))
+    px = max(1.0, min(screen_w - 2.0, x0 + u * (x1 - x0)))
+    py = max(1.0, min(screen_h - 2.0, y0 + v * (y1 - y0)))
+    return px, py
+
+
+def local_ocr_snap(
+    img: Image.Image,
+    approx_box_01: dict[str, float] | None,
+    target_desc: str,
+) -> dict[str, float] | None:
+    """Zero-Token ~15ms local ROI OCR snap for labeled buttons/inputs (runs only on small ROI)."""
+    if pytesseract is None or not target_desc:
+        return None
+    # Extract quoted label or meaningful alphanumeric/CJK tokens from target description
+    quoted = re.findall(r"['\"`]([^'\"`]{2,48})['\"`]", target_desc)
+    tokens = quoted or re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{3,}", target_desc)
+    stop = {"button", "click", "input", "field", "text", "with", "placeholder", "visible", "link", "icon", "the"}
+    kw = [t.lower() for t in tokens if t.lower() not in stop]
+    if not kw:
+        return None
+
+    w, h = img.size
+    if approx_box_01:
+        x0 = max(0, int(approx_box_01["left"] * w) - 90)
+        y0 = max(0, int(approx_box_01["top"] * h) - 60)
+        x1 = min(w, int(approx_box_01["right"] * w) + 90)
+        y1 = min(h, int(approx_box_01["bottom"] * h) + 60)
+    else:
+        x0, y0, x1, y1 = 0, 0, w, h
+    if x1 - x0 < 24 or y1 - y0 < 16:
+        return None
+
+    roi = img.crop((x0, y0, x1, y1))
+    try:
+        data = pytesseract.image_to_data(roi, output_type=pytesseract.Output.DICT)
+    except Exception:  # noqa: BLE001
+        return None
+
+    best_score = 0
+    best_box = None
+    n = len(data.get("text", []))
+    for i in range(n):
+        txt = (data["text"][i] or "").strip().lower()
+        if not txt:
+            continue
+        try:
+            conf = float(data["conf"][i])
+        except (TypeError, ValueError):
+            conf = -1.0
+        if conf < 40.0:
+            continue
+        hits = sum(2 if k == txt else (1 if k in txt or txt in k else 0) for k in kw)
+        if hits > best_score:
+            best_score = hits
+            l = x0 + int(data["left"][i])
+            t = y0 + int(data["top"][i])
+            rw = max(8, int(data["width"][i]))
+            rh = max(8, int(data["height"][i]))
+            best_box = {
+                "left": round(l / w, 4),
+                "top": round(t / h, 4),
+                "right": round(min(w, l + rw) / w, 4),
+                "bottom": round(min(h, t + rh) / h, 4),
+            }
+    return best_box
+
+
+def local_box_cache_key(img: Image.Image, target: str, approx_box_01: dict[str, float] | None,
+                        window_title: str = "") -> str:
+    """Perceptual dHash cache key over local target region (immune to clock ticks & unrelated animations)."""
+    w, h = img.size
+    if approx_box_01:
+        x0 = max(0, int(approx_box_01["left"] * w) - 64)
+        y0 = max(0, int(approx_box_01["top"] * h) - 64)
+        x1 = min(w, int(approx_box_01["right"] * w) + 64)
+        y1 = min(h, int(approx_box_01["bottom"] * h) + 64)
+        dh = dhash_bytes(img, box=(x0, y0, x1, y1))
+    else:
+        dh = dhash_bytes(img)
+    norm_t = re.sub(r"\s+", " ", target.strip().lower())[:80]
+    norm_w = (window_title or "").strip().lower()[:40]
+    return f"dh:{dh}|{norm_w}|{norm_t}"
+
+
+def verify_result_evidence(
+    result: Any,
+    *,
+    clipboard_history: list[str] | None = None,
+    allowed_urls: list[str] | None = None,
+    ocr_text: str = "",
+) -> tuple[bool, str]:
+    """Anti-hallucination evidence check for structured extraction results.
+
+    Rejects `done` if `result` contains any `http(s)://` URL that never appeared in X11 clipboard
+    captures, known navigation URLs, or visible screen OCR text.
+    """
+    if result is None:
+        return True, "no structured result payload"
+    raw = str(result)
+    urls = _URL_RE.findall(raw)
+    if not urls:
+        return True, "no URL claims requiring provenance"
+
+    evidence_pool = "\n".join([
+        *(clipboard_history or []),
+        *(allowed_urls or []),
+        ocr_text or "",
+    ])
+    missing: list[str] = []
+    for u in urls:
+        clean_u = u.rstrip(".,;\"'")
+        if clean_u not in evidence_pool:
+            missing.append(clean_u)
+    if missing:
+        return (
+            False,
+            f"Unverified/hallucinated URL(s) {missing[:2]} not found in X11 clipboard or screen OCR. "
+            "Click Share -> Copy Link or press ctrl+l then ctrl+c to capture the real URL into clipboard first.",
+        )
+    return True, "all URLs verified against clipboard/OCR evidence"
+
+
+class DeepSeekGrounder:
+    """Default pure-DeepSeek visual grounder & verifier (zero TypeSafe JEV dependency)."""
+
+    name = "deepseek"
+
+    def __init__(self, planner: Any, *, small_icon_px: int = 28):
+        self.planner = planner
+        self.small_icon_px = small_icon_px
+        self.usage = {"crop_zoom_calls": 0, "local_ocr_hits": 0, "approx_direct_hits": 0, "verify_calls": 0}
+
+    def locate_target(
+        self,
+        img: Image.Image,
+        target: str,
+        *,
+        approx_box: dict | list | None = None,
+        retry_mode: bool = False,
+    ) -> dict[str, Any]:
+        w, h = img.size
+        norm_approx = normalize_box_01(approx_box)
+
+        # Tier 1: 0-Token ~15ms local ROI OCR snap when target has visible text
+        snapped = local_ocr_snap(img, norm_approx, target)
+        if snapped and not retry_mode:
+            self.usage["local_ocr_hits"] += 1
+            return {"box": snapped, "confidence": 0.92, "source": "local_ocr_snap"}
+
+        # Determine whether Crop-and-Zoom 3x micro-grid refinement is needed
+        need_zoom = retry_mode or (norm_approx is None)
+        if norm_approx is not None and not need_zoom:
+            bw_px = (norm_approx["right"] - norm_approx["left"]) * w
+            bh_px = (norm_approx["bottom"] - norm_approx["top"]) * h
+            # Only trigger 2nd LLM call for tiny unlabeled icons (<=28px) or retry after no-change!
+            if min(bw_px, bh_px) <= self.small_icon_px:
+                need_zoom = True
+
+        if norm_approx is not None and not need_zoom:
+            self.usage["approx_direct_hits"] += 1
+            return {"box": norm_approx, "confidence": 0.85, "source": "planner_approx_box"}
+
+        # Tier 2: If no approx_box at all, ask off-thinking planner for coarse location first
+        if norm_approx is None and hasattr(self.planner, "locate"):
+            jpeg = prepare_planner_jpeg(img, max_width=1024, quality=78)
+            loc = self.planner.locate(jpeg, target)
+            if loc and "x" in loc and "y" in loc:
+                cx = max(0.0, min(1.0, float(loc["x"]) / max(1, w)))
+                cy = max(0.0, min(1.0, float(loc["y"]) / max(1, h)))
+                norm_approx = normalize_box_01({
+                    "left": cx - 0.03, "right": cx + 0.03,
+                    "top": cy - 0.03, "bottom": cy + 0.03,
+                })
+                if not retry_mode:
+                    return {"box": norm_approx, "confidence": 0.80, "source": "deepseek_locate"}
+
+        # Tier 3: 3x Crop-and-Zoom with 0..100 reticle grid (effort="off", tiny fast image)
+        if norm_approx is not None and hasattr(self.planner, "locate_in_crop"):
+            crop_jpeg, bounds = render_crop_zoom_grid(img, norm_approx, zoom=3)
+            self.usage["crop_zoom_calls"] += 1
+            grid_pt = self.planner.locate_in_crop(crop_jpeg, target)
+            if grid_pt and "gx" in grid_pt and "gy" in grid_pt:
+                px, py = map_crop_point_to_screen(grid_pt["gx"], grid_pt["gy"], bounds, w, h)
+                half_x = max(6.0, (norm_approx["right"] - norm_approx["left"]) * w * 0.35)
+                half_y = max(6.0, (norm_approx["bottom"] - norm_approx["top"]) * h * 0.35)
+                refined = normalize_box_01({
+                    "left": (px - half_x) / w, "right": (px + half_x) / w,
+                    "top": (py - half_y) / h, "bottom": (py + half_y) / h,
+                })
+                return {"box": refined, "confidence": 0.94, "source": "deepseek_crop_zoom",
+                        "x": round(px, 1), "y": round(py, 1)}
+
+        fallback = norm_approx or {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
+        return {"box": fallback, "confidence": 0.55, "source": "fallback"}
+
+    def verify_done(
+        self,
+        img: Image.Image,
+        goal: str,
+        *,
+        result: Any = None,
+        clipboard_history: list[str] | None = None,
+        allowed_urls: list[str] | None = None,
+        ocr_runner: Callable[[bytes], str] | None = None,
+    ) -> tuple[bool, float, str]:
+        ocr_text = ""
+        if result is not None and _URL_RE.findall(str(result)) and ocr_runner is not None:
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=80)
+            ocr_text = ocr_runner(buf.getvalue()) or ""
+
+        ev_ok, ev_reason = verify_result_evidence(
+            result,
+            clipboard_history=clipboard_history,
+            allowed_urls=allowed_urls,
+            ocr_text=ocr_text,
+        )
+        if not ev_ok:
+            return False, 0.0, ev_reason
+
+        if hasattr(self.planner, "verify_goal"):
+            self.usage["verify_calls"] += 1
+            jpeg = prepare_planner_jpeg(img, max_width=1024, quality=78)
+            verdict = self.planner.verify_goal(goal, jpeg, result=result)
+            score = float(verdict.get("confidence", 0.85 if verdict.get("done") else 0.2))
+            return bool(verdict.get("done")), score, str(verdict.get("reason", ""))
+        return True, 0.85, "verified"
+
+
+class JevGrounder:
+    """Optional TypeSafe JEV plugin adapter (only instantiated when TYPESAFE_API_KEY is present & enabled)."""
+
+    name = "jev"
+
+    def __init__(self, jev: Any, fallback: DeepSeekGrounder):
+        self.jev = jev
+        self.fallback = fallback
+
+    @property
+    def usage(self) -> dict:
+        return dict(getattr(self.jev, "usage", {}))
+
+    def locate_target(
+        self,
+        img: Image.Image,
+        target: str,
+        *,
+        approx_box: dict | list | None = None,
+        retry_mode: bool = False,
+    ) -> dict[str, Any]:
+        buf = io.BytesIO()
+        w = min(1024, img.width)
+        sc = w / float(img.width)
+        scaled = img.resize((w, max(1, int(img.height * sc))), Image.Resampling.BILINEAR)
+        scaled.save(buf, format="PNG", compress_level=1)
+        try:
+            ans = self.jev.box(buf.getvalue(), target)
+            b = normalize_box_01(ans.get("box"))
+            conf = float(ans.get("confidence", 0.0))
+            if b and conf >= 0.65:
+                return {"box": b, "confidence": conf, "source": "jev"}
+        except Exception:  # noqa: BLE001
+            pass
+        return self.fallback.locate_target(img, target, approx_box=approx_box, retry_mode=retry_mode)
+
+    def verify_done(
+        self,
+        img: Image.Image,
+        goal: str,
+        *,
+        result: Any = None,
+        clipboard_history: list[str] | None = None,
+        allowed_urls: list[str] | None = None,
+        ocr_runner: Callable[[bytes], str] | None = None,
+    ) -> tuple[bool, float, str]:
+        ev_ok, ev_reason = verify_result_evidence(
+            result, clipboard_history=clipboard_history, allowed_urls=allowed_urls,
+        )
+        if not ev_ok:
+            return False, 0.0, ev_reason
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", compress_level=1)
+        try:
+            p = float(self.jev.noul(buf.getvalue(), f"The screenshot shows the task is complete: {goal}"))
+            return p >= 0.78, p, "jev_noul"
+        except Exception:  # noqa: BLE001
+            return self.fallback.verify_done(
+                img, goal, result=result, clipboard_history=clipboard_history,
+                allowed_urls=allowed_urls, ocr_runner=ocr_runner,
+            )
+
+
+def create_grounder(planner: Any, jev: Any = None, *, prefer_jev: bool = False):
+    """Factory: defaults to standalone `DeepSeekGrounder`; wraps `JevGrounder` only if explicitly available."""
+    ds_grounder = DeepSeekGrounder(planner)
+    if jev is not None:
+        return JevGrounder(jev, ds_grounder)
+    if prefer_jev and os.environ.get("TYPESAFE_API_KEY"):
+        try:
+            from .jev import Jev
+            return JevGrounder(Jev(), ds_grounder)
+        except Exception:  # noqa: BLE001
+            pass
+    return ds_grounder

@@ -1,28 +1,403 @@
-"""Queue runner: claims queued tasks, spawns one worker process per task, reaps and recovers.
+"""Unified Event-Driven Scheduler Engine + Legacy Subprocess Queue Runner.
 
-From dsh-superagent: state lives in the store (transactional writes); workers are replaceable
-executors; an interrupted Assignment is detected by heartbeat and requeued on startup.
+`SkyServiceEngine` runs in a single daemon loop without starving periodic triggers or deadlocking on
+15-minute human rescue freezes:
+  - Evaluates `pulse_24x7` circadian missions continuously
+  - Enforces `max_active_slots` compute quota + `max_frozen_rescue_slots` frozen rescue quota
+  - Executes pre-flight HTTPS proxy egress gate BEFORE opening browser windows
+  - Freezes blocked slots (`cgroup.freeze` / `SIGSTOP`) so queued healthy tasks take over immediately!
 """
 from __future__ import annotations
 
+import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Any, Callable
 
+from .egress import preflight_egress_gate
+from .orchestrator import history_from_steps, run_task
+from .planner_deepseek import DeepSeekPlanner
+from .playbook import ReflexSurfer, feed_unchanged_fast_check
 from .policy import Policy
+from .profiles import ProfileStore
+from .rescue import RescueCoordinator
+from .slot_executor import DualTierSlotManager, SlotBusyError
 from .tasks import TaskStore
+
+import re
+
+_SURF_GOAL_RE = re.compile(
+    r"(\bsurf\b|\bwarm[- ]?up\b|冲浪|养号|随便刷|模拟真人上网|模拟真人浏览)",
+    re.IGNORECASE,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WORKER = ROOT / "scripts" / "worker_runner.py"
 
 
-def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None = None,
-              worker_script: str | Path | None = None, stale_after: float = 600.0,
-              poll: float = 0.5, env: dict | None = None, verbose: bool = True,
-              max_per_site: int | None = 1, site_cooldown: float = 0.0,
-              policy_path: str | Path | None = None) -> dict:
+class _ScriptedQuickPlanner:
+    """Deterministic zero-API offline planner for `planner='scripted'` smoke & integration tests."""
+
+    def plan_batch(self, goal: str, frame: bytes, history: list, n: int = 3, **kwargs) -> list[dict]:
+        del frame, n, kwargs
+        if "need_rescue" in goal.lower() and not any(
+            (e.get("outcome") or {}).get("resumed_from_rescue") for e in history
+        ):
+            return [{"type": "reset", "screen_state": "captcha_or_2fa"}]
+        if not history:
+            return [
+                {"type": "click", "target": "primary input", "approx_box": [220, 260, 580, 320], "is_text_input": True},
+                {"type": "type", "text": "skydive-verified"},
+                {"type": "done", "result": {"ok": True, "summary": goal[:120]}},
+            ]
+        return [{"type": "done", "result": {"ok": True, "summary": goal[:120]}}]
+
+    def plan(self, goal: str, frame: bytes, history: list, **kwargs) -> dict:
+        return self.plan_batch(goal, frame, history, 1, **kwargs)[0]
+
+    def verify_goal(self, goal: str, frame: bytes, *, result: Any = None) -> dict:
+        del goal, frame, result
+        return {"done": True, "confidence": 0.99, "reason": "scripted_done"}
+
+
+class SkyServiceEngine:
+    """In-process multi-tenant SaaS engine coordinating slots, circadian pulses, rescues, and usage ledger."""
+
+    def __init__(
+        self,
+        store: TaskStore,
+        profile_store: ProfileStore,
+        *,
+        max_active_slots: int = 2,
+        max_frozen_rescue_slots: int = 8,
+        rescue_ttl_seconds: float = 900.0,
+        base_url: str = "http://127.0.0.1:8770",
+        backend: str | None = None,
+        planner_factory: Callable[[], Any] | None = None,
+        egress_checker: Callable[[str | None], dict] | None = None,
+        max_per_site: int | None = 2,
+        site_cooldown: float = 0.0,
+    ):
+        self.store = store
+        self.profile_store = profile_store
+        self.slot_manager = DualTierSlotManager(
+            profile_store,
+            max_active_slots=max_active_slots,
+            max_frozen_rescue_slots=max_frozen_rescue_slots,
+            backend=backend,
+        )
+        self.rescue = RescueCoordinator(
+            store=store,
+            default_ttl_seconds=rescue_ttl_seconds,
+            base_url=base_url,
+        )
+        self.planner_factory = planner_factory
+        self.egress_checker = egress_checker
+        self.max_per_site = max_per_site
+        self.site_cooldown = site_cooldown
+
+        self._stop = threading.Event()
+        self._disp_thread: threading.Thread | None = None
+        self._inflight_lock = threading.Lock()
+        self._inflight_threads: set[threading.Thread] = set()
+
+    def start(self) -> "SkyServiceEngine":
+        if self._disp_thread is not None:
+            return self
+        self._stop.clear()
+        self.store.recover_orphaned_rescues()
+        self.store.requeue_stale(300.0)
+        self._disp_thread = threading.Thread(target=self._dispatch_loop, name="sky-engine-loop", daemon=True)
+        self._disp_thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._disp_thread is not None:
+            self._disp_thread.join(timeout=3.0)
+            self._disp_thread = None
+        self.slot_manager.shutdown()
+
+    def _dispatch_loop(self) -> None:
+        last_maint = 0.0
+        while not self._stop.is_set():
+            now = time.time()
+            if now - last_maint >= 2.0:
+                last_maint = now
+                try:
+                    self.store.trigger_due_missions(now)
+                    self.rescue.sweep_expired()
+                    self.store.requeue_stale(300.0)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            # Only claim new tasks when at least 1 active compute slot is free AND no human-rescued slot is waiting!
+            stats = self.slot_manager.snapshot_stats()
+            if stats["active_slots"] < stats["max_active_slots"] and not self.slot_manager.has_resuming_waiters():
+                try:
+                    task = self.store.claim_next(
+                        "engine",
+                        max_per_site=self.max_per_site,
+                        site_cooldown=self.site_cooldown,
+                    )
+                except Exception:  # noqa: BLE001
+                    task = None
+
+                if task is not None:
+                    th = threading.Thread(
+                        target=self._execute_claimed_task,
+                        args=(task,),
+                        name=f"sky-task-{task['id']}",
+                        daemon=True,
+                    )
+                    with self._inflight_lock:
+                        self._inflight_threads.add(th)
+                    th.start()
+                    continue
+
+            self._stop.wait(0.12)
+
+    def _make_planner(self, mode: str) -> Any:
+        if mode == "scripted":
+            return _ScriptedQuickPlanner()
+        if self.planner_factory is not None:
+            return self.planner_factory()
+        return DeepSeekPlanner()
+
+    def _execute_claimed_task(self, task: dict[str, Any]) -> None:
+        tid = int(task["id"])
+        aid = int(task["assignment_id"])
+        tenant_id = str(task.get("tenant_id") or "default")
+        prof_name = str(task["profile"])
+        t_start = time.time()
+        lease = None
+        hb_stop = threading.Event()
+
+        def _hb():
+            while not hb_stop.wait(10.0):
+                try:
+                    self.store.heartbeat(aid)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(target=_hb, daemon=True).start()
+        try:
+            profile = self.profile_store.load(prof_name, tenant_id=tenant_id)
+            self.profile_store.save(profile, tenant_id=tenant_id)
+
+            # Mandatory pre-flight HTTPS proxy egress gate BEFORE opening browser window!
+            if profile.proxy:
+                kw = {"checker": self.egress_checker} if self.egress_checker else {}
+                eg = preflight_egress_gate(profile, **kw)
+                self.profile_store.save(profile, tenant_id=tenant_id)
+                self.store.add_event("egress_ok", json.dumps(eg, ensure_ascii=False), tenant_id=tenant_id)
+
+            lease = self.slot_manager.acquire(profile, url=profile.start_url, timeout=25.0)
+            planner_mode = str(task.get("planner") or "auto").lower()
+            result_schema = None
+            if task.get("result_schema"):
+                try:
+                    result_schema = json.loads(task["result_schema"])
+                except ValueError:
+                    result_schema = None
+            prior = self.store.list_steps(tid)
+            init_hist = history_from_steps(prior)
+            result_out: dict[str, Any] = {}
+            rescue_state = {"cancelled": False}
+
+            mission = None
+            max_steps_run = 20
+            if task.get("mission_id"):
+                mission = self.store.get_mission(int(task["mission_id"]), tenant_id=tenant_id)
+                if mission:
+                    max_steps_run = max(3, int(mission.get("max_steps_per_pulse") or 15))
+
+            # ---- `pulse_24x7` Zero-Token Fast Paths (`ReflexSurfer` & `feed_unchanged_fast_check`) ----
+            if mission is not None and not init_hist:
+                mid = int(mission["id"])
+                pil_init = lease.desk.get_pil_image() if hasattr(lease.desk, "get_pil_image") else None
+                if result_schema is None and _SURF_GOAL_RE.search(str(mission.get("goal") or "")):
+                    surf_status, surf_hist = ReflexSurfer().surf_pulse(
+                        lease.desk, steps=min(8, max_steps_run)
+                    )
+                    if surf_status == "done":
+                        for entry in surf_hist:
+                            self.store.add_step(tid, entry["step"], entry["action"],
+                                                assignment_id=aid, outcome=entry.get("outcome"))
+                        elapsed = round(time.time() - t_start, 2)
+                        pil_end = lease.desk.get_pil_image() if hasattr(lease.desk, "get_pil_image") else pil_init
+                        if pil_end is not None:
+                            _, new_dh = feed_unchanged_fast_check(pil_end, None)
+                            self.store.update_mission_cursor(mid, cursor_dhash=new_dh, cursor_summary="reflex_surfed")
+                        self.store.record_usage(
+                            tenant_id=tenant_id, task_id=tid, profile=prof_name,
+                            steps=len(surf_hist), reflex_steps=len(surf_hist), desktop_seconds=elapsed,
+                        )
+                        rep = json.dumps({
+                            "status": "done", "pulse_mode": "reflex_surfer",
+                            "steps": len(surf_hist), "reflex_steps": len(surf_hist), "desktop_seconds": elapsed,
+                        }, ensure_ascii=False)
+                        self.store.finish(tid, "done", rep, assignment_id=aid,
+                                          result={"ok": True, "pulse_mode": "reflex_surfer", "steps": len(surf_hist)})
+                        return
+                elif pil_init is not None:
+                    unchanged, cur_dh = feed_unchanged_fast_check(pil_init, mission.get("cursor_dhash"))
+                    if unchanged:
+                        self.store.add_step(
+                            tid, 0, {"type": "feed_unchanged_skip", "reflex": True},
+                            assignment_id=aid, outcome={"changed": False, "reflex": True, "dhash": cur_dh},
+                        )
+                        elapsed = round(time.time() - t_start, 2)
+                        self.store.update_mission_cursor(mid, cursor_dhash=cur_dh)
+                        self.store.record_usage(
+                            tenant_id=tenant_id, task_id=tid, profile=prof_name,
+                            steps=1, reflex_steps=1, desktop_seconds=elapsed,
+                        )
+                        rep = json.dumps({
+                            "status": "done", "pulse_fast_exit": "feed_unchanged",
+                            "steps": 1, "reflex_steps": 1, "desktop_seconds": elapsed,
+                        }, ensure_ascii=False)
+                        self.store.finish(
+                            tid, "done", rep, assignment_id=aid,
+                            result={"unchanged": True, "cursor_dhash": cur_dh},
+                        )
+                        return
+
+            planner = self._make_planner(planner_mode)
+            jev = None
+            if os.environ.get("SKY_USE_JEV") == "1" and os.environ.get("TYPESAFE_API_KEY"):
+                try:
+                    from .jev import Jev
+                    jev = Jev()
+                except Exception:  # noqa: BLE001
+                    jev = None
+
+            def _on_rescue(info: dict[str, Any]) -> bool:
+                # Freeze slot (0% CPU) -> release active slot for other queued tasks -> issue 1-time link!
+                r_meta = self.rescue.create_rescue(
+                    task_id=tid,
+                    tenant_id=tenant_id,
+                    profile_name=prof_name,
+                    reason=str(info.get("reason") or "human_verification_required"),
+                    lease=lease,
+                    slot_manager=self.slot_manager,
+                )
+                self.store.set_task_status(
+                    tid,
+                    "waiting_rescue",
+                    report=json.dumps({"rescue_url": r_meta["rescue_url"], "reason": info.get("reason")}, ensure_ascii=False),
+                )
+                self.store.raise_attention(tid, "waiting_rescue", r_meta["rescue_url"])
+                outcome = self.rescue.wait_for_human(r_meta["token"])
+                if outcome == "resumed":
+                    self.store.set_task_status(tid, "running")
+                    return True
+                if outcome == "cancelled":
+                    rescue_state["cancelled"] = True
+                return False
+
+            history_ref: list[dict] = list(init_hist)
+            allowed_urls = [profile.start_url] if profile.start_url else []
+            history, status = run_task(
+                lease.desk,
+                planner,
+                jev,
+                task["goal"],
+                max_steps=max_steps_run,
+                store=self.store,
+                task_id=tid,
+                assignment_id=aid,
+                tenant_id=tenant_id,
+                site=str(task.get("site") or ""),
+                proxy=profile.proxy,
+                allowed_urls=allowed_urls,
+                result_schema=result_schema,
+                result_out=result_out,
+                on_rescue_needed=_on_rescue,
+                initial_history=history_ref,
+                privacy=profile.privacy_mode,
+                verify=(planner_mode != "scripted"),
+            )
+
+            p_usage = getattr(planner, "usage", {}) or {}
+            j_usage = getattr(jev, "usage", {}) or {}
+            elapsed = round(time.time() - t_start, 2)
+            reflex_steps = int(result_out.get("reflex_steps") or 0)
+
+            self.store.record_usage(
+                tenant_id=tenant_id,
+                task_id=tid,
+                profile=prof_name,
+                steps=len(history),
+                reflex_steps=reflex_steps,
+                desktop_seconds=elapsed,
+                ds_in_tok=int(p_usage.get("input_tokens", 0)),
+                ds_cache_tok=int(p_usage.get("cache_read_input_tokens", 0)),
+                ds_out_tok=int(p_usage.get("output_tokens", 0)),
+                jev_calls=int(j_usage.get("calls", 0)),
+            )
+
+            if mission is not None and status == "done":
+                pil_after = lease.desk.get_pil_image() if hasattr(lease.desk, "get_pil_image") else None
+                _, final_dh = feed_unchanged_fast_check(pil_after, None) if pil_after is not None else (False, None)
+                summary_str = (
+                    json.dumps(result_out["result"], ensure_ascii=False)[:240]
+                    if result_out.get("result") is not None else None
+                )
+                self.store.update_mission_cursor(
+                    int(mission["id"]),
+                    cursor_dhash=final_dh,
+                    cursor_summary=summary_str,
+                )
+
+            cur_row = self.store.get(tid)
+            if rescue_state["cancelled"] or (cur_row and cur_row.get("status") == "cancelled"):
+                final_status = "cancelled"
+            else:
+                final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
+            report = json.dumps({
+                "status": final_status,
+                "steps": len(history),
+                "reflex_steps": reflex_steps,
+                "playbook_hit": bool(result_out.get("playbook_hit")),
+                "desktop_seconds": elapsed,
+                "usage": p_usage,
+            }, ensure_ascii=False)
+            self.store.finish(tid, final_status, report, assignment_id=aid, result=result_out.get("result"))
+        except SlotBusyError as exc:
+            # Put back to queue cleanly if same profile was momentarily finishing previous pulse
+            self.store.set_task_status(tid, "queued", report=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.store.finish(tid, "failed", f"{type(exc).__name__}: {exc}", assignment_id=aid)
+        finally:
+            hb_stop.set()
+            if lease is not None:
+                self.slot_manager.release(lease)
+            with self._inflight_lock:
+                self._inflight_threads.discard(threading.current_thread())
+
+
+def run_queue(
+    db_path: str | Path,
+    *,
+    max_workers: int = 2,
+    planner: str | None = None,
+    worker_script: str | Path | None = None,
+    stale_after: float = 600.0,
+    poll: float = 0.25,
+    env: dict | None = None,
+    verbose: bool = True,
+    max_per_site: int | None = 1,
+    site_cooldown: float = 0.0,
+    policy_path: str | Path | None = None,
+    worker_timeout: float = 900.0,
+) -> dict:
+    """Backward-compatible CLI queue drain with periodic stale-lease recovery and process-group reaping."""
     store = TaskStore(db_path)
     requeued = store.requeue_stale(stale_after)
     policy = Policy.load(policy_path)
@@ -30,51 +405,71 @@ def run_queue(db_path: str | Path, *, max_workers: int = 2, planner: str | None 
     def accept(t):
         return policy.site_allowed(t.get("site") or "")
 
-    # policy may have changed since enqueue: re-check queued tasks before claiming
     for t in store.list("queued"):
         if not accept(t):
             store.mark_denied(t["id"], "site not allowed by current policy")
     if planner:
-        # allow forcing the planner for every queued task (tests / scheduled runs)
         store.conn.execute("UPDATE tasks SET planner=? WHERE status='queued'", (planner,))
         store.conn.commit()
+
     worker_script = Path(worker_script or DEFAULT_WORKER)
-    procs: dict[int, tuple[subprocess.Popen, dict]] = {}
+    procs: dict[int, tuple[subprocess.Popen, dict, float]] = {}
     seq = 0
+    last_stale_check = time.time()
+
     while True:
+        now = time.time()
+        if now - last_stale_check >= 15.0:
+            last_stale_check = now
+            requeued += store.requeue_stale(stale_after)
+
         while len(procs) < max_workers:
             seq += 1
-            task = store.claim_next(f"worker-{os.getpid()}-{seq}",
-                                    max_per_site=max_per_site, site_cooldown=site_cooldown,
-                                    accept=accept)
+            task = store.claim_next(
+                f"worker-{os.getpid()}-{seq}",
+                max_per_site=max_per_site,
+                site_cooldown=site_cooldown,
+                accept=accept,
+            )
             if task is None:
                 break
-            cmd = [sys.executable, str(worker_script), "--db", str(db_path), "--task-id", str(task["id"]),
-                   "--assignment-id", str(task["assignment_id"])]
+            cmd = [
+                sys.executable, str(worker_script),
+                "--db", str(db_path),
+                "--task-id", str(task["id"]),
+                "--assignment-id", str(task["assignment_id"]),
+            ]
             if policy_path:
                 cmd += ["--policy", str(policy_path)]
-            p = subprocess.Popen(cmd, env=env)
-            procs[p.pid] = (p, task)
+            p = subprocess.Popen(cmd, env=env, start_new_session=True)
+            procs[p.pid] = (p, task, time.time())
             if verbose:
                 print(f"[scheduler] start task {task['id']} ({task['profile']}) pid={p.pid}", flush=True)
-        for pid, (p, task) in list(procs.items()):
+
+        for pid, (p, task, started_ts) in list(procs.items()):
             rc = p.poll()
+            if rc is None and (time.time() - started_ts) > worker_timeout:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    p.kill()
+                rc = -9
             if rc is None:
                 continue
             del procs[pid]
             t = store.get(task["id"])
             if t and t["status"] == "running":
-                store.finish(task["id"], "failed", f"worker exited rc={rc} without finishing")
+                store.finish(task["id"], "failed", f"worker exited rc={rc} without finishing",
+                             assignment_id=task.get("assignment_id"))
             if verbose:
                 print(f"[scheduler] task {task['id']} exit rc={rc}", flush=True)
+
         if not procs and store.count("queued") == 0:
             break
-        if not procs:
-            # 剩下的 queued 全被 policy 拒了就直接退出,否则等冷却/限额
-            if not any(accept(t) for t in store.list("queued")):
-                break
-            time.sleep(poll)
+        if not procs and not any(accept(t) for t in store.list("queued")):
+            break
         time.sleep(poll)
+
     summary = {
         "requeued": requeued,
         "done": store.count("done"),

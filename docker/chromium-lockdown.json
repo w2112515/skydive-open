@@ -1,0 +1,23 @@
+{
+  "DeveloperToolsAvailability": 2,
+  "URLBlocklist": [
+    "file://*",
+    "chrome://*",
+    "devtools://*",
+    "view-source:*",
+    "javascript:*"
+  ],
+  "URLAllowlist": [
+    "chrome://newtab*",
+    "about:blank"
+  ],
+  "AllowFileSelectionDialogs": true,
+  "DefaultDownloadDirectory": "/workspace/media",
+  "PromptForDownloadLocation": false,
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "TranslateEnabled": false,
+  "MetricsReportingEnabled": false,
+  "BackgroundModeEnabled": false
+}

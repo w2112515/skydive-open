@@ -7,6 +7,7 @@ Prints steps/outcomes/window titles; saves final screenshot.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sky.desktop import Desktop  # noqa: E402
-from sky.jev import Jev  # noqa: E402
 from sky.orchestrator import run_task  # noqa: E402
 from sky.planner_deepseek import DeepSeekPlanner  # noqa: E402
 from sky.profiles import Profile, ProfileStore  # noqa: E402
@@ -34,15 +34,18 @@ def main() -> int:
     ps.save(Profile(name=args.profile))
     d = Desktop(1366, 800).start()
     try:
-        d.launch_browser(str(ps.dir_for(args.profile)), url=args.url)
-        time.sleep(args.wait)
+        d.launch_browser(str(ps.browser_data_dir(args.profile)), url=args.url)
+        d.wait_until_ready(timeout=args.wait)
         p = DeepSeekPlanner(reasoning_effort="low")
-        j = Jev()
+        j = None
+        if os.environ.get("SKY_USE_JEV") == "1" and os.environ.get("TYPESAFE_API_KEY"):
+            from sky.jev import Jev
+            j = Jev()
         t0 = time.time()
         h, status = run_task(d, p, j, args.goal, max_steps=args.max_steps, plan_batch=3,
                              shots=Path(ROOT / ".screenshots" / args.profile))
         print("status:", status, "steps:", len(h), "elapsed %.1fs" % (time.time() - t0))
-        print("deepseek calls:", p.usage["calls"], "| jev calls:", j.usage["calls"])
+        print("deepseek calls:", p.usage["calls"], "| jev calls:", j.usage["calls"] if j else 0)
         for x in h:
             a, o = x.get("action", {}), x.get("outcome", {})
             print(x["step"], a.get("type"),

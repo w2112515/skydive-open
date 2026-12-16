@@ -1,17 +1,35 @@
-# skydive-open worker: one container = one Xvfb + one Chromium + one task worker.
-# The scheduler runs outside (it spawns workers); here we only bundle the worker runtime.
-FROM python:3.12-slim
+# skydive-open pure-graphics dumb sandbox slot:
+#   - PID 1 `tini` reaps all Chromium/SwiftShader grandchild processes
+#   - `Xvfb` + `openbox` renders native file-chooser dialogs cleanly for video uploads
+#   - `xclip` + `socat` bridges clipboard UTF-8 & `--network=none` Unix-socket proxy
+#   - Managed policy `lockdown.json` blocks DevTools, `file://*`, and `chrome://*` escapes
+#   - ZERO platform secrets (`DEEPSEEK_API_KEY`) or multi-tenant DBs inside the container!
+FROM debian:bookworm-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium xvfb ca-certificates fonts-noto-cjk fonts-dejavu \
- && rm -rf /var/lib/apt/lists/*
+ && apt-get install -y --no-install-recommends \
+      tini \
+      xvfb \
+      openbox \
+      chromium \
+      xclip \
+      socat \
+      ca-certificates \
+      fonts-noto-cjk \
+      fonts-noto-color-emoji \
+      fonts-dejavu-core \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /etc/chromium/policies/managed /workspace/browser_data /workspace/media /run/sky-proxy /tmp/.X11-unix \
+ && useradd -m -u 10001 skyuser \
+ && chown -R skyuser:skyuser /workspace /run/sky-proxy \
+ && chmod 1777 /workspace /tmp/.X11-unix
 
-WORKDIR /app
-COPY requirements-worker.txt .
-RUN pip install --no-cache-dir -r requirements-worker.txt
-COPY src src
-COPY scripts scripts
-ENV PYTHONPATH=/app/src
-ENV PYTHONUNBUFFERED=1
+COPY docker/chromium-lockdown.json /etc/chromium/policies/managed/lockdown.json
+COPY docker/slot-entrypoint.sh /usr/local/bin/slot-entrypoint.sh
+RUN chmod +x /usr/local/bin/slot-entrypoint.sh
 
-ENTRYPOINT ["python3", "scripts/worker_runner.py"]
+USER skyuser
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/slot-entrypoint.sh"]
+CMD ["standby"]

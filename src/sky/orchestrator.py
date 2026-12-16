@@ -1,21 +1,39 @@
-"""DeepSeek (planner) + JEV (grounding/verification) + XTEST executor.
+"""Three-Ring Software Full-Duplex Orchestrator + VSCR Zero-Token Playbook Router.
 
-Per step: latest frame -> (batched plan) -> ONE merged JEV request (state + risk + box)
--> act -> wait for visual change -> record -> loop. Planner 'done' must pass a JEV Noul check.
+Rings:
+  0. VSCR Reflex Ring (0 planning Tokens): executes compiled `VisualPlaybook` locally via ROI OCR +
+     Sobel Edge-NCC; hot-hands off seamlessly to Ring 1/2 on UI drift or sentinel trigger.
+  1. Spindle Ring (120ms local raw BGRA diff): variance-masked settle, 300ms fast input-focus pass,
+     <200ms mid-batch modal/human-pointer abort, and X11 clipboard capture.
+  2. Fast Brain (`DeepSeekPlanner`, Append-Only >95% KV cache): merged `screen_state` + `approx_box`
+     + batched/streamed actions + local OCR snap / 3x reticle Crop-and-Zoom (optional JEV plugin).
+  3. Slow Strategist (`effort="high"`): invoked ONLY on genuine stuck/loop streaks to repair Task Sheet.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from io import BytesIO
 from pathlib import Path
+from typing import Any, Callable
 
 from PIL import Image
 
-from .desktop import Desktop
-from .jev import Jev
-from .pixels import montage_jpeg, shrink_png, to_jpeg, wait_for_change
+from .candidates import ocr_text_for_verification
+from .desktop import Desktop, sample_box_point
+from .grounding import (
+    create_grounder,
+    local_box_cache_key,
+    normalize_box_01,
+)
+from .pixels import diff_crop_pair_jpeg, montage_jpeg, prepare_planner_jpeg, shrink_png, wait_for_change
+from .playbook import (
+    ReflexRunner,
+    compile_playbook_from_run,
+    extract_intent_and_params,
+)
 from .tasksheet import advance as sheet_advance
 from .tasksheet import current_checkpoint, new_sheet
 
@@ -26,11 +44,17 @@ STATE_CRITERIA = {
     "error": "an error page, access denied page, or browser crash/error",
 }
 
+_INPUT_HINT_RE = re.compile(
+    r"(input|field|textbox|textarea|search|email|username|password|title|comment|reply|placeholder|"
+    r"输入框|搜索框|邮箱|密码|标题|正文|评论)",
+    re.IGNORECASE,
+)
 
-def history_from_steps(steps: list[dict], limit: int = 8) -> list[dict]:
-    """Rebuild planner history from persisted steps (used when a task resumes after a requeue)."""
+
+def history_from_steps(steps: list[dict], limit: int = 24) -> list[dict]:
+    """Rebuild append-only planner history from persisted steps on assignment resume."""
     out: list[dict] = []
-    for st in steps[-limit:]:
+    for st in steps[:limit]:
         try:
             action = st.get("action")
             if isinstance(action, str):
@@ -65,33 +89,14 @@ def _save(shots: Path | None, name: str, data: bytes, privacy: str = "full") -> 
     return str(p)
 
 
-def _expectation_text(act: dict) -> str:
-    """Natural-language expectation for the JEV Noul effect check after an action."""
-    kind = act.get("type")
-    if kind == "click":
-        target = act.get("target") or f"({act.get('x')},{act.get('y')})"
-        return f"After clicking {target}, the click took effect and the expected change happened on screen."
-    if kind == "type":
-        return f"The text '{act.get('text', '')}' has been typed in and is visible in the focused field."
-    if kind == "press":
-        return f"Pressing {act.get('key', '')} had the expected effect on the screen."
-    if kind == "scroll":
-        return "The page scrolled in the requested direction."
-    return "The action had the expected effect on the screen."
-
-
-def _screen_state(jev: Jev, frame: bytes) -> dict:
+def _screen_state(jev: Any, frame: bytes) -> dict:
     return jev.choice(frame, "What state is this screen in?", STATE_CRITERIA)
 
 
-_BOX_MEM: dict = {}
+_BOX_MEM: dict[str, dict] = {}
 
 
-def _box_key(frame: bytes, target: str) -> str:
-    return hashlib.sha1(frame).hexdigest()[:20] + "|" + target.strip().lower()
-
-
-def _box_cache_get(store, key: str) -> dict | None:
+def _box_cache_get(store: Any, key: str) -> dict | None:
     if store is not None and hasattr(store, "get_box_cache"):
         try:
             v = store.get_box_cache(key)
@@ -102,7 +107,7 @@ def _box_cache_get(store, key: str) -> dict | None:
     return _BOX_MEM.get(key)
 
 
-def _box_cache_put(store, key: str, box: dict | None) -> None:
+def _box_cache_put(store: Any, key: str, box: dict | None) -> None:
     if not box:
         return
     if store is not None and hasattr(store, "put_box_cache"):
@@ -116,44 +121,20 @@ def _box_cache_put(store, key: str, box: dict | None) -> None:
     _BOX_MEM[key] = box
 
 
-def _merged_answers(jev: Jev, frame: bytes, act: dict, include_state: bool = True,
-                    ask_box: bool = True, checkpoint_title: str | None = None) -> dict:
-    """ONE JEV request: state (Choice) + risk (Noul) + box (clicks) + optional checkpoint (Noul)."""
-    questions: dict = {}
-    if checkpoint_title:
-        questions["checkpoint"] = {"type": "noul",
-                                   "instructions": "The current checkpoint is complete: " + checkpoint_title}
-    if include_state:
-        questions["state"] = {"type": "choice", "instructions": "What state is this screen in?",
-                              "criteria": STATE_CRITERIA}
-    kind = act.get("type")
-    if kind in ("click", "press"):
-        desc = act.get("target") or act.get("key") or "the action"
-        questions["risk"] = {
-            "type": "noul",
-            "instructions": f"The next action is high-risk or irreversible: {kind} {desc} "
-                            "(deleting data, paying, sending messages, changing security settings, logging out).",
-        }
-    if ask_box and kind == "click" and act.get("target"):
-        questions["box"] = {"type": "box", "instructions": act["target"]}
-    data = jev.ask(frame, questions)
-    return data.get("answers") or {}
-
-
-def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
+def _ground(desk: Any, jev: Any, frame: bytes, target: str, *, planner=None,
             low_conf: float = 0.75, accept_conf: float = 0.5) -> tuple[float, float, dict]:
-    """JEV Box -> (if low confidence) crop+zoom re-ask + second full ask -> DeepSeek locate."""
+    """Backward-compatible JEV Box -> crop+zoom -> DeepSeek locate fallback."""
     try:
-        best = jev.box(frame, target)
+        best = jev.box(frame, target) if jev is not None else {"box": None, "confidence": 0.0}
     except Exception:  # noqa: BLE001
         best = {"box": None, "confidence": 0.0}
     tries = [{"stage": "full", "confidence": best.get("confidence")}]
-    if float(best.get("confidence", 0)) < low_conf and best.get("box"):
+    if jev is not None and float(best.get("confidence", 0)) < low_conf and best.get("box"):
         img = Image.open(BytesIO(frame)).convert("RGB")
         W, H = img.size
         b = best["box"]
         bw, bh = b["right"] - b["left"], b["bottom"] - b["top"]
-        if bw <= 0.005 or bh <= 0.005:  # degenerate box -> use a small window around it
+        if bw <= 0.005 or bh <= 0.005:
             cx, cy = (b["left"] + b["right"]) / 2.0, (b["top"] + b["bottom"]) / 2.0
             b = {"left": cx - 0.05, "right": cx + 0.05, "top": cy - 0.05, "bottom": cy + 0.05}
             bw, bh = b["right"] - b["left"], b["bottom"] - b["top"]
@@ -162,7 +143,7 @@ def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
         x1 = min(W, int((b["right"] + pad_x) * W))
         y0 = max(0, int((b["top"] - pad_y) * H))
         y1 = min(H, int((b["bottom"] + pad_y) * H))
-        if x1 - x0 < 48 or y1 - y0 < 48:  # too small for the grounding model -> grow to 48px min
+        if x1 - x0 < 48 or y1 - y0 < 48:
             cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
             x0, x1 = max(0, cx - 24), min(W, cx + 24)
             y0, y1 = max(0, cy - 24), min(H, cy + 24)
@@ -199,9 +180,11 @@ def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
         loc = planner.locate(frame, target)
         tries.append({"stage": "deepseek", "result": loc})
         if loc:
-            return loc["x"], loc["y"], {"target": target, "confidence": best.get("confidence"),
-                                        "tries": tries, "source": "deepseek",
-                                        "x": round(loc["x"]), "y": round(loc["y"])}
+            return loc["x"], loc["y"], {
+                "target": target, "confidence": best.get("confidence"),
+                "tries": tries, "source": "deepseek",
+                "x": round(loc["x"]), "y": round(loc["y"]),
+            }
 
     box = best.get("box") or {"left": 0.4, "right": 0.6, "top": 0.45, "bottom": 0.55}
     x, y = _center(box, desk.width, desk.height)
@@ -209,107 +192,193 @@ def _ground(desk: Desktop, jev: Jev, frame: bytes, target: str, *, planner=None,
                   "x": round(x), "y": round(y), "tries": tries}
 
 
-def _perform(desk: Desktop, jev: Jev | None, jev_frame: bytes, act: dict, *,
-             planner=None, ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
-             pre_box: dict | None = None) -> dict | None:
-    kind = act.get("type")
+def _is_text_input_click(act: dict) -> bool:
+    if act.get("is_text_input") is True:
+        return True
+    target = str(act.get("target") or "")
+    return bool(_INPUT_HINT_RE.search(target))
+
+
+def _action_signature(act: dict) -> str:
+    kind = str(act.get("type") or "")
     if kind == "click":
-        target = act.get("target")
-        if target and jev is not None:
-            if pre_box and float(pre_box.get("confidence", 0)) >= ground_low_conf:
-                box = pre_box["box"]
-                x, y = _center(box, desk.width, desk.height)
-                info = {"target": target, "box": box, "confidence": pre_box.get("confidence"),
-                        "x": round(x), "y": round(y),
-                        "tries": [{"stage": "merged", "confidence": pre_box.get("confidence")}]}
-            else:
-                x, y, info = _ground(desk, jev, jev_frame, target, planner=planner,
-                                     low_conf=ground_low_conf, accept_conf=ground_accept_conf)
-            desk.click(x, y)
-            return info
-        desk.click(float(act["x"]), float(act["y"]))
-        return None
+        return f"click:{str(act.get('target') or '').strip().lower()[:60]}"
     if kind == "type":
-        desk.type_text(str(act.get("text", "")))
-        return None
+        return f"type:{str(act.get('text') or '')[:30]}"
     if kind == "press":
-        desk.press(str(act.get("key", "Enter")))
-        return None
+        return f"press:{str(act.get('key') or '').lower()}"
     if kind == "scroll":
-        desk.scroll(float(act.get("dy", 400)))
-        return None
-    if kind == "wait":
-        time.sleep(max(0.0, float(act.get("ms", 500)) / 1000.0))
-        return None
-    raise ValueError(f"unknown action: {act}")
+        return f"scroll:{int(float(act.get('dy', 0)) // 100)}"
+    return kind
 
 
-def run_task(desk: Desktop, planner, jev, goal: str, *,
-             max_steps: int = 15, shots: Path | None = None, store=None, task_id: int | None = None,
-             assignment_id: int | None = None, verify: bool = True, done_confidence: float = 0.8,
-             blocked_confidence: float = 0.9, no_change_limit: int = 3,
-             change_timeout: float = 8.0, jev_scale: float = 0.75, planner_jpeg_quality: int = 80,
-             ground_low_conf: float = 0.75, ground_accept_conf: float = 0.5,
-             risk_gate: bool = True, risk_threshold: float = 0.7,
-             should_stop=None, plan_batch: int = 1, privacy: str = "full",
-             risk_review=None, initial_history: list | None = None,
-             run_code_timeout: float = 20.0, verify_effect: bool = True,
-             verify_threshold: float = 0.1, verify_fail_limit: int = 3,
-             parallel_state: bool = False, stream_plan: bool = False,
-             dry_run: bool = False, review_all: bool = False, use_sheet: bool = False,
-             auto_sheet: bool = True, auto_sheet_after: int = 8,
-             monitor_sheet: bool = False, monitor_interval: int = 3,
-             on_demand_sheet: bool = False, checkpoint_conf: float = 0.7,
-             multi_frame: int = 1) -> tuple[list, str]:
-    history: list = list(initial_history or [])
+def run_task(
+    desk: Desktop,
+    planner: Any,
+    jev: Any = None,
+    goal: str = "",
+    *,
+    max_steps: int = 20,
+    shots: Path | None = None,
+    store: Any = None,
+    task_id: int | None = None,
+    assignment_id: int | None = None,
+    tenant_id: str = "default",
+    site: str = "",
+    proxy: str | None = None,
+    allowed_urls: list[str] | None = None,
+    result_schema: dict | None = None,
+    result_out: dict | None = None,
+    enable_playbooks: bool = True,
+    on_rescue_needed: Callable[[dict], bool] | None = None,
+    verify: bool = True,
+    done_confidence: float = 0.78,
+    blocked_confidence: float = 0.9,
+    no_change_limit: int = 3,
+    change_timeout: float = 5.5,
+    jev_scale: float = 0.75,
+    planner_jpeg_quality: int = 78,
+    ground_low_conf: float = 0.75,
+    ground_accept_conf: float = 0.5,
+    risk_gate: bool = True,
+    risk_threshold: float = 0.7,
+    should_stop: Callable[[], bool] | None = None,
+    plan_batch: int = 3,
+    privacy: str = "full",
+    risk_review: Callable[[dict], bool] | None = None,
+    initial_history: list | None = None,
+    run_code_timeout: float = 20.0,
+    verify_effect: bool = False,
+    verify_threshold: float = 0.1,
+    verify_fail_limit: int = 3,
+    parallel_state: bool = False,
+    stream_plan: bool = False,
+    dry_run: bool = False,
+    review_all: bool = False,
+    use_sheet: bool = False,
+    auto_sheet: bool = True,
+    auto_sheet_after: int = 8,
+    monitor_sheet: bool = False,
+    monitor_interval: int = 3,
+    on_demand_sheet: bool = True,
+    checkpoint_conf: float = 0.7,
+    multi_frame: int = 1,
+    diff_crop_on_stall: bool = True,
+) -> tuple[list, str]:
+    """Execute `goal` on `desk` via VSCR Reflex Playbook -> 3-Ring Full-Duplex DeepSeek Loop.
+
+    Works 100% standalone when `jev=None` (pure DeepSeek single-core).
+    If `result_out` dict is passed, populates `result_out["result"]`, `result_out["playbook_hit"]`,
+    and `result_out["reflex_steps"]`.
+    """
+    del verify_effect, verify_threshold, verify_fail_limit, parallel_state, monitor_sheet, monitor_interval, checkpoint_conf
+    grounder = create_grounder(planner, jev)
+    history: list[dict] = list(initial_history or [])
+    step_images: dict[int, Image.Image] = {}
+    clipboard_history: list[str] = []
+    known_urls: list[str] = list(allowed_urls or [])
+    if result_out is not None:
+        result_out.setdefault("playbook_hit", False)
+        result_out.setdefault("reflex_steps", 0)
+        result_out.setdefault("result", None)
+
+    def _spindle_interrupt() -> bool:
+        if should_stop is not None and should_stop():
+            return True
+        if hasattr(desk, "human_moved") and desk.human_moved():
+            return True
+        if hasattr(desk, "abrupt_overlay_detected") and desk.abrupt_overlay_detected():
+            return True
+        return False
+
+    def record(step_no: int, action: dict, *, grounded=None, outcome=None,
+               before_path=None, after_path=None, latency_ms=None):
+        if store is not None and task_id is not None and hasattr(store, "add_step"):
+            store.add_step(
+                task_id, step_no, action, assignment_id=assignment_id,
+                grounded=grounded, outcome=outcome,
+                before_path=before_path, after_path=after_path, latency_ms=latency_ms,
+            )
+
+    # ---- Ring 0: VSCR Zero-Token Visual Playbook Reflex Execution ---------
+    pb_id, intent_sig, pb_params = extract_intent_and_params(site, goal)
+    existing_pb = None
+    reflex_extract_only = False
+    if enable_playbooks and not history and not dry_run and store is not None and hasattr(store, "get_playbook"):
+        try:
+            existing_pb = store.get_playbook(site or "generic", intent_sig, tenant_id=tenant_id)
+        except TypeError:
+            existing_pb = store.get_playbook(site or "generic", intent_sig)
+        except Exception:  # noqa: BLE001
+            existing_pb = None
+
+    if existing_pb is not None:
+        runner = ReflexRunner(should_stop=should_stop)
+        pb_status, pb_hist, pb_meta = runner.run(desk, existing_pb, pb_params)
+        clipboard_history.extend(pb_meta.get("clipboard_history") or [])
+        for entry in pb_hist:
+            history.append(entry)
+            record(entry["step"], entry["action"], grounded=entry.get("grounded"), outcome=entry.get("outcome"))
+        if result_out is not None:
+            result_out["reflex_steps"] = len(pb_hist)
+        if pb_status == "done":
+            if store is not None and hasattr(store, "record_playbook_run"):
+                try:
+                    store.record_playbook_run(existing_pb["playbook_id"], hit=True, tenant_id=tenant_id)
+                except TypeError:
+                    store.record_playbook_run(existing_pb["playbook_id"], hit=True)
+            if result_out is not None:
+                result_out["playbook_hit"] = True
+            if not result_schema:
+                return history, "done"
+            # Structured `result_schema` requested: UI steps ran in 0 Tokens; let Fast Brain extract & verify final JSON!
+            reflex_extract_only = True
+        elif pb_status == "stopped":
+            return history, "blocked"
+        else:
+            # `handoff` -> fall straight through to DeepSeek Fast Brain at current step!
+            if store is not None and hasattr(store, "record_playbook_run"):
+                try:
+                    store.record_playbook_run(existing_pb["playbook_id"], hit=False, tenant_id=tenant_id)
+                except TypeError:
+                    store.record_playbook_run(existing_pb["playbook_id"], hit=False)
+
+    # ---- Ring 1/2/3: Software Full-Duplex Loop ----------------------------
     pending: list[dict] = []
     no_change_streak = 0
     premature_done = 0
-    verify_fail_streak = 0
-    recent_plans: list = []
-    if store is not None and task_id is not None and hasattr(store, "recent_plans"):
-        try:
-            recent_plans = store.recent_plans(task_id, 3)
-        except Exception:  # noqa: BLE001
-            recent_plans = []
+    repeat_streak = 0
+    recent_sigs: list[str] = []
+    checkpoint_steps_elapsed = 0
+    focus_hint = (
+        "Visual playbook executed all UI navigation steps; inspect the final screen/clipboard and emit done "
+        "with the required result JSON if the goal is complete, or take corrective steps if needed."
+        if reflex_extract_only else ""
+    )
+    last_pil: Image.Image | None = None
+    last_frame_jpeg: bytes | None = None
+    last_approx_roi: tuple[float, float, float, float] | None = None
 
     sheet = None
-    if use_sheet and store is not None and task_id is not None:
+    if store is not None and task_id is not None and hasattr(store, "get_sheet"):
         try:
             sheet = store.get_sheet(task_id)
         except Exception:  # noqa: BLE001
             sheet = None
-        if sheet is None and hasattr(planner, "plan_sheet") and verify:
-            try:
-                f0 = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
-                cps = planner.plan_sheet(goal, to_jpeg(f0, planner_jpeg_quality))
-                if cps and cps.get("checkpoints"):
-                    sheet = new_sheet(goal, cps["checkpoints"])
+    if use_sheet and sheet is None and hasattr(planner, "plan_sheet") and verify:
+        try:
+            f0 = desk.get_frame(fmt="jpeg", quality=planner_jpeg_quality, max_width=1024) \
+                if hasattr(desk, "get_frame") else prepare_planner_jpeg(desk.grab(fmt="jpeg"))
+            cps = planner.plan_sheet(goal, f0, high_effort=False)
+            if cps and cps.get("checkpoints"):
+                sheet = new_sheet(goal, cps["checkpoints"])
+                if store is not None and task_id is not None and hasattr(store, "set_sheet"):
                     store.set_sheet(task_id, sheet)
-            except Exception:  # noqa: BLE001
-                sheet = None
-    last_sig = None
-    repeat_count = 0
-    focus_hint = ""
-    sheet_attempted = sheet is not None
-    monitor_next = 0
-
-    def record(step_no: int, action: dict, *, grounded=None, outcome=None,
-               before_path=None, after_path=None, latency_ms=None):
-        if store is not None and task_id is not None:
-            store.add_step(task_id, step_no, action, assignment_id=assignment_id,
-                           grounded=grounded, outcome=outcome,
-                           before_path=before_path, after_path=after_path, latency_ms=latency_ms)
+        except Exception:  # noqa: BLE001
+            sheet = None
 
     stream_q = None
     prev_frames: list[bytes] = []
-
-    def _planner_img() -> bytes:
-        fr = prev_frames[-max(1, multi_frame):] if prev_frames else []
-        if len(fr) > 1:
-            return montage_jpeg(fr, cols=2, scale=0.5, quality=planner_jpeg_quality)
-        cur = fr[-1] if fr else (desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png"))
-        return to_jpeg(cur, planner_jpeg_quality)
 
     def _drain_stream():
         nonlocal stream_q
@@ -323,101 +392,130 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                     break
             stream_q = None
 
-    def _sync_plan(img):
-        acts: list[dict] = []
-        if plan_batch > 1 and hasattr(planner, "plan_batch"):
-            try:
-                acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans,
-                                          sheet=sheet, hint=focus_hint)
-            except TypeError:
-                try:
-                    acts = planner.plan_batch(goal, img, history, plan_batch, recent_plans=recent_plans)
-                except TypeError:
-                    try:
-                        acts = planner.plan_batch(goal, img, history, plan_batch)
-                    except Exception:  # noqa: BLE001
-                        acts = []
-                except Exception:  # noqa: BLE001
-                    acts = []
-            except Exception:  # noqa: BLE001
-                acts = []
-        if not acts:
-            try:
-                acts = [planner.plan(goal, img, history, recent_plans=recent_plans,
-                                     sheet=sheet, hint=focus_hint)]
-            except TypeError:
-                acts = [planner.plan(goal, img, history)]
-        return acts
+    def _handle_human_rescue(reason: str, state_info: Any = None, step_no: int = -1) -> bool:
+        """Invoke live frozen rescue handler if attached; returns True if human solved & resumed."""
+        if on_rescue_needed is None:
+            return False
+        pending.clear()
+        _drain_stream()
+        resumed = bool(on_rescue_needed({"reason": reason, "state": state_info, "goal": goal}))
+        if resumed:
+            if hasattr(desk, "abrupt_overlay_detected"):
+                desk.abrupt_overlay_detected(clear=True)
+            rescue_entry = {
+                "step": step_no,
+                "action": {"type": "human_rescued", "reason": reason},
+                "outcome": {"changed": True, "resumed_from_rescue": True},
+            }
+            history.append(rescue_entry)
+            record(step_no, rescue_entry["action"], outcome=rescue_entry["outcome"])
+        return resumed
 
-    for step in range(max_steps):
-        frame = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
-        if multi_frame > 1:
-            prev_frames.append(frame)
-            prev_frames = prev_frames[-multi_frame:]
-        before_path = _save(shots, f"step-{step:02d}-before.png", frame, privacy)
-
+    start_step = len(history)
+    effective_max_steps = max(max_steps, start_step + 4) if reflex_extract_only else max_steps
+    for step in range(start_step, effective_max_steps):
         if should_stop is not None and should_stop():
             outcome = {"reason": "operator stop switch", "stopped": True}
             history.append({"step": step, "action": {"type": "stopped"}, "outcome": outcome})
-            record(step, {"type": "stopped"}, outcome=outcome, before_path=before_path)
+            record(step, {"type": "stopped"}, outcome=outcome)
             return history, "blocked"
 
-        jev_frame = shrink_png(frame, jev_scale) if verify else frame
+        # Mid-batch spindle interrupt check before popping next queued action!
+        if pending and (
+            (hasattr(desk, "human_moved") and desk.human_moved())
+            or (hasattr(desk, "abrupt_overlay_detected") and desk.abrupt_overlay_detected(clear=True))
+        ):
+            pending.clear()
+            _drain_stream()
+            focus_hint = "An abrupt popup/overlay or pointer movement interrupted the action batch; inspect current screen."
 
-        # parallel JEV monitor: does this task need a checkpoint sheet?
-        monitor_thread = None
-        monitor_box: dict = {}
-        if (verify and jev is not None and monitor_sheet and sheet is None
-                and step >= monitor_next):
-            import threading as _threading
+        pil_img = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
+        if pil_img is not None:
+            frame_jpeg = prepare_planner_jpeg(pil_img, max_width=1024, quality=planner_jpeg_quality)
+        else:
+            raw_f = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="jpeg")
+            pil_img = Image.open(BytesIO(raw_f)).convert("RGB")
+            frame_jpeg = prepare_planner_jpeg(pil_img, max_width=1024, quality=planner_jpeg_quality)
 
-            def _do_monitor(fr=jev_frame, g=goal):
-                try:
-                    q = {"needs_sheet": {
-                        "type": "choice",
-                        "instructions": "Task: " + g + " -- does this task need a checkpoint plan (task sheet)?",
-                        "criteria": {"needs_sheet": "long multi-step task with many fields/pages, or the agent is going in circles",
-                                     "no_sheet": "short/simple task, or the task is almost finished"}}}
-                    a = jev.ask(fr, q).get("answers", {}).get("needs_sheet")
-                    monitor_box["v"] = a
-                except Exception:  # noqa: BLE001
-                    monitor_box["v"] = None
+        step_images[step] = pil_img
+        if multi_frame > 1:
+            prev_frames.append(frame_jpeg)
+            prev_frames = prev_frames[-multi_frame:]
 
-            monitor_thread = _threading.Thread(target=_do_monitor, daemon=True)
-            monitor_thread.start()
+        before_path = _save(shots, f"step-{step:02d}-before.jpg", frame_jpeg, privacy)
 
-        # lazy task-sheet activation: only for tasks that actually run long (no cost for short ones)
-        if (not sheet and auto_sheet and not sheet_attempted and verify
-                and step >= auto_sheet_after and store is not None and task_id is not None
-                and hasattr(planner, "plan_sheet")):
-            sheet_attempted = True
+        # ---- Ring 3: Slow Strategist (ONLY on genuine stuck/loop streaks, never blind 25s startup block!)
+        need_strategist = (
+            on_demand_sheet and hasattr(planner, "plan_sheet") and (
+                no_change_streak >= 2
+                or repeat_streak >= 2
+                or (sheet is not None and checkpoint_steps_elapsed >= 6)
+                or (auto_sheet and sheet is None and step >= auto_sheet_after)
+            )
+        )
+        if need_strategist:
+            stuck_why = (
+                f"no_change_streak={no_change_streak}, repeat_streak={repeat_streak}, "
+                f"checkpoint_steps={checkpoint_steps_elapsed}"
+            )
+            done_ctx = "; ".join(
+                f"{e.get('action', {}).get('type')} {str(e.get('action', {}).get('target') or e.get('action', {}).get('text') or '')[:40]}"
+                for e in history[-8:] if e.get("action", {}).get("type")
+            )
             try:
-                done_ctx = "; ".join(
-                    f"{e.get('action', {}).get('type')} {(e.get('action', {}).get('target') or e.get('action', {}).get('text') or '')[:50]}"
-                    for e in history[-10:] if e.get("action", {}).get("type"))
-                cps = planner.plan_sheet(goal, to_jpeg(frame, planner_jpeg_quality), done_ctx)
+                cps = planner.plan_sheet(
+                    goal, frame_jpeg, done_context=done_ctx,
+                    high_effort=(no_change_streak >= 2 or repeat_streak >= 2),
+                    stuck_reason=stuck_why,
+                )
                 if cps and cps.get("checkpoints"):
                     sheet = new_sheet(goal, cps["checkpoints"])
-                    store.set_sheet(task_id, sheet)
+                    if store is not None and task_id is not None and hasattr(store, "set_sheet"):
+                        store.set_sheet(task_id, sheet)
+                    if cps.get("escape_hint"):
+                        focus_hint = cps["escape_hint"]
+                no_change_streak = 0
+                repeat_streak = 0
+                checkpoint_steps_elapsed = 0
+                pending.clear()
+                _drain_stream()
             except Exception:  # noqa: BLE001
-                sheet = None
+                pass
 
-        # ---- start the JEV screen-state check in parallel with planner call
-        state_box: dict = {}
-        state_thread = None
-        if verify and jev is not None and parallel_state:
-            import threading as _threading
+        # ---- Ring 2: Fast Brain action selection
+        planner_input = montage_jpeg(prev_frames, cols=2, scale=0.5, quality=planner_jpeg_quality) \
+            if (multi_frame > 1 and len(prev_frames) > 1) else frame_jpeg
+        extra_diff_img = None
+        if diff_crop_on_stall and no_change_streak == 1 and last_frame_jpeg is not None:
+            try:
+                extra_diff_img = diff_crop_pair_jpeg(last_frame_jpeg, frame_jpeg, roi=last_approx_roi)
+            except Exception:  # noqa: BLE001
+                extra_diff_img = None
 
-            def _do_state(fr=jev_frame):
+        def _call_fast_brain() -> list[dict]:
+            acts_out: list[dict] = []
+            if plan_batch > 1 and hasattr(planner, "plan_batch"):
                 try:
-                    state_box["v"] = _screen_state(jev, fr)
+                    acts_out = planner.plan_batch(
+                        goal, planner_input, history, plan_batch,
+                        sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                        extra_frame=extra_diff_img,
+                    )
+                except TypeError:
+                    acts_out = planner.plan_batch(goal, planner_input, history, plan_batch)
                 except Exception:  # noqa: BLE001
-                    state_box["v"] = None
+                    acts_out = []
+            if not acts_out:
+                try:
+                    acts_out = [planner.plan(
+                        goal, planner_input, history,
+                        sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                        extra_frame=extra_diff_img,
+                    )]
+                except TypeError:
+                    acts_out = [planner.plan(goal, planner_input, history)]
+            return acts_out
 
-            state_thread = _threading.Thread(target=_do_state, daemon=True)
-            state_thread.start()
-
-        # ---- choose the next action: pending -> streaming planner -> sync planner
         if pending:
             act = pending.pop(0)
         elif stream_plan and hasattr(planner, "plan_stream"):
@@ -425,16 +523,11 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 import queue as _queue
                 import threading as _threading
                 stream_q = _queue.Queue()
-                _img = _planner_img()
-                _hist = list(history)
-                _rp = list(recent_plans)
-                _sheet = sheet
-                _hint = focus_hint
 
-                def _stream_worker(q=stream_q, img=_img, hist=_hist, rp=_rp, sh=_sheet, hi=_hint):
+                def _stream_worker(q=stream_q, img=planner_input, hist=list(history), sh=sheet, hi=focus_hint):
                     try:
-                        for a in planner.plan_stream(goal, img, hist, plan_batch, recent_plans=rp,
-                                                     sheet=sh, hint=hi):
+                        for a in planner.plan_stream(goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                                     result_schema=result_schema):
                             q.put(a)
                     except Exception:  # noqa: BLE001
                         pass
@@ -448,333 +541,337 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
                 item = None
             if item is None:
                 stream_q = None
-                acts = _sync_plan(_planner_img())
+                acts = _call_fast_brain()
                 act = acts[0]
                 pending = list(acts[1:])
             else:
                 act = item
         else:
-            acts = _sync_plan(_planner_img())
+            acts = _call_fast_brain()
             act = acts[0]
             pending = list(acts[1:])
-            if store is not None and task_id is not None:
+            if store is not None and task_id is not None and hasattr(store, "add_plan"):
                 try:
                     store.add_plan(task_id, acts)
                 except Exception:  # noqa: BLE001
                     pass
-                recent_plans = (recent_plans + [{"steps": acts}])[-3:]
-        if monitor_thread is not None:
-            monitor_thread.join(timeout=15)
-            ans = monitor_box.get("v") or {}
+
+        focus_hint = ""
+        kind = str(act.get("type") or "")
+        sig = _action_signature(act)
+        if recent_sigs and sig == recent_sigs[-1] and kind not in ("scroll", "type"):
+            repeat_streak += 1
+            pending.clear()
+        else:
+            repeat_streak = 0
+        recent_sigs.append(sig)
+        checkpoint_steps_elapsed += 1
+
+        # ---- Merged screen_state gate (zero extra JEV round-trip!) --------
+        merged_state = str(act.get("screen_state") or "normal").lower()
+        if merged_state in ("captcha_or_2fa", "captcha_or_login"):
+            if _handle_human_rescue("captcha_or_2fa", {"choice": merged_state, "source": "deepseek_merged"}, step_no=step):
+                continue
+            outcome = {"state": {"choice": merged_state}, "reason": "screen requires human verification"}
+            history.append({"step": step, "action": act, "outcome": outcome})
+            record(step, act, outcome=outcome, before_path=before_path)
+            return history, "blocked"
+
+        if merged_state == "risk_action" and risk_gate:
+            approved = False
+            if risk_review is not None:
+                approved = bool(risk_review({"type": kind, "target": act.get("target"), "risk": 0.9}))
+            elif on_rescue_needed is not None:
+                approved = _handle_human_rescue("risk_action", {"action": act})
+            if not approved:
+                outcome = {"risk": 0.9, "reason": "high-risk action blocked awaiting human approval"}
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                return history, "blocked"
+
+        # Optional JEV gate when JEV instance is explicitly supplied
+        if verify and jev is not None and kind not in ("search", "fetch", "checkpoint", "reset", "done", "wait"):
             try:
-                if store is not None and hasattr(store, "add_event"):
-                    store.add_event("sheet_monitor", json.dumps(ans, ensure_ascii=False))
+                st_ans = _screen_state(jev, shrink_png(frame_jpeg, jev_scale))
+                if (st_ans and st_ans.get("choice") not in ("normal", "login_form")
+                        and float(st_ans.get("confidence", 0)) >= blocked_confidence):
+                    if _handle_human_rescue(st_ans.get("choice", "blocked"), st_ans):
+                        continue
+                    outcome = {"state": st_ans, "reason": "screen requires a human"}
+                    history.append({"step": step, "action": act, "outcome": outcome})
+                    record(step, act, outcome=outcome, before_path=before_path)
+                    return history, "blocked"
             except Exception:  # noqa: BLE001
                 pass
-            if (ans.get("choice") == "needs_sheet"
-                    and float(ans.get("confidence", 0)) >= 0.6
-                    and store is not None and task_id is not None
-                    and hasattr(planner, "plan_sheet")):
-                try:
-                    done_ctx = "; ".join(
-                        f"{e.get('action', {}).get('type')} {(e.get('action', {}).get('target') or e.get('action', {}).get('text') or '')[:50]}"
-                        for e in history[-10:] if e.get("action", {}).get("type"))
-                    cps = planner.plan_sheet(goal, to_jpeg(frame, planner_jpeg_quality), done_ctx,
-                                             high_effort=True)
-                    if cps and cps.get("checkpoints"):
-                        sheet = new_sheet(goal, cps["checkpoints"])
-                        store.set_sheet(task_id, sheet)
-                except Exception:  # noqa: BLE001
-                    pass
-            if (sheet is None and (ans.get("choice") != "needs_sheet"
-                                   or float(ans.get("confidence", 0)) < 0.6)):
-                monitor_next = step + monitor_interval * 2  # backoff after a "no sheet" / low-confidence answer
 
-        kind = act.get("type")
-        entry = {"step": step, "action": act}
-
+        # ---- Control & Meta Actions ---------------------------------------
         if kind in ("search", "fetch"):
             from .websearch import fetch as _fetch
             from .websearch import search as _search
             try:
                 if kind == "search":
-                    res = _search(str(act.get("query") or ""))
+                    res = _search(str(act.get("query") or ""), proxy=proxy)
                     items = res.get("results")
                     if isinstance(items, list):
-                        brief = [{"title": it.get("title"), "url": it.get("url"),
-                                  "summary": (it.get("summary") or it.get("snippet") or "")[:400]}
-                                 for it in items[:5] if isinstance(it, dict)]
+                        brief: Any = []
+                        for it in items[:5]:
+                            if isinstance(it, dict):
+                                if it.get("url"):
+                                    known_urls.append(str(it["url"]))
+                                brief.append({
+                                    "title": it.get("title"),
+                                    "url": it.get("url"),
+                                    "summary": (it.get("summary") or it.get("snippet") or "")[:360],
+                                })
                     else:
                         brief = str(res)[:800]
-                    outcome = {"search": str(act.get("query") or "")[:200], "results": brief}
+                    outcome = {"changed": True, "search": str(act.get("query") or "")[:180], "results": brief}
                 else:
-                    res = _fetch(str(act.get("url") or ""))
-                    outcome = {"fetch": str(act.get("url") or "")[:300],
-                               "title": (res.get("title") or "")[:200],
-                               "content": str(res.get("content") or "")[:1500]}
+                    f_url = str(act.get("url") or "")
+                    if f_url:
+                        known_urls.append(f_url)
+                    res = _fetch(f_url, proxy=proxy)
+                    outcome = {
+                        "changed": True, "fetch": f_url[:260],
+                        "title": (res.get("title") or "")[:180],
+                        "content": str(res.get("content") or "")[:1400],
+                    }
             except Exception as exc:  # noqa: BLE001
-                outcome = {"error": f"{type(exc).__name__}: {exc}"}
+                outcome = {"changed": False, "error": f"{type(exc).__name__}: {exc}"}
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
             continue
 
         if kind == "checkpoint":
             cid = act.get("id")
-            cur = current_checkpoint(sheet) if sheet else None
-            pc = None
-            ok = True
-            if verify and jev is not None and cur is not None:
-                try:
-                    pc = round(float(jev.noul(jev_frame, "The current checkpoint is complete: "
-                                              + str(cur.get("title", "")))), 3)
-                except Exception:  # noqa: BLE001
-                    pc = None
-                if pc is not None and pc < 0.25:
-                    ok = False
-            if not ok:
-                focus_hint = (f"Checkpoint {cid} was REJECTED by the verifier (score {pc}). Do not log out or restart; "
-                              "finish that checkpoint first, then emit it again.")
-            if ok and sheet is not None:
+            if sheet is not None:
                 sheet = sheet_advance(sheet, cid)
-                if store is not None and task_id is not None:
+                checkpoint_steps_elapsed = 0
+                if store is not None and task_id is not None and hasattr(store, "set_sheet"):
                     try:
                         store.set_sheet(task_id, sheet)
                     except Exception:  # noqa: BLE001
                         pass
-                outcome = {"checkpoint": cid, "done_check": pc, "sheet_status": "advanced"}
+                outcome = {"changed": True, "checkpoint": cid, "sheet_status": "advanced"}
             else:
-                outcome = {"checkpoint": cid, "done_check": pc, "sheet_status": "rejected"}
+                outcome = {"changed": False, "checkpoint": cid, "sheet_status": "no_sheet"}
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
             continue
 
         if kind == "reset":
             pending.clear()
+            _drain_stream()
             no_change_streak = 0
             premature_done = 0
-            verify_fail_streak = 0
-            outcome = {"reset": True}
+            outcome = {"changed": False, "reset": True}
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
             continue
 
         if kind == "done":
-            p = 1.0
+            proposed_result = act.get("result")
             if verify:
-                p = float(jev.noul(jev_frame, f"The screenshot shows the task is complete: {goal}"))
-            outcome = {"done_check": round(p, 3)}
-            entry["outcome"] = outcome
-            history.append(entry)
+                ok_done, conf_score, done_reason = grounder.verify_done(
+                    pil_img,
+                    goal,
+                    result=proposed_result,
+                    clipboard_history=clipboard_history,
+                    allowed_urls=known_urls,
+                    ocr_runner=ocr_text_for_verification,
+                )
+            else:
+                ok_done, conf_score, done_reason = True, 1.0, "unverified_fast_done"
+
+            outcome = {"done_check": round(conf_score, 3), "done_reason": done_reason}
+            history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
-            if p >= done_confidence or not verify:
+
+            if ok_done and conf_score >= done_confidence:
+                if result_out is not None:
+                    result_out["result"] = proposed_result
+                # Auto-compile / hot-upgrade VSCR VisualPlaybook from verified successful explorer run!
+                if enable_playbooks and store is not None and hasattr(store, "save_playbook"):
+                    try:
+                        next_ver = int(existing_pb.get("version", 0)) + 1 if existing_pb else 1
+                        pb = compile_playbook_from_run(
+                            site or "generic",
+                            goal,
+                            history,
+                            step_images=step_images,
+                            viewport=(desk.width, desk.height),
+                            version=next_ver,
+                        )
+                        if pb is not None:
+                            try:
+                                store.save_playbook(pb, tenant_id=tenant_id)
+                            except TypeError:
+                                store.save_playbook(pb)
+                    except Exception:  # noqa: BLE001
+                        pass
                 return history, "done"
+
             premature_done += 1
             pending.clear()
-            if premature_done >= 2:
+            _drain_stream()
+            focus_hint = f"Done verification rejected ({done_reason}). Complete missing requirements before done."
+            if premature_done >= 3:
                 return history, "blocked"
             continue
 
-        # ---- state result (from the parallel thread when enabled)
-        state = None
-        if parallel_state and state_thread is not None:
-            state_thread.join(timeout=20)
-            state = state_box.get("v")
-            if state is None and verify and jev is not None:
-                try:
-                    state = _screen_state(jev, jev_frame)
-                except Exception:  # noqa: BLE001
-                    state = None
-
-        # ---- grounding cache: (jev_frame hash, target) -> box
-        box_cache_key = None
-        cached_box = None
-        if kind == "click" and act.get("target"):
-            box_cache_key = _box_key(jev_frame, str(act["target"]))
-            cached_box = _box_cache_get(store, box_cache_key)
-
-        # ---- merged JEV request for risk + box (state included only in the serial path)
-        cp_title = None
-        if sheet is not None:
-            _cur = current_checkpoint(sheet)
-            if _cur:
-                cp_title = str(_cur.get("title", ""))
-        answers: dict = {}
-        if verify and jev is not None and kind != "wait":
-            try:
-                answers = _merged_answers(jev, jev_frame, act, include_state=not parallel_state,
-                                          ask_box=cached_box is None, checkpoint_title=cp_title)
-            except Exception:  # noqa: BLE001
-                answers = {}
-        cp_auto = None
-        if cp_title and isinstance(answers.get("checkpoint"), dict):
-            cp_auto = answers["checkpoint"].get("noul")
-        if (cached_box is None and box_cache_key is not None
-                and isinstance(answers.get("box"), dict)):
-            _box_cache_put(store, box_cache_key, answers["box"])
-        if box_cache_key is not None and cached_box is None and "box" in answers:
-            pass
-        if not parallel_state:
-            state = answers.get("state")
-        if (state and state.get("choice") not in ("normal", "login_form")
-                and float(state.get("confidence", 0)) >= blocked_confidence):
-            # transient states (loading/error right after reload or navigation) can flip back:
-            # confirm once after a short settle before blocking.
-            try:
-                time.sleep(1.5)
-                f2 = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
-                st2 = _screen_state(jev, shrink_png(f2, jev_scale))
-                if st2:
-                    state = st2
-            except Exception:  # noqa: BLE001
-                pass
-        if (state and state.get("choice") not in ("normal", "login_form")
-                and float(state.get("confidence", 0)) >= blocked_confidence):
-            outcome = {"state": state, "reason": "screen requires a human"}
-            history.append({"step": step, "action": act, "outcome": outcome})
-            record(step, act, outcome=outcome, before_path=before_path)
-            return history, "blocked"
-
-        reviewed = False
-        if verify and review_all and kind in ("click", "press") and risk_review is not None:
-            approved = bool(risk_review({"type": kind, "target": act.get("target") or act.get("key"),
-                                         "risk": answers.get("risk", {}).get("noul"), "review": "all"}))
-            reviewed = True
-            if not approved:
+        if review_all and kind in ("click", "press") and risk_review is not None:
+            if not bool(risk_review({"type": kind, "target": act.get("target") or act.get("key"), "review": "all"})):
                 outcome = {"reason": "review not approved", "review": "all"}
                 history.append({"step": step, "action": act, "outcome": outcome})
                 record(step, act, outcome=outcome, before_path=before_path)
                 return history, "blocked"
 
-        risk = None
-        if risk_gate and "risk" in answers:
-            risk = round(float(answers["risk"].get("noul", 0.0)), 3)
-            if risk >= risk_threshold:
-                approved = reviewed
-                if not approved and risk_review is not None:
-                    try:
-                        approved = bool(risk_review({"type": kind,
-                                                     "target": act.get("target") or act.get("key"),
-                                                     "risk": risk}))
-                    except Exception:  # noqa: BLE001
-                        approved = False
-                outcome = {"risk": risk, "reason": "risk gate approved" if approved else "risk gate blocked"}
-                if state is not None:
-                    outcome["state"] = state
-                if not approved:
-                    history.append({"step": step, "action": act, "outcome": outcome})
-                    record(step, act, outcome=outcome, before_path=before_path)
-                    return history, "blocked"
-                risk = None  # approved: proceed; keep the outcome risk recorded below only if failed
-
-        # ---- act
-        t0 = time.time()
-        base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
         if dry_run:
-            outcome = {"dry_run": True, "planned": act, "grounded": answers.get("box")}
+            outcome = {"dry_run": True, "planned": act}
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
             continue
 
-        rc_res = None
+        # ---- Ring 1: Physical Execution + Adaptive Spindle Settle ---------
+        t0 = time.time()
+        base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
+        prev_clip = desk.read_clipboard() if hasattr(desk, "read_clipboard") else ""
+        grounded: dict | None = None
+        rc_res: dict | None = None
+        fast_focus = False
+
         if kind == "run_code":
             from .ptc import run_code as _run_code
-            rc_res = _run_code(desk, str(act.get("code", "")), timeout=run_code_timeout)
-            grounded = None
+            rc_res = _run_code(
+                desk, str(act.get("code") or ""),
+                timeout=run_code_timeout,
+                should_interrupt=_spindle_interrupt,
+            )
+            if rc_res.get("interrupted"):
+                pending.clear()
+                _drain_stream()
+        elif kind == "click":
+            fast_focus = _is_text_input_click(act)
+            if not fast_focus and hasattr(desk, "expect_visual_jump"):
+                desk.expect_visual_jump(0.85)
+            target = act.get("target")
+            if target:
+                approx_b = normalize_box_01(act.get("approx_box"))
+                if approx_b:
+                    last_approx_roi = (approx_b["left"], approx_b["top"], approx_b["right"], approx_b["bottom"])
+                wm_t = (desk.window_titles() or [""])[0] if hasattr(desk, "window_titles") else ""
+                ckey = local_box_cache_key(pil_img, str(target), approx_b, window_title=wm_t)
+                cached = None if no_change_streak > 0 else _box_cache_get(store, ckey)
+                if cached and cached.get("box"):
+                    g_info = {"box": normalize_box_01(cached["box"]), "confidence": cached.get("confidence", 0.9),
+                              "source": "dhash_box_cache"}
+                else:
+                    g_info = grounder.locate_target(
+                        pil_img, str(target),
+                        approx_box=approx_b,
+                        retry_mode=(no_change_streak > 0),
+                    )
+                    if g_info.get("box") and float(g_info.get("confidence", 0)) >= ground_low_conf:
+                        _box_cache_put(store, ckey, g_info)
+
+                box_01 = g_info.get("box") or {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
+                if hasattr(desk, "click_box"):
+                    px, py = desk.click_box(box_01)
+                else:
+                    px, py = sample_box_point(box_01, desk.width, desk.height)
+                    desk.click(px, py)
+                grounded = {
+                    "target": str(target),
+                    "box": box_01,
+                    "confidence": g_info.get("confidence"),
+                    "source": g_info.get("source"),
+                    "x": round(px, 1),
+                    "y": round(py, 1),
+                }
+            else:
+                px, py = float(act["x"]), float(act["y"])
+                desk.click(px, py)
+                grounded = {"x": round(px, 1), "y": round(py, 1), "source": "direct_xy"}
+        elif kind == "type":
+            fast_focus = True
+            desk.type_text(str(act.get("text") or ""))
+        elif kind == "press":
+            key = str(act.get("key") or "Enter")
+            if key.lower() in ("enter", "return") and hasattr(desk, "expect_visual_jump"):
+                desk.expect_visual_jump(1.0)
+            if "c" in key.lower() and ("ctrl" in key.lower() or "control" in key.lower()):
+                fast_focus = True
+            desk.press(key)
+        elif kind == "scroll":
+            desk.scroll(float(act.get("dy", 400)))
+        elif kind == "wait":
+            time.sleep(min(2.0, max(0.0, float(act.get("ms", 300)) / 1000.0)))
         else:
-            grounded = _perform(desk, jev, jev_frame, act, planner=planner,
-                                ground_low_conf=ground_low_conf, ground_accept_conf=ground_accept_conf,
-                                pre_box=(cached_box or answers.get("box")))
+            raise ValueError(f"unknown action: {act}")
+
+        # Spindle adaptive settle wait
         if kind == "wait":
-            after = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="png")
-            changed, waited = False, float(act.get("ms", 500)) / 1000.0
+            after_jpeg = frame_jpeg
+            changed, waited = True, 0.2
         elif hasattr(desk, "wait_for_change"):
-            after, changed, waited = desk.wait_for_change(timeout=change_timeout, since=base_seq)
-            no_change_streak = 0 if changed else no_change_streak + 1
-        else:
-            after, changed, waited = wait_for_change(desk, frame, timeout=change_timeout)
-            no_change_streak = 0 if changed else no_change_streak + 1
-        if not changed and kind != "wait":
-            pending.clear()  # state changed less than expected -> re-plan from a fresh frame
-            _drain_stream()
-        effect_p = None
-        outcome_effect_override = False
-        if verify and verify_effect and kind in ("click", "type", "press", "scroll"):
             try:
-                after_jev = shrink_png(after, jev_scale)
-                effect_p = round(float(jev.noul(after_jev, _expectation_text(act))), 3)
-            except Exception:  # noqa: BLE001
-                effect_p = None
-            if effect_p is not None:
-                verify_fail_streak = 0  # effect_p is informational only (JEV Noul gives low scores on success too)
-                # tiny UI changes (radio/checkbox dots) can be below the pixel-diff threshold:
-                # if the effect check is confident, treat the action as effective.
-                if not changed and effect_p >= 0.2:
+                after_jpeg, changed, waited = desk.wait_for_change(
+                    timeout=change_timeout,
+                    since=base_seq,
+                    fast_focus=fast_focus,
+                    fmt="jpeg",
+                )
+            except TypeError:
+                after_raw, changed, waited = desk.wait_for_change(timeout=change_timeout, since=base_seq)
+                after_jpeg = prepare_planner_jpeg(after_raw, max_width=1024, quality=planner_jpeg_quality)
+                if fast_focus:
                     changed = True
-                    no_change_streak = 0
-                    outcome_effect_override = True
-        after_path = _save(shots, f"step-{step:02d}-after.png", after, privacy)
+        else:
+            after_raw, changed, waited = wait_for_change(desk, frame_jpeg, timeout=change_timeout)
+            after_jpeg = prepare_planner_jpeg(after_raw, max_width=1024, quality=planner_jpeg_quality)
+            if fast_focus:
+                changed = True
+
+        # Capture newly copied X11 clipboard content (zero-CDP exact URL extraction!)
+        new_clip = ""
+        if hasattr(desk, "read_clipboard"):
+            cur_clip = desk.read_clipboard()
+            if cur_clip and cur_clip != prev_clip:
+                new_clip = cur_clip.strip()[:500]
+                clipboard_history.append(new_clip)
+                changed = True  # Copying a link to clipboard is a successful state transition!
+
+        if rc_res is not None and rc_res.get("ok"):
+            changed = True
+
+        no_change_streak = 0 if changed else (no_change_streak + 1)
+        if not changed and kind != "wait":
+            pending.clear()
+            _drain_stream()
+
+        last_pil = pil_img
+        last_frame_jpeg = frame_jpeg
+        after_path = _save(shots, f"step-{step:02d}-after.jpg", after_jpeg, privacy)
         latency_ms = int((time.time() - t0) * 1000)
-        outcome = {"changed": changed, "wait_s": round(waited, 2),
-                   "no_change_streak": no_change_streak, "latency_ms": latency_ms}
-        if effect_p is not None:
-            outcome["effect_p"] = effect_p
-        if outcome_effect_override:
-            outcome["changed_by_effect"] = True
+
+        outcome = {
+            "changed": changed,
+            "wait_s": round(waited, 2),
+            "no_change_streak": no_change_streak,
+            "latency_ms": latency_ms,
+        }
+        if new_clip:
+            outcome["clipboard"] = new_clip
         if rc_res is not None:
             outcome["run_code"] = rc_res
-        if risk is not None:
-            outcome["risk"] = risk
-        if state is not None:
-            outcome["state"] = state
-        if cp_auto is not None:
-            outcome["checkpoint_p"] = round(float(cp_auto), 3)
-            if sheet is not None and float(cp_auto) >= checkpoint_conf:
-                sheet = sheet_advance(sheet, None)
-                if store is not None and task_id is not None:
-                    try:
-                        store.set_sheet(task_id, sheet)
-                    except Exception:  # noqa: BLE001
-                        pass
-                outcome["checkpoint_auto"] = True
-        entry["grounded"] = grounded
-        entry["outcome"] = outcome
-        sig = json.dumps([act.get("type"), act.get("target"), act.get("text"), act.get("key")],
-                         ensure_ascii=False, sort_keys=True)
-        effect_ok = (effect_p is None) or (effect_p >= 0.2)
-        progressed = (bool(changed) and effect_ok) or kind == "wait"
-        if sig == last_sig and not progressed:
-            repeat_count += 1
-        else:
-            repeat_count = 0
-        last_sig = sig
-        if repeat_count >= 1:
-            focus_hint = ("You repeated the same action with no progress - do NOT repeat it; change approach "
-                          "or target, and re-read the TASK SHEET.")
-            pending.clear()
-        elif progressed:
-            focus_hint = ""
-        history.append(entry)
-        record(step, act, grounded=grounded, outcome=outcome, before_path=before_path,
-               after_path=after_path, latency_ms=latency_ms)
+        history.append({"step": step, "action": act, "grounded": grounded, "outcome": outcome})
+        record(
+            step, act, grounded=grounded, outcome=outcome,
+            before_path=before_path, after_path=after_path, latency_ms=latency_ms,
+        )
 
-        # JEV-first flow: only when the executor gets stuck, ask DeepSeek (low effort) for a task sheet.
-        if (on_demand_sheet and sheet is None and not sheet_attempted and verify
-                and store is not None and task_id is not None and hasattr(planner, "plan_sheet")
-                and (not changed or repeat_count >= 1
-                     or (effect_p is not None and effect_p < verify_threshold))):
-            sheet_attempted = True
-            try:
-                done_ctx = "; ".join(
-                    f"{e.get('action', {}).get('type')} {(e.get('action', {}).get('target') or e.get('action', {}).get('text') or '')[:50]}"
-                    for e in history[-10:] if e.get("action", {}).get("type"))
-                cps = planner.plan_sheet(goal, to_jpeg(after, planner_jpeg_quality), done_ctx)
-                if cps and cps.get("checkpoints"):
-                    sheet = new_sheet(goal, cps["checkpoints"])
-                    store.set_sheet(task_id, sheet)
-            except Exception:  # noqa: BLE001
-                pass
-
-        if no_change_streak >= no_change_limit or verify_fail_streak >= verify_fail_limit:
+        if no_change_streak >= max(4, no_change_limit + 1):
             return history, "blocked"
 
+    del last_pil
     return history, "max_steps"
