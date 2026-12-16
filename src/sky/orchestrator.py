@@ -259,7 +259,7 @@ def run_task(desk: Desktop, planner, jev, goal: str, *,
              dry_run: bool = False, review_all: bool = False, use_sheet: bool = False,
              auto_sheet: bool = True, auto_sheet_after: int = 8,
              monitor_sheet: bool = False, monitor_interval: int = 3,
-             on_demand_sheet: bool = False, checkpoint_conf: float = 0.85) -> tuple[list, str]:
+             on_demand_sheet: bool = False, checkpoint_conf: float = 0.7) -> tuple[list, str]:
     history: list = list(initial_history or [])
     pending: list[dict] = []
     no_change_streak = 0
