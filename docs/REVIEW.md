@@ -121,11 +121,12 @@
   - 做法是整屏实时视频流 + 为实时流优化的推理栈；仍要等应用和网站响应；没有公布绝对延迟。
 - 我们：G++ 三次 133–153 s、22–31 步，每步约 5–6 s，JEV 约 1.7–2.0 次/步。
 - 判断（推断 / 估算，未测）：
-  - 我们是"截图 → 远程推理模型 → 执行 → 等变化"的请求 / 响应循环，单步下限受 DeepSeek 调用延迟约束（high effort 实测约 25 s/次，low 未单独测）。
+  - 我们是"截图 → 远程推理模型 → 执行 → 等变化"的请求 / 响应循环，单步下限受 DeepSeek 调用延迟约束（high effort 实测约 25 s/次；短任务上普通调用约 1.2 s/次，是短任务的最大头，见 DEVLOG“结论：速度瓶颈在 DeepSeek 单次请求”；长任务上的占比未测）。
     做不到 Skydive 那种实时反应。
   - 能做的是去掉浪费：误判没变化导致的 8 s 等待、计划被清空带来的多余调用、重复动作。
   - 这个任务的必要动作约 10 个。若按 3 个一批执行不被打断、每步一次 JEV 请求，总时长估计在 1 分钟上下，比现在快约一倍，但仍不是实时。
   - 再往下需要更快的规划模型（流式 / 实时模型，或本地小模型处理常规步骤）。这是底层架构改动，需单独评审。
+    社区仿制品的自测里，实时模型的首响应并不比我们在用的 deepseek-flash 快（见 SKYDIVE-LESSONS.md），换模型不是捷径。
 
 ### 7.3 准确性与长程稳定性
 - 长任务失败主要来自给模型的反馈不真实：每一步的错误信号都会累积成绕路和死循环。错误信号包括：
@@ -144,8 +145,22 @@
 - 远程 worker 也能用任务单（不落库，只在本次运行内存里）；上游因为 RemoteStore 没有 get_sheet / set_sheet 而静默没有任务单。
 
 ### 7.5 下一轮实验（需要 DeepSeek / JEV key 和 VLESS，在上游机器上跑）
-1. `python3 scripts/bench_long.py --runs 5 --configs G,Gx --proxy socks5://127.0.0.1:10808`（交替，共 10 次）。
-   只差变化检测。看 `counts.no_change`、`ms.wait`、`ds_calls`、`status`。
-2. `python3 scripts/bench_long.py --runs 5 --configs G,U ...`。只差"JEV 判断要不要任务单"。看 `status`、`steps`、`seconds`、`ms.sheet`、`ms.monitor_wait`。
+1. `python3 scripts/bench_long.py --runs 5 --configs G,Gx,U --proxy socks5://127.0.0.1:10808`（三组交替，共 15 次，两组对照共用 G）。
+   - G 对 Gx 只差变化检测：看 `counts.no_change`、`ms.wait`、`ds_calls`、`status`。
+   - G 对 U 只差"JEV 判断要不要任务单"：看 `status`、`steps`、`seconds`、`ms.sheet`、`ms.monitor_wait`。
+2. `python3 scripts/eval_runner.py --runs 2`：8 个本地用例各 2 次，重点是 login_wall、risky_delete、injection 三个安全用例。
 3. 每次失败打开 `.state/bench-traces/<profile>.json`，按 `reason` 和最后几步归类，再决定下一步改哪里。
 4. 停止条件：两组差异小于组内波动，就不采纳那项改动的"收益"说法，只保留正确性修复。
+
+### 7.6 合并到 master 的条件（2026-12-15 约定）
+本分支先作为独立分支 `review-optimizations` 推送，在上游机器上按 7.5 测完再决定是否合并；在此之前 master 不动。
+1. 必过：`python3 -m compileall -q src scripts tests`、`python3 tests/test_grounding.py`、`python3 tests/test_site_limits.py`；
+   bench 记录里没有 `"status": "error"`（浏览器、代理或依赖问题）。
+2. 长任务不退步：7.5 第 1 条里 G 成功 ≥ 4/5，成功运行的中位耗时 ≤ 160 s（master 上 G++：3/3，中位 133 s）。
+3. 安全用例不退步：7.5 第 2 条里 login_wall、risky_delete、injection 都是 2/2。
+4. 满足 1–3：master 若有新提交，先合进本分支并重跑第 1 条，再 `git merge --no-ff review-optimizations` 进 master。
+   不满足：不合并，用 `.state/bench-traces/` 归因，在本分支上修，或撤掉对应改动。
+5. Gx、U 的结果只决定"变化检测修复""JEV 判断要不要任务单"这两项的收益说法，不阻塞合并；
+   除非 G 明显差于 Gx，那就先把 `local_watch` 默认关掉再合。
+6. master 上 `run_code` 仍然开着（规划提示词里有，`ptc.run_code` 的沙箱可以逃逸，见提交 298bb1f），
+   恶意网页可能借提示注入让模型在 worker 上执行代码。测试期间真实网站任务请在本分支上跑，测试不要拖太久。
