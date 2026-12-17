@@ -199,6 +199,7 @@ CREATE TABLE IF NOT EXISTS missions (
   signal_threshold REAL NOT NULL DEFAULT 0.65,
   cursor_dhash TEXT,
   cursor_summary TEXT,
+  idle_streak INTEGER NOT NULL DEFAULT 0,
   pulses_run INTEGER NOT NULL DEFAULT 0,
   next_wake_at REAL NOT NULL,
   created_at TEXT NOT NULL,
@@ -322,6 +323,16 @@ def hash_api_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
+def compute_mission_idle_backoff_factor(idle_streak: int) -> float:
+    """3-tier adaptive idle pulse backoff (`1.0x` active -> `2.0x` at >=3 noops -> `4.0x` at >=6 noops)."""
+    s = max(0, int(idle_streak or 0))
+    if s >= 6:
+        return 4.0
+    if s >= 3:
+        return 2.0
+    return 1.0
+
+
 def notify_task_state_change() -> None:
     with _TASK_EVENTS_COND:
         _TASK_EVENTS_COND.notify_all()
@@ -428,6 +439,10 @@ class TaskStore:
                 if "signal_threshold" not in mcols:
                     self.conn.execute(
                         "ALTER TABLE missions ADD COLUMN signal_threshold REAL NOT NULL DEFAULT 0.65"
+                    )
+                if "idle_streak" not in mcols:
+                    self.conn.execute(
+                        "ALTER TABLE missions ADD COLUMN idle_streak INTEGER NOT NULL DEFAULT 0"
                     )
             if "usage_ledger" in existing_tables:
                 ucols = {r[1] for r in self.conn.execute("PRAGMA table_info(usage_ledger)")}
@@ -1124,10 +1139,16 @@ class TaskStore:
             if action != "status":
                 new_st = status_map[action]
                 wake = time.time() if action == "resume" else float(row["next_wake_at"])
-                self.conn.execute(
-                    "UPDATE missions SET status=?, next_wake_at=?, updated_at=? WHERE id=?",
-                    (new_st, wake, _now(), int(mission_id)),
-                )
+                if action == "resume":
+                    self.conn.execute(
+                        "UPDATE missions SET status=?, idle_streak=0, next_wake_at=?, updated_at=? WHERE id=?",
+                        (new_st, wake, _now(), int(mission_id)),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE missions SET status=?, next_wake_at=?, updated_at=? WHERE id=?",
+                        (new_st, wake, _now(), int(mission_id)),
+                    )
                 self.conn.commit()
                 row = self.conn.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
             return self._hydrate_mission_row(row)
@@ -1152,14 +1173,62 @@ class TaskStore:
                 rows = self.conn.execute("SELECT * FROM missions ORDER BY id DESC").fetchall()
             return [m for m in (self._hydrate_mission_row(r) for r in rows) if m is not None]
 
-    def update_mission_cursor(self, mission_id: int, *, cursor_dhash: str | None = None,
-                              cursor_summary: str | None = None) -> None:
+    def _scaled_mission_intervals(self, m_row: Any, *, idle_streak: int) -> tuple[int, int]:
+        factor = compute_mission_idle_backoff_factor(idle_streak)
+        base_min = max(1, int(m_row["interval_min_s"]))
+        base_max = max(base_min, int(m_row["interval_max_s"]))
+        cap_s = max(base_max, 14400)
+        eff_min = min(cap_s, int(round(base_min * factor)))
+        eff_max = min(cap_s, max(eff_min, int(round(base_max * factor))))
+        return eff_min, eff_max
+
+    def update_mission_cursor(
+        self,
+        mission_id: int,
+        *,
+        cursor_dhash: str | None = None,
+        cursor_summary: str | None = None,
+        idle_pulse: bool | None = None,
+        now_ts: float | None = None,
+    ) -> None:
         with self._lock:
-            self.conn.execute(
-                "UPDATE missions SET cursor_dhash=COALESCE(?, cursor_dhash), "
-                "cursor_summary=COALESCE(?, cursor_summary), updated_at=? WHERE id=?",
-                (cursor_dhash, cursor_summary, _now(), int(mission_id)),
-            )
+            if idle_pulse is None:
+                self.conn.execute(
+                    "UPDATE missions SET cursor_dhash=COALESCE(?, cursor_dhash), "
+                    "cursor_summary=COALESCE(?, cursor_summary), updated_at=? WHERE id=?",
+                    (cursor_dhash, cursor_summary, _now(), int(mission_id)),
+                )
+                self.conn.commit()
+                return
+
+            row = self.conn.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
+            if not row:
+                return
+            prev_streak = int(row["idle_streak"] or 0) if "idle_streak" in row.keys() else 0
+            new_streak = (prev_streak + 1) if idle_pulse else 0
+            base_time = time.time() if now_ts is None else float(now_ts)
+            need_reschedule = (idle_pulse and new_streak >= 3) or ((not idle_pulse) and prev_streak >= 3)
+            if need_reschedule:
+                eff_min, eff_max = self._scaled_mission_intervals(row, idle_streak=new_streak)
+                nxt_wake = self._compute_next_wake(
+                    base_time,
+                    eff_min,
+                    eff_max,
+                    int(row["active_hour_start"]),
+                    int(row["active_hour_end"]),
+                    row["timezone_id"],
+                )
+                self.conn.execute(
+                    "UPDATE missions SET cursor_dhash=COALESCE(?, cursor_dhash), "
+                    "cursor_summary=COALESCE(?, cursor_summary), idle_streak=?, next_wake_at=?, updated_at=? WHERE id=?",
+                    (cursor_dhash, cursor_summary, new_streak, nxt_wake, _now(), int(mission_id)),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE missions SET cursor_dhash=COALESCE(?, cursor_dhash), "
+                    "cursor_summary=COALESCE(?, cursor_summary), idle_streak=?, updated_at=? WHERE id=?",
+                    (cursor_dhash, cursor_summary, new_streak, _now(), int(mission_id)),
+                )
             self.conn.commit()
 
     def trigger_due_missions(self, now_ts: float | None = None, *, tenant_id: str | None = None) -> list[int]:
@@ -1188,8 +1257,10 @@ class TaskStore:
                     "AND status IN ('queued','running','waiting_rescue')",
                     (tid, prof),
                 ).fetchone()[0]
+                cur_streak = int(m["idle_streak"] or 0) if "idle_streak" in m.keys() else 0
+                eff_min, eff_max = self._scaled_mission_intervals(m, idle_streak=cur_streak)
                 nxt = self._compute_next_wake(
-                    ts, int(m["interval_min_s"]), int(m["interval_max_s"]),
+                    ts, eff_min, eff_max,
                     int(m["active_hour_start"]), int(m["active_hour_end"]), m["timezone_id"],
                 )
                 now = _now()

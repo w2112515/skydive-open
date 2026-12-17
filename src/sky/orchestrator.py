@@ -30,7 +30,9 @@ from .grounding import (
     normalize_box_01,
 )
 from .pixels import (
+    dhash_bytes,
     diff_crop_pair_jpeg,
+    hamming_distance_hex,
     montage_jpeg,
     overlay_click_reticle_jpeg,
     prepare_planner_jpeg,
@@ -70,6 +72,32 @@ _INPUT_HINT_RE = re.compile(
     r"输入框|搜索框|邮箱|密码|标题|正文|评论)",
     re.IGNORECASE,
 )
+
+
+def detect_planning_window_drift(
+    pre_pil: Image.Image | None,
+    post_pil: Image.Image | None,
+    *,
+    abrupt_overlay: bool = False,
+    human_moved: bool = False,
+    dhash_threshold: int = 14,
+) -> dict[str, Any]:
+    """0-Token Planning-Window Drift Gate (`expectedFrameGen` equivalent).
+
+    Checks whether the live screen mutated materially (abrupt popup/modal, human pointer override,
+    or major layout/page transition `dHash >= dhash_threshold`) while the planner HTTP call was in flight,
+    intercepting stale-coordinate blind clicks before touching XTEST.
+    """
+    if human_moved:
+        return {"drifted": True, "reason": "human_pointer_moved", "hamming": 0}
+    if abrupt_overlay:
+        return {"drifted": True, "reason": "abrupt_modal_overlay", "hamming": 0}
+    if pre_pil is None or post_pil is None:
+        return {"drifted": False, "reason": "", "hamming": 0}
+    h_dist = hamming_distance_hex(dhash_bytes(pre_pil), dhash_bytes(post_pil))
+    if h_dist >= int(dhash_threshold):
+        return {"drifted": True, "reason": f"scene_dhash_shift:{h_dist}", "hamming": h_dist}
+    return {"drifted": False, "reason": "", "hamming": h_dist}
 
 
 def history_from_steps(steps: list[dict], limit: int = 24) -> list[dict]:
@@ -925,6 +953,7 @@ def _run_task_inner(
         else max_steps
     )
     planner_iters = 0
+    drift_replan_streak = 0
     while len(history) < effective_max_steps and planner_iters < effective_max_steps:
         step = len(history)
         planner_iters += 1
@@ -934,19 +963,49 @@ def _run_task_inner(
             record(step, {"type": "stopped"}, outcome=outcome)
             return history, "blocked"
 
-        # Mid-batch spindle interrupt check before popping next queued action!
-        if pending and (
-            (hasattr(desk, "human_moved") and desk.human_moved())
-            or (hasattr(desk, "abrupt_overlay_detected") and desk.abrupt_overlay_detected(clear=True))
-        ):
-            pending.clear()
-            _drain_stream()
-            focus_hint = "An abrupt popup/overlay or pointer movement interrupted the action batch; inspect current screen."
+        # Mid-batch spindle interrupt check before popping next queued action:
+        # Commit an immutable append-only `batch_interrupted` marker so previously executed sub-actions
+        # stay 100% prefix-cached while the model knows queued tail actions were cancelled!
+        if pending:
+            irq_human = bool(hasattr(desk, "human_moved") and desk.human_moved())
+            irq_overlay = bool(
+                not irq_human
+                and hasattr(desk, "abrupt_overlay_detected")
+                and desk.abrupt_overlay_detected(clear=True)
+            )
+            if irq_human or irq_overlay:
+                irq_reason = "human_pointer_moved" if irq_human else "abrupt_modal_overlay"
+                dropped_types = [str(a.get("type") or "?") for a in pending[:6] if isinstance(a, dict)]
+                pending.clear()
+                _drain_stream()
+                irq_act = {
+                    "type": "batch_interrupted",
+                    "reason": irq_reason,
+                    "dropped_actions": dropped_types,
+                }
+                irq_out = {
+                    "changed": True,
+                    "interrupted": irq_reason,
+                    "dropped_count": len(dropped_types),
+                }
+                history.append({"step": step, "action": irq_act, "outcome": irq_out})
+                record(step, irq_act, outcome=irq_out)
+                focus_hint = (
+                    f"Action batch interrupted ({irq_reason}); prior step(s) already committed, "
+                    f"queued {dropped_types} cancelled. Inspect current screen."
+                )
+                step = len(history)
+                if step >= effective_max_steps:
+                    break
 
         pil_img = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
         if pil_img is None:
             raw_f = desk.get_frame() if hasattr(desk, "get_frame") else desk.grab(fmt="jpeg")
             pil_img = Image.open(BytesIO(raw_f)).convert("RGB")
+        if not pending and stream_q is None and hasattr(desk, "abrupt_overlay_detected"):
+            # Clear pre-planning overlay flag since `pil_img` already captures current screen state;
+            # any overlay firing AFTER this point happened while the planner was thinking!
+            desk.abrupt_overlay_detected(clear=True)
         clean_frame_jpeg = prepare_planner_jpeg(pil_img, max_width=1024, quality=planner_jpeg_quality)
 
         step_images[step] = pil_img
@@ -1034,6 +1093,16 @@ def _run_task_inner(
                 checkpoint_steps_elapsed = 0
                 pending.clear()
                 _drain_stream()
+                # Refresh live frame after multi-second Slow Strategist thinking pass so Fast Brain sees current UI!
+                if hasattr(desk, "get_pil_image"):
+                    fresh_after_strat = desk.get_pil_image()
+                    if fresh_after_strat is not None:
+                        pil_img = fresh_after_strat
+                        step_images[step] = pil_img
+                        clean_frame_jpeg = prepare_planner_jpeg(pil_img, max_width=1024, quality=planner_jpeg_quality)
+                        frame_jpeg = clean_frame_jpeg
+                        if hasattr(desk, "abrupt_overlay_detected"):
+                            desk.abrupt_overlay_detected(clear=True)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1141,10 +1210,12 @@ def _run_task_inner(
                             acts_out = [planner.plan(goal, planner_input, history)]
             return acts_out
 
+        freshly_planned = False
         if pending:
             act = pending.pop(0)
         elif stream_plan and hasattr(planner, "plan_stream"):
             if stream_q is None:
+                freshly_planned = True
                 import queue as _queue
                 import threading as _threading
                 stream_q = _queue.Queue()
@@ -1182,12 +1253,14 @@ def _run_task_inner(
                 item = None
             if item is None:
                 stream_q = None
+                freshly_planned = True
                 acts = _call_fast_brain()
                 act = acts[0]
                 pending = list(acts[1:])
             else:
                 act = item
         else:
+            freshly_planned = True
             acts = [_sanitize_action_for_log(a) for a in _call_fast_brain()]
             act = acts[0]
             pending = list(acts[1:])
@@ -1200,6 +1273,41 @@ def _run_task_inner(
         act = _sanitize_action_for_log(act)
         focus_hint = ""
         kind = str(act.get("type") or "")
+
+        # ---- 0-Token Planning-Window Drift Gate (`expectedFrameGen`) ------
+        # If the live screen shifted materially (delayed modal/login popup or page redirect) WHILE the
+        # planner HTTP request was in flight, intercept stale coordinates before clicking and re-ground!
+        if (
+            freshly_planned
+            and not dry_run
+            and kind in (
+                "click", "double_click", "right_click", "hover", "drag",
+                "type", "type_secret", "type_totp", "press", "call_skill", "run_code",
+            )
+        ):
+            post_plan_pil = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
+            drift_info = detect_planning_window_drift(
+                pil_img,
+                post_plan_pil,
+                abrupt_overlay=bool(
+                    hasattr(desk, "abrupt_overlay_detected") and desk.abrupt_overlay_detected(clear=True)
+                ),
+                human_moved=bool(hasattr(desk, "human_moved") and desk.human_moved()),
+            )
+            if drift_info["drifted"] and drift_replan_streak < 1:
+                drift_replan_streak += 1
+                pending.clear()
+                _drain_stream()
+                if result_out is not None:
+                    result_out["planning_drift_intercepts"] = int(result_out.get("planning_drift_intercepts", 0)) + 1
+                focus_hint = (
+                    f"Live screen updated while planning ({drift_info['reason']}); "
+                    "re-ground coordinates or adapt action to the latest screen."
+                )
+                # Give back the planner iteration consumed by the stale-frame preflight (at most 1 per step)
+                effective_max_steps = min(max_steps + 6, effective_max_steps + 1)
+                continue
+            drift_replan_streak = 0
         if kind != "press":
             address_bar_armed = False
         sig = _action_signature(act)
@@ -2251,7 +2359,7 @@ def _run_task_inner(
                     verified_address_bar_url = new_clip
                     address_bar_armed = False
 
-        if rc_res is not None and rc_res.get("ok"):
+        if rc_res is not None and (rc_res.get("ok") or int(rc_res.get("actions") or 0) > 0):
             changed = True
 
         # Out-of-Band `HOST_FACTS`: X11 window title transition + dangerous download firewall
@@ -2293,6 +2401,15 @@ def _run_task_inner(
             outcome["quarantined_downloads"] = newly_quarantined
         if rc_res is not None:
             outcome["run_code"] = rc_res
+            if rc_res.get("interrupted"):
+                committed_sub = list(rc_res.get("committed_actions") or [])
+                outcome["interrupted"] = "spindle_abort"
+                if committed_sub:
+                    outcome["committed_subactions"] = committed_sub
+                focus_hint = (
+                    f"run_code interrupted mid-flight after committing {committed_sub or '0 actions'}; "
+                    "inspect current screen before continuing."
+                )
         if kind == "type_totp":
             outcome["totp_filled"] = True
             if grounded and grounded.get("remaining_s") is not None:

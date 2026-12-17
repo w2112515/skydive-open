@@ -514,7 +514,7 @@ class SkyServiceEngine:
                             assignment_id=aid, outcome={"changed": False, "reflex": True, "dhash": cur_dh},
                         )
                         elapsed = round(time.time() - t_start, 2)
-                        self.store.update_mission_cursor(mid, cursor_dhash=cur_dh)
+                        self.store.update_mission_cursor(mid, cursor_dhash=cur_dh, idle_pulse=True)
                         self.store.record_usage(
                             tenant_id=tenant_id, task_id=tid, profile=prof_name,
                             steps=1, reflex_steps=1, desktop_seconds=elapsed,
@@ -639,6 +639,7 @@ class SkyServiceEngine:
                                     mid,
                                     cursor_dhash=cur_dh,
                                     cursor_summary=f"radar_clear(max={max_p:.2f},n={eval_n})",
+                                    idle_pulse=True,
                                 )
                                 self.store.record_usage(
                                     tenant_id=tenant_id,
@@ -846,6 +847,7 @@ class SkyServiceEngine:
                     int(mission["id"]),
                     cursor_dhash=final_dh,
                     cursor_summary=summary_str,
+                    idle_pulse=False,
                 )
 
             cur_row = self.store.get(tid)

@@ -654,7 +654,7 @@ def _prune_canary_entries(history: list[dict[str, Any]]) -> list[dict[str, Any]]
         act = entry.get("action") or {}
         out = entry.get("outcome") or {}
         kind = act.get("type")
-        if kind in ("checkpoint", "reset", "wait", "stopped", "search", "fetch", "human_rescued", "zoom", "budget_exceeded"):
+        if kind in ("checkpoint", "reset", "wait", "stopped", "search", "fetch", "human_rescued", "zoom", "budget_exceeded", "batch_interrupted"):
             continue
         if kind == "done":
             break

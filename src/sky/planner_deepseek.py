@@ -172,9 +172,18 @@ def compact_step_line(entry: dict) -> str:
         detail = f" hint={json.dumps(str(act.get('sender_hint') or '')[:40], ensure_ascii=False)}"
     elif kind == "call_skill":
         detail = f" skill={json.dumps(str(act.get('skill') or '')[:48], ensure_ascii=False)}"
+    elif kind == "batch_interrupted":
+        detail = (
+            f" reason={json.dumps(str(act.get('reason') or 'overlay')[:40])}"
+            f" dropped={json.dumps(list(act.get('dropped_actions') or [])[:6])}"
+        )
 
     out = entry.get("outcome") or {}
     flags = [f"changed={bool(out.get('changed', False))}"]
+    if out.get("interrupted"):
+        flags.append(f"interrupted={json.dumps(str(out['interrupted'])[:36])}")
+    if out.get("committed_subactions"):
+        flags.append(f"committed={json.dumps(list(out['committed_subactions'])[:6], ensure_ascii=False)[:96]}")
     if out.get("reflex_ops") is not None:
         flags.append(f"reflex_ops={int(out['reflex_ops'])}")
     if out.get("otp_filled"):
@@ -210,6 +219,46 @@ def compact_step_line(entry: dict) -> str:
     if out.get("error"):
         flags.append(f"err={str(out['error'])[:80]}")
     return f"S{step_no}: {kind}{detail} -> {' '.join(flags)}"
+
+
+def summarize_archived_dead_ends(entries: list[dict], *, max_items: int = 5) -> str:
+    """Extract deterministic 1-line blacklist of failed/vetoed spatial actions from archived prefix steps.
+
+    Computed solely from immutable `history[:archived_count]`, preserving 100% byte-identical prefix
+    across all subsequent turns (`step >= fold_boundary + 1`) while preventing step 35+ from retrying
+    dead buttons or vetoed coordinates already falsified in steps 0..19.
+    """
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    track_kinds = frozenset({
+        "click", "double_click", "right_click", "hover", "drag",
+        "press", "call_skill", "type_secret", "type_totp", "await_ready",
+    })
+    for entry in entries:
+        act = entry.get("action") or {}
+        out = entry.get("outcome") or {}
+        kind = str(act.get("type") or "")
+        if kind not in track_kinds:
+            continue
+        failed = (not bool(out.get("changed", False))) or bool(out.get("error")) or bool(out.get("vetoed"))
+        if not failed:
+            continue
+        label = str(act.get("target") or act.get("skill") or act.get("key") or act.get("field") or "").strip()[:40]
+        box = act.get("approx_box") or act.get("anchor_box") or act.get("box")
+        box_str = ""
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            try:
+                box_str = f"@{[int(round(float(v))) for v in box]}"
+            except (TypeError, ValueError):
+                box_str = ""
+        err = str(out.get("error") or ("no_change" if not out.get("changed", False) else "failed")).strip()[:36]
+        item = f"{kind}({json.dumps(label, ensure_ascii=False)}{box_str} -> {err})"
+        if item not in seen_set:
+            seen_set.add(item)
+            seen.append(item)
+            if len(seen) >= max_items:
+                break
+    return "; ".join(seen)
 
 
 def build_append_only_blocks(
@@ -253,9 +302,13 @@ def build_append_only_blocks(
 
     lines = [compact_step_line(e) for e in history]
     if len(lines) > fold_boundary:
-        # Deterministic fixed-point archive at step 20 so steps 20..40 remain byte-stable
+        # Deterministic fixed-point archive at step 20 so steps 20..40+ remain byte-stable,
+        # carrying forward falsified dead-end targets/boxes so late steps never repeat early misclicks!
         archived_count = 20
         head_digest = f"STEPS 0..19 ARCHIVED ({archived_count} completed actions)."
+        dead_digest = summarize_archived_dead_ends(history[:archived_count])
+        if dead_digest:
+            head_digest += f" VERIFIED DEAD-ENDS IN 0..19 (do NOT retry same target/box): {dead_digest}"
         rem_lines = [head_digest] + lines[archived_count:]
     else:
         rem_lines = lines
@@ -323,6 +376,7 @@ class DeepSeekPlanner:
             "output_tokens": 0,
             "cache_read_input_tokens": 0,
             "calls": 0,
+            "truncated_rescues": 0,
         }
         self.use_tools = (os.environ.get("SKY_USE_TOOLS", "0") == "1") if use_tools is None else use_tools
         self.use_files_api = (os.environ.get("SKY_USE_FILES_API", "0") == "1") if use_files_api is None else use_files_api
@@ -500,6 +554,52 @@ class DeepSeekPlanner:
             body["thinking"] = {"type": "enabled"}
             body["output_config"] = {"effort": "low" if eff == "medium" else eff}
 
+    def _rescue_truncated_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        system: str,
+        reasoning_text: str,
+        partial_text: str,
+    ) -> str:
+        """0.4s off-thinking 512-Token JSON rescue when thinking exhausts `max_tokens` before closing JSON.
+
+        Keeps `system` and `messages` 100% unchanged at the front so DeepSeek's hot prefix KV cache
+        hits at `0.1x` cost instead of re-running an expensive 8192-token thinking pass.
+        """
+        draft_tail = (reasoning_text[-2000:] if reasoning_text else "").strip()
+        if partial_text:
+            draft_tail = f"{draft_tail}\nPartial output: {partial_text[:400]}".strip()
+        assistant_draft = (
+            f"[Truncated reasoning draft]:\n{draft_tail}"
+            if draft_tail
+            else "[Reasoning hit output token limit before emitting JSON]"
+        )
+        rescue_prompt = (
+            "Your previous thinking pass hit max_tokens before closing the JSON object. "
+            "Based on your draft reasoning above and the screen, output ONLY the final valid JSON object now."
+        )
+        rescue_msgs = [
+            *messages,
+            {"role": "assistant", "content": assistant_draft},
+            {"role": "user", "content": rescue_prompt},
+        ]
+        try:
+            rescued = self._chat_messages(
+                rescue_msgs,
+                system=system,
+                effort="off",
+                max_tokens=512,
+                expect_json=False,
+                _allow_rescue=False,
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+        if _first_json(rescued) is not None:
+            self.usage["truncated_rescues"] = int(self.usage.get("truncated_rescues", 0)) + 1
+            return rescued
+        return ""
+
     def _chat_messages(
         self,
         messages: list[dict[str, Any]],
@@ -507,16 +607,19 @@ class DeepSeekPlanner:
         system: str = SYSTEM,
         effort: str | None = None,
         max_tokens: int = 8192,
+        expect_json: bool = True,
+        _allow_rescue: bool = True,
     ) -> str:
+        eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
+        thinking_was_on = eff not in ("off", "none", "disabled")
         if self.protocol == "openai":
-            eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
             body_oai: dict[str, Any] = {
                 "model": self.model,
                 "max_tokens": max_tokens,
                 "messages": messages if (messages and messages[0].get("role") == "system")
                 else [{"role": "system", "content": system}, *messages],
             }
-            if eff in ("off", "none", "disabled"):
+            if not thinking_was_on:
                 body_oai["thinking"] = {"type": "disabled"}
             elif eff in ("low", "medium", "high", "max"):
                 body_oai["reasoning_effort"] = "high" if eff == "max" else eff
@@ -527,7 +630,27 @@ class DeepSeekPlanner:
             choices = data.get("choices") or []
             if not choices:
                 return ""
-            return str((choices[0].get("message") or {}).get("content") or "").strip()
+            ch0 = choices[0] or {}
+            finish_reason = str(ch0.get("finish_reason") or "").lower()
+            msg = ch0.get("message") or {}
+            content_txt = str(msg.get("content") or "").strip()
+            reasoning_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+            if (
+                _allow_rescue
+                and expect_json
+                and thinking_was_on
+                and _first_json(content_txt) is None
+                and (finish_reason in ("length", "max_tokens") or bool(reasoning_txt))
+            ):
+                rescued = self._rescue_truncated_json(
+                    body_oai["messages"],
+                    system=system,
+                    reasoning_text=reasoning_txt,
+                    partial_text=content_txt,
+                )
+                if rescued:
+                    return rescued
+            return content_txt
 
         body: dict[str, Any] = {
             "model": self.model,
@@ -540,7 +663,26 @@ class DeepSeekPlanner:
         r.raise_for_status()
         data = r.json()
         self._record_usage_anthropic(data.get("usage"))
-        return "\n".join(c.get("text", "") for c in data.get("content", []) if c.get("type") == "text").strip()
+        stop_reason = str(data.get("stop_reason") or "").lower()
+        blocks = data.get("content", []) or []
+        text_out = "\n".join(c.get("text", "") for c in blocks if c.get("type") == "text").strip()
+        thinking_out = "\n".join(str(c.get("thinking") or "") for c in blocks if c.get("type") == "thinking").strip()
+        if (
+            _allow_rescue
+            and expect_json
+            and thinking_was_on
+            and _first_json(text_out) is None
+            and (stop_reason in ("max_tokens", "length") or bool(thinking_out))
+        ):
+            rescued = self._rescue_truncated_json(
+                messages,
+                system=system,
+                reasoning_text=thinking_out,
+                partial_text=text_out,
+            )
+            if rescued:
+                return rescued
+        return text_out
 
     def _chat(self, frame: bytes, text: str, effort: str | None = None, max_tokens: int = 8192) -> str:
         """Single-turn helper: ALWAYS puts text BEFORE image block to preserve system prefix alignment."""

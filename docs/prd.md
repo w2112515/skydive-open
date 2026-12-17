@@ -45,7 +45,7 @@
 - **VSCR 纯视觉剧本引擎（首通事后自动提炼最长优先单趟参数化 `VisualPlaybook`，本地 ROI OCR + 无边框伪影 Sobel Edge-ZNCC 零 Token 回放，带 `result_schema` 自动衔接终点结构化提取）**：已完成（v1.0）
 - **双层攻略固化（`SemanticSOP` 语义秘籍 + 分辨率分桶 `numpy` 向量化 `VisualPlaybook` `<3ms`）与局部失配补刀重入（Partial-Step Re-entry：快脑 1 步拍掉偶发 A/B 弹窗后自动重回 0 Token 反射轨道）**：已完成（v1.1）
 - **TR-CSA 三层脑微技能引擎与全频谱操控闭环（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill`/`call_skill` + `CSSV` 防误点 + High-DPI `0..1000` 定位 + `hover/double_click/right_click/drag/zoom/await_ready` + `InteractionLedger` 跨天情景记忆与机群防同帖扎堆 + `SessionHealthSentinel` 巡航体检）**：已完成（v1.2）+ 本版增强（v1.3）
-- **三环伪全双工流水线（`120ms` 零 PNG BGRA 方差掩码脊髓 + Append-Only >95% 缓存纯 JSON 单尾图快脑与 AST 安全白名单 `ptc.py` + 连续受阻才唤醒的 `effort=high` 慢脑任务单修复）**：已完成（v1.0）
+- **三环伪全双工流水线（`120ms` 零 PNG BGRA 方差掩码脊髓 + 思考期画面漂移门禁 + 打断子动作无损落账 + Append-Only >95% 缓存纯 JSON 单尾图快脑 [含 40 步折叠死路坐标记忆与思考截断 512-Token 秒级自救] 与 AST 安全白名单 `ptc.py` + 连续受阻才唤醒的 `effort=high` 慢脑任务单修复 + `pulse_24x7` 连续空转三级指数退避）**：已完成（v1.0）+ 本版增强（v1.4 前置微切片）
 - **纯 DeepSeek 两段式定位与可插拔 `DecisionProvider` 极速拍板槽（默认 `SKY_DECISION_PROVIDER=none` 纯 DeepSeek 粗框 + 本地 OCR 吸附 + ≤28px 3× `Crop-and-Zoom` 零第三方税；可选开启 `Gemini Decision 2` / `TypeSafe JEV` 实现 ~123ms 零输出词元一图千题安检验资、巡航百题雷达与双轴 `choice` 概率质心微网格定位）**：已完成（v1.1）
 
 ### 6. 按需人工救急与隐私合规护栏（兜底机制）

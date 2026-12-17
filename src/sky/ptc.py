@@ -310,6 +310,7 @@ class _SafeInterpreter:
         self.env: dict[str, Any] = {"result": None}
         self.ops = 0
         self.actions_executed = 0
+        self.committed_trace: list[str] = []
 
     def _tick(self) -> None:
         self.ops += 1
@@ -501,8 +502,19 @@ class _SafeInterpreter:
             if attr.startswith("_"):
                 raise SecurityError(f"private method call blocked: {attr!r}")
             if isinstance(owner, _DeskProxy):
+                res_call = owner.invoke(attr, args, kwargs)
                 self.actions_executed += 1
-                return owner.invoke(attr, args, kwargs)
+                if len(self.committed_trace) < 16:
+                    arg_hint = ""
+                    if attr == "press" and args:
+                        arg_hint = f"({str(args[0])[:20]})"
+                    elif attr in ("click", "double_click", "right_click", "hover", "move") and len(args) >= 2:
+                        try:
+                            arg_hint = f"({int(round(float(args[0])))},{int(round(float(args[1])))})"
+                        except (TypeError, ValueError):
+                            arg_hint = ""
+                    self.committed_trace.append(f"{attr}{arg_hint}")
+                return res_call
             if isinstance(owner, str) and attr in ("strip", "lower", "upper", "startswith", "endswith", "find", "replace", "split"):
                 return _enforce_value_bounds(getattr(owner, attr)(*args, **kwargs))
             if isinstance(owner, dict) and attr in ("get", "keys", "values", "items"):
@@ -522,6 +534,7 @@ def run_code(desk: Any, code: str, timeout: float = 20.0,
              should_interrupt: Callable[[], bool] | None = None) -> dict:
     """Execute a planner-written snippet inside the zero-exec AST whitelist sandbox."""
     t0 = time.time()
+    interp: _SafeInterpreter | None = None
     try:
         if len(code) > MAX_STR_LEN:
             raise SecurityError("run_code script source exceeds size limit")
@@ -535,6 +548,7 @@ def run_code(desk: Any, code: str, timeout: float = 20.0,
             "ok": True,
             "result": interp.env.get("result"),
             "actions": interp.actions_executed,
+            "committed_actions": list(interp.committed_trace),
             "interrupted": False,
             "error": None,
             "elapsed_s": round(time.time() - t0, 3),
@@ -543,6 +557,8 @@ def run_code(desk: Any, code: str, timeout: float = 20.0,
         return {
             "ok": False,
             "result": None,
+            "actions": interp.actions_executed if interp is not None else 0,
+            "committed_actions": list(interp.committed_trace) if interp is not None else [],
             "interrupted": True,
             "error": f"InterruptedActionError: {exc}",
             "elapsed_s": round(time.time() - t0, 3),
