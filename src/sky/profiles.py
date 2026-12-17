@@ -65,7 +65,7 @@ class Profile:
     args: list[str] = field(default_factory=list)
     start_url: str | None = None
     speed: float = 1.35
-    privacy_mode: str = "full"  # full | hash | none
+    privacy_mode: str = "hash"  # full | hash | none
     allowed_apps: list[str] | None = None
     mode: str = "assist"  # assist | guide | review
 

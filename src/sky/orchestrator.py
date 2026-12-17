@@ -244,7 +244,7 @@ def run_task(
     risk_threshold: float = 0.7,
     should_stop: Callable[[], bool] | None = None,
     plan_batch: int = 3,
-    privacy: str = "full",
+    privacy: str = "hash",
     risk_review: Callable[[dict], bool] | None = None,
     initial_history: list | None = None,
     run_code_timeout: float = 20.0,
@@ -263,7 +263,7 @@ def run_task(
     on_demand_sheet: bool = True,
     checkpoint_conf: float = 0.7,
     multi_frame: int = 1,
-    diff_crop_on_stall: bool = True,
+    diff_crop_on_stall: bool = False,
 ) -> tuple[list, str]:
     """Execute `goal` on `desk` via VSCR Reflex Playbook -> 3-Ring Full-Duplex DeepSeek Loop.
 
