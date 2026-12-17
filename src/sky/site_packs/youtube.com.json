@@ -1,0 +1,16 @@
+{
+  "site": "youtube.com",
+  "version": "2026.12.1",
+  "rules": [
+    "含 # 标签的描述必须走剪贴板粘贴，防止标签联想弹窗遮挡右下角「Next」按钮；屏幕无弹窗时严禁按 Escape（会误关上传对话框）。",
+    "必须显式选择「No, it's not made for kids（非儿童内容）」才能进入后续步骤。",
+    "依次确认 Checks 版权检查完成且 Visibility 选定公开或定时后，再点击「Publish / Schedule」。",
+    "确保 selfDeclaredMadeForKids 与可见性状态与发布计划一致。"
+  ],
+  "guardrails": {
+    "paste_description_via_clipboard": true,
+    "forbid_escape_when_no_popover": true,
+    "require_not_made_for_kids": true,
+    "require_checks_step_before_publish": true
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "site": "tiktok.com",
+  "version": "2026.12.1",
+  "rules": [
+    "等待视频上传进度达到 100% 且版权预检徽标完成后再点击「Post」。",
+    "输入 #hashtag 后从弹出联想列表点选绑定标签，避免纯文本未生效。",
+    "区分 DIRECT_POST 与仅保存草稿（UPLOAD/draft）状态，避免未真正公开发布而误报成功。",
+    "若内容为 AI 生成，按合规开关要求勾选声明并确认封面帧已加载。"
+  ],
+  "guardrails": {
+    "require_copyright_check_done": true,
+    "require_hashtag_popup_select": true,
+    "distinguish_direct_post_vs_draft": true,
+    "require_upload_100": true
+  }
+}

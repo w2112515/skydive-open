@@ -1,0 +1,17 @@
+{
+  "site": "douyin.com",
+  "version": "2026.12.1",
+  "rules": [
+    "version_2 创作者后台在视频传完并出现「重新上传」徽标后才完整挂载表单，严禁未就绪前盲填。",
+    "必须先填写正文再敲 #话题；点选话题联想后按 Escape 并点击空白处关闭 mention-wrapper 浮层，避免遮挡下方「自主声明」与「发布」。",
+    "封面区左侧 + 为 AI 参考图诱饵框（误传会无限转圈），必须上传至右侧主拖拽区。",
+    "主帖正文禁止出现硬广引流与外链，承接信息留在评论区或私信。"
+  ],
+  "guardrails": {
+    "require_reupload_badge_before_form": true,
+    "fill_caption_before_hashtags": true,
+    "close_mention_popover_with_escape_and_blur": true,
+    "avoid_left_ai_cover_decoy": true,
+    "use_right_main_cover_dropzone": true
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "site": "kuaishou.com",
+  "version": "2026.12.1",
+  "rules": [
+    "等待视频上传完成与封面抽帧就绪后再填写作品描述与话题标签。",
+    "点击主「发布」按钮后，必须识别并点击二次确认弹窗中的「确认发布」，否则作品仅停留在未发布态。",
+    "控制话题数量并避免违禁词或外链水印，发布后在「作品管理」核验审核中或已发布状态。"
+  ],
+  "guardrails": {
+    "require_confirm_publish_modal": true,
+    "confirm_button_text": "确认发布",
+    "require_cover_ready": true
+  }
+}

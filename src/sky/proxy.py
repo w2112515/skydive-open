@@ -8,16 +8,77 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
 import ipaddress
+import math
 import os
 import socket
 import struct
 import threading
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
+from .credentials import (
+    _BENIGN_EXACT_SUBRESOURCE_HOSTS,
+    _BENIGN_INFRA_ROOTS,
+    _BENIGN_PKI_VENDOR_ROOTS,
+    domain_matches_allowlist,
+    is_benign_subresource_domain,
+    is_lookalike_phishing_domain,
+    normalize_domain_entry,
+)
+from .mailbox import registrable_root_domain
+
 MAX_OBSERVED_DOMAINS = 512
+MAX_BLOCKED_REQUESTS = 256
+
+_PLATFORM_COMPANION_BY_ROOT: dict[str, frozenset[str]] = {
+    "bilibili.com": frozenset({"hdslb.com", "bilivideo.com", "biliapi.net"}),
+    "douyin.com": frozenset({"douyinpic.com", "douyinstatic.com", "douyinvod.com", "pstatp.com", "snssdk.com"}),
+    "xiaohongshu.com": frozenset({"xhscdn.net", "xiaohongshu.net"}),
+    "tiktok.com": frozenset({"tiktokv.com", "tiktokcdn-us.com", "tiktokcdn.com"}),
+    "youtube.com": frozenset({"ytimg.com", "ggpht.com", "youtube-nocookie.com"}),
+    "channels.weixin.qq.com": frozenset({"wx.qq.com", "qpic.cn", "gtimg.cn", "weixin.qq.com"}),
+    "qq.com": frozenset({"wx.qq.com", "qpic.cn", "gtimg.cn", "weixin.qq.com"}),
+    "reddit.com": frozenset({"redditstatic.com", "redditmedia.com", "redd.it"}),
+}
+
+
+def _is_companion_domain_for_allowlist(host_root: str, allowed: list[str]) -> bool:
+    for entry in allowed:
+        base_root = registrable_root_domain(entry)
+        if base_root and host_root in _PLATFORM_COMPANION_BY_ROOT.get(base_root, ()):
+            return True
+        norm_entry = normalize_domain_entry(entry)
+        if norm_entry and host_root in _PLATFORM_COMPANION_BY_ROOT.get(norm_entry, ()):
+            return True
+    return False
+
+
+def _is_metadata_or_internal_ip(host: str) -> tuple[bool, bool]:
+    """Return `(is_link_local_metadata, is_private_or_loopback)` for literal host/IP."""
+    clean = (host or "").strip().strip("[]").split("%", 1)[0].lower()
+    if not clean:
+        return False, False
+    if clean in ("localhost", "localhost.localdomain") or clean.endswith(".internal"):
+        return False, True
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False, False
+    return bool(addr.is_link_local), bool(
+        not addr.is_global or addr.is_private or addr.is_loopback or addr.is_reserved or addr.is_multicast or addr.is_unspecified
+    )
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    n = len(text)
+    counts = Counter(text)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
 def _parse_upstream(url: str) -> tuple[str, str, int, str | None, str | None]:
@@ -130,6 +191,8 @@ class LocalProxyBridge:
         unix_socket_path: str | Path | None = None,
         connect_timeout: float = 15.0,
         idle_timeout: float = 90.0,
+        allowed_domains: list[str] | set[str] | None = None,
+        block_high_entropy_exfil: bool = True,
     ):
         self.scheme, self.up_host, self.up_port, self._user, self._pw = _parse_upstream(upstream)
         self._auth_header: bytes | None = None
@@ -140,6 +203,7 @@ class LocalProxyBridge:
         self.unix_socket_path = Path(unix_socket_path) if unix_socket_path else None
         self.connect_timeout = connect_timeout
         self.idle_timeout = idle_timeout
+        self.block_high_entropy_exfil = bool(block_high_entropy_exfil)
         self.port: int = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -149,10 +213,103 @@ class LocalProxyBridge:
         self._active_writers: set[asyncio.StreamWriter] = set()
         self._startup_err: BaseException | None = None
         self._telemetry_lock = threading.Lock()
+        self._allowed_domains: list[str] = []
+        self._blocked_requests: list[dict[str, Any]] = []
         self.observed_domains: set[str] = set()
         self._recent_domains: list[str] = []
         self.bytes_transferred: int = 0
-        self.stats = {"accepted": 0, "active": 0, "errors": 0, "bytes_transferred": 0}
+        self.stats = {"accepted": 0, "active": 0, "errors": 0, "blocked": 0, "bytes_transferred": 0}
+        self.set_allowed_domains(allowed_domains)
+
+    def set_allowed_domains(self, domains: list[str] | set[str] | None) -> None:
+        """Update the dynamic per-task destination domain allowlist (empty/None disables allowlist gating)."""
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in (domains or []):
+            nd = normalize_domain_entry(str(raw))
+            if nd and nd not in seen:
+                seen.add(nd)
+                clean.append(nd)
+        with self._telemetry_lock:
+            self._allowed_domains = clean
+
+    def get_blocked_requests(self) -> list[dict[str, Any]]:
+        """Thread-safe snapshot of requests blocked by domain allowlist or high-entropy exfil rules."""
+        with self._telemetry_lock:
+            return [dict(r) for r in self._blocked_requests]
+
+    def _record_blocked(self, *, host: str, port: int, method: str, reason: str, target: str = "") -> None:
+        rec = {
+            "ts": round(time.time(), 3),
+            "host": host,
+            "port": int(port),
+            "method": method,
+            "reason": reason,
+            "target": target[:256],
+        }
+        with self._telemetry_lock:
+            self._blocked_requests.append(rec)
+            if len(self._blocked_requests) > MAX_BLOCKED_REQUESTS:
+                del self._blocked_requests[:-MAX_BLOCKED_REQUESTS]
+            self.stats["blocked"] = int(self.stats.get("blocked", 0)) + 1
+
+    def _check_security_policy(
+        self, method: str, dest_host: str, first_line: bytes
+    ) -> tuple[bool, str, str]:
+        """Validate destination host against `allowed_domains` / benign infra and inspect path/query exfil."""
+        with self._telemetry_lock:
+            allowed = list(self._allowed_domains)
+
+        norm_host = normalize_domain_entry(dest_host)
+        parts = first_line.decode("latin1", "ignore").strip().split()
+        target = parts[1] if len(parts) >= 2 else ""
+
+        is_meta, is_priv = _is_metadata_or_internal_ip(norm_host)
+        if is_meta and os.environ.get("SKY_PROXY_ALLOW_LOCALHOST") != "1":
+            return False, "metadata_ssrf_blocked", target
+
+        if allowed:
+            if not norm_host:
+                return False, "empty_destination_host", target
+            if is_priv and os.environ.get("SKY_PROXY_ALLOW_LOCALHOST") != "1":
+                return False, "internal_host_blocked", target
+            if is_lookalike_phishing_domain(norm_host, allowed):
+                return False, "lookalike_phishing_domain", target
+            if not domain_matches_allowlist(norm_host, allowed):
+                root = registrable_root_domain(norm_host)
+                benign = (
+                    is_benign_subresource_domain(norm_host, allowed)
+                    or norm_host in _BENIGN_EXACT_SUBRESOURCE_HOSTS
+                    or root in _BENIGN_INFRA_ROOTS
+                    or (
+                        root in _BENIGN_PKI_VENDOR_ROOTS
+                        and norm_host.startswith(("ocsp.", "ocsp2.", "crl.", "crl3.", "crl4."))
+                    )
+                    or _is_companion_domain_for_allowlist(root, allowed)
+                )
+                if not benign:
+                    return False, "domain_not_in_allowlist", target
+
+        if self.block_high_entropy_exfil and method != "CONNECT" and target:
+            is_primary = bool(allowed) and bool(norm_host) and domain_matches_allowlist(norm_host, allowed)
+            if not is_primary:
+                parsed = urlparse(target)
+                query = parsed.query or ""
+                path = parsed.path or ""
+                if (len(query) > 180 and _shannon_entropy(query) > 4.55) or (
+                    len(path) > 140 and _shannon_entropy(path) > 4.45
+                ):
+                    return False, "high_entropy_exfil", target
+                # Also catch high-entropy secret chunks hidden alongside low-entropy padding or hex encoding
+                combined = f"{path}?{query}"
+                for chunk in combined.replace("/", "&").split("&"):
+                    val = chunk.split("=", 1)[-1]
+                    if (len(val) >= 128 and _shannon_entropy(val) > 4.5) or (
+                        len(val) >= 128 and all(c in "0123456789abcdefABCDEF" for c in val) and _shannon_entropy(val) >= 3.6
+                    ):
+                        return False, "high_entropy_exfil", target
+
+        return True, "", target
 
     def _record_domain(self, host: str) -> None:
         norm = (host or "").strip().strip("[]").lower().rstrip(".")
@@ -304,7 +461,7 @@ class LocalProxyBridge:
 
     @classmethod
     def _extract_target_host_port(cls, first_line: bytes, headers_raw: bytes) -> tuple[str, str, int]:
-        parts = first_line.decode("latin1", "ignore").strip().split(" ")
+        parts = first_line.decode("latin1", "ignore").strip().split()
         if len(parts) < 2:
             raise ValueError("malformed HTTP request line")
         method = parts[0].upper()
@@ -312,15 +469,25 @@ class LocalProxyBridge:
         if method == "CONNECT":
             h, p = cls._split_host_port(target, 443)
             return method, h, p
+
+        host_headers: list[str] = []
+        for ln in headers_raw.decode("latin1", "ignore").split("\r\n")[1:]:
+            if ln.lower().startswith("host:"):
+                host_headers.append(ln.split(":", 1)[1].strip())
+        if len(host_headers) > 1:
+            raise ValueError("multiple Host headers rejected")
+
         parsed = urlparse(target)
         if parsed.hostname:
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            if host_headers:
+                hdr_h, _ = cls._split_host_port(host_headers[0], int(port))
+                if normalize_domain_entry(hdr_h) != normalize_domain_entry(parsed.hostname):
+                    raise ValueError("conflicting URI and Host header")
             return method, parsed.hostname, int(port)
-        for ln in headers_raw.decode("latin1", "ignore").split("\r\n")[1:]:
-            if ln.lower().startswith("host:"):
-                hv = ln.split(":", 1)[1].strip()
-                h, p = cls._split_host_port(hv, 80)
-                return method, h, p
+        if host_headers:
+            h, p = cls._split_host_port(host_headers[0], 80)
+            return method, h, p
         raise ValueError("unable to determine destination host")
 
     async def _handle_client(self, c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
@@ -342,6 +509,24 @@ class LocalProxyBridge:
             head, leftover = raw.split(b"\r\n\r\n", 1)
             lines = head.split(b"\r\n")
             method, dest_host, dest_port = self._extract_target_host_port(lines[0], head)
+            allowed_ok, block_reason, req_target = self._check_security_policy(method, dest_host, lines[0])
+            if not allowed_ok:
+                self._record_blocked(
+                    host=dest_host,
+                    port=dest_port,
+                    method=method,
+                    reason=block_reason,
+                    target=req_target,
+                )
+                c_writer.write(
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 21\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"Blocked by proxy gate"
+                )
+                await c_writer.drain()
+                return
             self._record_domain(dest_host)
 
             if self.scheme in ("socks5", "socks5h"):

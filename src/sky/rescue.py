@@ -200,6 +200,7 @@ class RescueCoordinator:
                 sess.resolution_event.set()
             return {
                 "task_id": sess.task_id,
+                "tenant_id": sess.tenant_id,
                 "profile": sess.profile_name,
                 "reason": sess.reason,
                 "status": sess.status,

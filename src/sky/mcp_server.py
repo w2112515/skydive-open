@@ -25,7 +25,20 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import requests
 
 from .campaign import plan_and_enqueue_campaign
+from .checkin import scan_profile_cookie_expiry
+from .commander import (
+    CampaignFlowExecutor,
+    CommanderBackend,
+    LegionMandate,
+    LegionToolbelt,
+    rehearse_sales_playbook,
+    score_buying_intent,
+    validate_campaign_dag,
+)
 from .mailbox import validate_public_mailbox_host
+from .media_router import DirectPlatformPublisher, pinned_public_stream_get
+
+_ORIG_MCP_REQUESTS_GET = requests.get
 from .profiles import Profile, ProfileStore
 from .rescue import normalize_public_base_url
 from .scheduler import SkyServiceEngine
@@ -57,7 +70,14 @@ def _stream_public_media_url(source_url: str, *, max_bytes: int = 150 * 1024 * 1
             raise ValueError(f"invalid `source_url`: {cur_url!r}")
         port = pu.port or (443 if pu.scheme.lower() == "https" else 80)
         validate_public_mailbox_host(pu.hostname, port=port)
-        resp = requests.get(cur_url, stream=True, timeout=30.0, allow_redirects=False)
+        if (
+            requests.get is _ORIG_MCP_REQUESTS_GET
+            and os.environ.get("SKY_ALLOW_PRIVATE_MAILBOX_HOSTS") != "1"
+            and not any(os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"))
+        ):
+            resp = pinned_public_stream_get(cur_url, timeout=30.0)
+        else:
+            resp = requests.get(cur_url, stream=True, timeout=30.0, allow_redirects=False)
         if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
             nxt = urljoin(cur_url, resp.headers["Location"])
             resp.close()
@@ -421,6 +441,96 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "sky_commander_run",
+        "description": (
+            "Run the built-in pluggable Digital Legion Commander Harness (`native_deepseek` / `acp_stdio` / "
+            "`claude_cli`), validate/execute a `CampaignFlowDAG` (auto-splitting global official API vs domestic "
+            "zero-retention browser delivery), rehearse sales DM playbooks, allocate `4:1` regional proxies, or "
+            "configure/inspect tenant quotas and credits."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "execute_dag",
+                        "validate_dag",
+                        "rehearse_playbook",
+                        "allocate_proxy_4to1",
+                        "register_proxy",
+                        "configure_quotas",
+                        "get_quotas",
+                        "run_commander",
+                    ],
+                    "default": "execute_dag",
+                },
+                "dag": {"type": "object"},
+                "goal": {"type": "string"},
+                "driver": {"type": "string", "enum": ["native_deepseek", "acp_stdio", "claude_cli"], "default": "native_deepseek"},
+                "brand_md": {"type": "string"},
+                "playbook": {"type": "object"},
+                "promo_allowed": {"type": "boolean", "default": True},
+                "site": {"type": "string"},
+                "profile": {"type": "string"},
+                "proxy_id": {"type": "string"},
+                "proxy_url": {"type": "string"},
+                "region_pool": {"type": "string", "enum": ["CN", "GLOBAL"]},
+                "egress_ip": {"type": "string"},
+                "media_accounts_quota": {"type": "integer"},
+                "proxy_ips_quota": {"type": "integer"},
+                "credits_balance": {"type": "integer"},
+                "auto_rewrite_same_platform_scale": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "sky_leads_manage",
+        "description": (
+            "Score buying intent (0..100), upsert, or perform exact <3ms CJK/English bigram search across "
+            "the tenant's lean `leads` ledger (pushes `lead_captured` webhook when score >= 85)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["search", "upsert", "score_intent"], "default": "search"},
+                "query": {"type": "string"},
+                "site": {"type": "string"},
+                "min_score": {"type": "integer", "default": 0},
+                "stage": {"type": "string"},
+                "limit": {"type": "integer", "default": 50},
+                "post": {"type": "object"},
+                "lead": {"type": "object"},
+                "target_keywords": {"type": "array", "items": {"type": "string"}},
+                "negative_terms": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "sky_checkin_manage",
+        "description": (
+            "Scan dual-engine Chromium/Camoufox Cookie + empirical session TTLs, group accounts needing login "
+            "by physical `device_label` into `/checkin/<batch_token>`, or drive on-demand QR activation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create_batches", "inspect", "start_next", "refresh_qr", "complete", "scan_cookies"],
+                    "default": "create_batches",
+                },
+                "batch_token": {"type": "string"},
+                "profile": {"type": "string"},
+                "site": {"type": "string"},
+                "accounts": {"type": "array", "items": {"type": "object"}},
+                "ttl_seconds": {"type": "number"},
+                "success": {"type": "boolean", "default": True},
+                "note": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -775,6 +885,211 @@ class SkyMcpDispatcher:
                 allowed_domains=list(args["allowed_domains"]) if isinstance(args.get("allowed_domains"), list) else None,
             )
             return {"ok": True, "credential": saved_c}
+
+        if name == "sky_commander_run":
+            act = str(args.get("action") or "execute_dag").lower()
+            if act == "get_quotas":
+                return {"ok": True, "quotas": self.store.get_tenant_quotas(tenant_id)}
+            if act == "configure_quotas":
+                q = self.store.configure_tenant_quotas(
+                    tenant_id,
+                    media_accounts_quota=args.get("media_accounts_quota"),
+                    proxy_ips_quota=args.get("proxy_ips_quota"),
+                    credits_balance=args.get("credits_balance"),
+                )
+                return {"ok": True, "quotas": q}
+            if act == "register_proxy":
+                reg = self.store.register_tenant_proxy(
+                    tenant_id,
+                    str(args["proxy_id"]),
+                    str(args["proxy_url"]),
+                    region_pool=str(args.get("region_pool") or "GLOBAL"),
+                    egress_ip=str(args.get("egress_ip") or ""),
+                    max_accounts=int(args.get("max_accounts") or 4),
+                )
+                return {"ok": True, "proxy": reg}
+            if act == "allocate_proxy_4to1":
+                alloc = self.store.allocate_proxy_4to1(
+                    tenant_id,
+                    str(args["profile"]),
+                    str(args.get("site") or ""),
+                    region_pool=args.get("region_pool"),
+                )
+                return {"ok": True, "allocation": alloc}
+            if act == "rehearse_playbook":
+                ctx_mem = self.engine.memory_store.hydrate_context(tenant_id, site=str(args.get("site") or ""))
+                bmd = str(args.get("brand_md") or ctx_mem.get("persona_md") or "")
+                res_reh = rehearse_sales_playbook(
+                    bmd,
+                    dict(args.get("playbook") or {}),
+                    promo_allowed=bool(args.get("promo_allowed", True)),
+                    brand_terms=list(args.get("brand_terms") or []),
+                    site=str(args.get("site") or ""),
+                )
+                return {"ok": True, "rehearsal": res_reh}
+            if act == "validate_dag":
+                dag_v = validate_campaign_dag(
+                    dict(args.get("dag") or {}),
+                    auto_rewrite_same_platform_scale=bool(args.get("auto_rewrite_same_platform_scale", False)),
+                )
+                return {"ok": True, "dag_id": dag_v["dag_id"], "topo_order": dag_v["_topo_order"], "policy_rewrites": dag_v["_policy_rewrites"]}
+            if act == "execute_dag":
+                dag_obj = dict(args.get("dag") or {})
+                dag_obj["tenant_id"] = tenant_id
+                direct_pub = DirectPlatformPublisher(
+                    token_resolver=lambda t_id, st_nm, acc_id: (
+                        self.engine.credential_vault.resolve_secret(
+                            t_id,
+                            str(acc_id or f"{st_nm}_oauth"),
+                            "oauth_token",
+                            current_site=st_nm,
+                        )[0]
+                    )
+                )
+
+                def _route_target(tgt: dict[str, Any]) -> dict[str, Any]:
+                    ch = str(tgt.get("channel") or "browser_canary_wave")
+                    site_t = str(tgt.get("site") or tgt.get("platform") or dag_obj.get("site") or "")
+                    prof_t = str(tgt.get("profile") or "")
+                    m_url = str(tgt.get("media_url") or "")
+                    if ch == "official_api_direct" and m_url and tgt.get("execute_api_direct"):
+                        return direct_pub.publish(
+                            tenant_id=tenant_id,
+                            site=site_t,
+                            media_url=m_url,
+                            account_id=str(tgt.get("credential_ref") or prof_t),
+                            title=str(tgt.get("title") or ""),
+                            caption=str(tgt.get("caption") or ""),
+                        )
+                    if prof_t and tgt.get("goal"):
+                        t_params_row = dict(tgt.get("params") or {})
+                        if m_url:
+                            t_params_row["media_url"] = m_url
+                        tid_enq = self.store.enqueue(
+                            str(tgt["goal"]),
+                            prof_t,
+                            site=site_t,
+                            tenant_id=tenant_id,
+                            task_params=t_params_row or None,
+                        )
+                        return {"ok": True, "channel": ch, "task_id": tid_enq}
+                    return {"ok": True, "channel": ch, "profile": prof_t, "planned": True}
+
+                exec_res = CampaignFlowExecutor(
+                    publish_router=_route_target,
+                    auto_rewrite_same_platform_scale=bool(args.get("auto_rewrite_same_platform_scale", False)),
+                ).execute(dag_obj)
+                return exec_res
+            if act == "run_commander":
+                goal_txt = str(args.get("goal") or "").strip()
+                if not goal_txt:
+                    raise ValueError("`goal` is required for action='run_commander'")
+                ctx_mem = self.engine.memory_store.hydrate_context(tenant_id, site=str(args.get("site") or ""))
+                toolbelt = LegionToolbelt(
+                    brand_md=str(args.get("brand_md") or ctx_mem.get("persona_md") or ""),
+                    mandate=LegionMandate(tenant_id=tenant_id),
+                )
+                drv = str(args.get("driver") or "native_deepseek")
+                cmd_be = CommanderBackend(
+                    driver=drv,
+                    toolbelt=toolbelt,
+                    self_hosted=bool(self.allow_local_paths and args.get("self_hosted", False)),
+                )
+                return cmd_be.run(goal_txt)
+            raise ValueError(f"unsupported sky_commander_run action: {act!r}")
+
+        if name == "sky_leads_manage":
+            act = str(args.get("action") or "search").lower()
+            if act == "score_intent":
+                res_s = score_buying_intent(
+                    dict(args.get("post") or {}),
+                    target_keywords=args.get("target_keywords"),
+                    negative_terms=args.get("negative_terms"),
+                )
+                return {"ok": True, "intent": res_s}
+            if act == "upsert":
+                ld = dict(args.get("lead") or args)
+                hook = self.engine.memory_store.get_webhook_url(tenant_id)
+                saved_l = self.store.upsert_lead(
+                    tenant_id=tenant_id,
+                    site=str(ld.get("site") or args.get("site") or "generic"),
+                    source_url=str(ld.get("source_url") or ""),
+                    target_key=str(ld.get("target_key") or ""),
+                    author_handle=str(ld.get("author_handle") or ""),
+                    title=str(ld.get("title") or ""),
+                    snippet=str(ld.get("snippet") or ""),
+                    intent_score=int(ld.get("intent_score") or 0),
+                    promo_allowed=bool(ld.get("promo_allowed", False)),
+                    stage=str(ld.get("stage") or "new"),
+                    actor_origin=str(ld.get("actor_origin") or "AGENT"),
+                    assigned_profile=str(ld.get("assigned_profile") or ""),
+                    custom_fields=ld.get("custom_fields") if isinstance(ld.get("custom_fields"), dict) else None,
+                    webhook_url=hook,
+                )
+                return {"ok": True, "lead": saved_l}
+            rows = self.store.search_leads(
+                tenant_id,
+                query=str(args.get("query") or ""),
+                site=str(args.get("site") or ""),
+                min_score=int(args.get("min_score") or 0),
+                stage=str(args.get("stage") or ""),
+                limit=int(args.get("limit") or 50),
+            )
+            return {"ok": True, "count": len(rows), "leads": rows}
+
+        if name == "sky_checkin_manage":
+            act = str(args.get("action") or "create_batches").lower()
+            if act == "scan_cookies":
+                pname = str(args["profile"])
+                prof = self.profile_store.load(pname, tenant_id=tenant_id)
+                bdir = self.profile_store.browser_data_dir(pname, tenant_id=tenant_id)
+                roster_rows = [r for r in self.store.list_roster(tenant_id=tenant_id) if r["profile"] == pname]
+                last_ver = roster_rows[0].get("last_login_verified_at") if roster_rows else None
+                info = scan_profile_cookie_expiry(
+                    bdir,
+                    browser_engine=prof.browser_engine,
+                    site=str(args.get("site") or (roster_rows[0].get("site") if roster_rows else "") or ""),
+                    last_login_verified_at=last_ver,
+                )
+                return {"ok": True, "profile": pname, "cookie_status": info}
+            if act == "create_batches":
+                accs = list(args.get("accounts") or [])
+                if not accs:
+                    accs = [
+                        {
+                            "profile_name": r["profile"],
+                            "site": r.get("site") or "",
+                            "device_label": r.get("device_label") or "unassigned",
+                            "reason": r.get("stage") or "needs_checkin",
+                        }
+                        for r in self.store.list_roster(tenant_id=tenant_id)
+                        if r.get("stage") in ("needs_checkin", "logged_out", "needs_rescue")
+                    ]
+                batches = self.engine.checkin.create_batches_by_device(
+                    tenant_id=tenant_id,
+                    accounts=accs,
+                    ttl_seconds=args.get("ttl_seconds"),
+                )
+                return {"ok": True, "batches": batches}
+            btok = str(args.get("batch_token") or "").strip()
+            if not btok:
+                raise ValueError("`batch_token` is required")
+            info = self.engine.checkin.inspect_batch(btok)
+            if info is None or str(info.get("tenant_id") or "") != tenant_id:
+                raise PermissionError("Checkin batch not found")
+            if act == "inspect":
+                return {"ok": True, "batch": info}
+            if act == "start_next":
+                return self.engine.checkin.start_next_account(btok)
+            if act == "refresh_qr":
+                return self.engine.checkin.refresh_active_qr(btok)
+            if act == "complete":
+                return self.engine.checkin.complete_current(
+                    btok,
+                    success=bool(args.get("success", True)),
+                    note=str(args.get("note") or ""),
+                )
+            raise ValueError(f"unsupported sky_checkin_manage action: {act!r}")
 
         raise KeyError(f"Unknown MCP tool: {name!r}")
 

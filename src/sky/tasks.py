@@ -10,6 +10,7 @@ Upgrades over v0:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import mimetypes
@@ -21,8 +22,11 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlparse
+
+from .media_router import DuplicateSamePlatformVideoError, normalize_site_domain
+from .notify import notify
 
 try:
     from zoneinfo import ZoneInfo
@@ -35,6 +39,9 @@ CREATE TABLE IF NOT EXISTS tenants (
   name TEXT NOT NULL,
   api_key_hash TEXT NOT NULL UNIQUE,
   last_claimed_at REAL NOT NULL DEFAULT 0,
+  media_accounts_quota INTEGER NOT NULL DEFAULT 20,
+  proxy_ips_quota INTEGER NOT NULL DEFAULT 5,
+  credits_balance INTEGER NOT NULL DEFAULT 10000,
   created_at TEXT NOT NULL
 );
 
@@ -100,10 +107,29 @@ CREATE TABLE IF NOT EXISTS account_roster (
   proxy_group TEXT NOT NULL DEFAULT 'direct',
   os_fingerprint TEXT NOT NULL DEFAULT 'macos',
   viewport_bucket TEXT NOT NULL DEFAULT '1366x768',
-  stage TEXT NOT NULL DEFAULT 'provisioned',       -- provisioned | initializing | active | paused | needs_rescue
+  stage TEXT NOT NULL DEFAULT 'provisioned',       -- provisioned | initializing | active | paused | needs_rescue | needs_checkin
   notes TEXT NOT NULL DEFAULT '',
+  trust_score REAL NOT NULL DEFAULT 15.0,
+  device_label TEXT NOT NULL DEFAULT '',
+  cookie_expires_at REAL,
+  last_login_verified_at REAL,
+  assigned_proxy_id TEXT NOT NULL DEFAULT '',
+  region_pool TEXT NOT NULL DEFAULT 'GLOBAL',
+  voice_card_json TEXT NOT NULL DEFAULT '{}',
+  publisher_mode TEXT NOT NULL DEFAULT 'auto',
   updated_at TEXT NOT NULL,
   PRIMARY KEY(tenant_id, profile)
+);
+
+CREATE TABLE IF NOT EXISTS tenant_proxies (
+  proxy_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  proxy_url TEXT NOT NULL,
+  egress_ip TEXT NOT NULL DEFAULT '',
+  region_pool TEXT NOT NULL DEFAULT 'GLOBAL',
+  max_accounts INTEGER NOT NULL DEFAULT 4,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(tenant_id, proxy_id)
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -230,6 +256,9 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   ds_out_tok INTEGER NOT NULL DEFAULT 0,
   jev_calls INTEGER NOT NULL DEFAULT 0,
   decision_in_tok INTEGER NOT NULL DEFAULT 0,
+  action_code TEXT NOT NULL DEFAULT 'browser_task',
+  credits_delta INTEGER NOT NULL DEFAULT 0,
+  meta_json TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -286,8 +315,35 @@ CREATE TABLE IF NOT EXISTS interaction_ledger (
   target_key TEXT NOT NULL DEFAULT '',
   target_url TEXT NOT NULL DEFAULT '',
   reply_text TEXT NOT NULL DEFAULT '',
+  post_group_id TEXT NOT NULL DEFAULT '',
+  parent_id INTEGER,
+  delay_s INTEGER NOT NULL DEFAULT 0,
+  live_status TEXT NOT NULL DEFAULT 'submitted',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  media_sha256 TEXT NOT NULL DEFAULT '',
   created_ts REAL NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leads (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  site TEXT NOT NULL,
+  source_url TEXT NOT NULL DEFAULT '',
+  target_key TEXT NOT NULL DEFAULT '',
+  author_handle TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  snippet TEXT NOT NULL DEFAULT '',
+  intent_score INTEGER NOT NULL DEFAULT 0,
+  promo_allowed INTEGER NOT NULL DEFAULT 0,
+  stage TEXT NOT NULL DEFAULT 'new',
+  actor_origin TEXT NOT NULL DEFAULT 'AGENT',
+  assigned_profile TEXT NOT NULL DEFAULT '',
+  custom_fields_json TEXT NOT NULL DEFAULT '{}',
+  created_ts REAL NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tenant_id, site, target_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status_site ON tasks(status, site, id);
@@ -301,7 +357,60 @@ CREATE INDEX IF NOT EXISTS idx_usage_tenant ON usage_ledger(tenant_id, created_a
 CREATE INDEX IF NOT EXISTS idx_artifacts_task ON task_artifacts(tenant_id, task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_interactions_target ON interaction_ledger(tenant_id, site, target_key, created_ts);
 CREATE INDEX IF NOT EXISTS idx_interactions_profile ON interaction_ledger(tenant_id, profile, site, created_ts);
+CREATE INDEX IF NOT EXISTS idx_interactions_media ON interaction_ledger(tenant_id, site, media_sha256);
+CREATE INDEX IF NOT EXISTS idx_leads_score ON leads(tenant_id, intent_score DESC, created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_site_stage ON leads(tenant_id, site, stage, created_ts DESC);
 """
+
+CREDIT_RATES: dict[str, int] = {
+    "copy_generate": 5,
+    "image_gen_std": 38,
+    "image_gen_pro": 600,
+    "video_gen_std": 70,
+    "video_gen_pro": 900,
+    "web_or_trend_search": 33,
+    "dm_or_comment_reply": 20,
+    "bot_rehearsal": 500,
+}
+
+_CN_SITE_ROOTS = (
+    "xiaohongshu.com",
+    "douyin.com",
+    "channels.weixin.qq.com",
+    "bilibili.com",
+    "kuaishou.com",
+    "weibo.com",
+    "zhihu.com",
+)
+
+_VOICE_SENTENCE_LENS = ("short_punchy", "mixed_cadence", "long_explanatory", "conversational_fragmented")
+_VOICE_PUNCT_STYLES = ("minimal_period", "exclamation_warm", "ellipsis_thoughtful", "comma_flowing")
+_VOICE_OPENING_HABITS = ("direct_hook", "empathy_mirror", "contrarian_question", "field_note")
+_VOICE_EMOJI_DENSITIES = ("none", "sparse_1", "moderate_2_3", "structured_bullets")
+_VOICE_TONE_ARCHETYPES = ("pragmatic_peer", "curious_builder", "candid_reviewer", "calm_specialist")
+
+
+def infer_region_pool(site: str) -> str:
+    """Infer physical proxy region pool (`CN` vs `GLOBAL`) from target platform domain."""
+    norm = normalize_site_domain(site)
+    if not norm:
+        return "GLOBAL"
+    for root in _CN_SITE_ROOTS:
+        if norm == root or norm.endswith("." + root):
+            return "CN"
+    return "GLOBAL"
+
+
+def generate_orthogonal_voice_card(tenant_id: str, profile: str) -> dict[str, Any]:
+    """Deterministically derive an orthogonal 5-axis copywriting voice card per `(tenant_id, profile)`."""
+    digest = hashlib.sha256(f"{tenant_id or 'default'}:{profile}".encode("utf-8")).digest()
+    return {
+        "sentence_len": _VOICE_SENTENCE_LENS[digest[0] % len(_VOICE_SENTENCE_LENS)],
+        "punctuation_style": _VOICE_PUNCT_STYLES[digest[1] % len(_VOICE_PUNCT_STYLES)],
+        "opening_habit": _VOICE_OPENING_HABITS[digest[2] % len(_VOICE_OPENING_HABITS)],
+        "emoji_density": _VOICE_EMOJI_DENSITIES[digest[3] % len(_VOICE_EMOJI_DENSITIES)],
+        "tone_archetype": _VOICE_TONE_ARCHETYPES[digest[4] % len(_VOICE_TONE_ARCHETYPES)],
+    }
 
 _INITIALIZED_DBS: set[tuple[str, int]] = set()
 _INIT_LOCK = threading.Lock()
@@ -387,69 +496,167 @@ def canonical_interaction_target_key(site: str, raw_url_or_text: str) -> str:
 
 class TaskStore:
     def __init__(self, path: str | Path):
-        p = Path(path).resolve()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        self.path = str(p)
+        raw_path = str(path)
+        self._is_memory = raw_path == ":memory:" or raw_path.startswith("file::memory:")
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA busy_timeout=10000")
+        self._read_local = threading.local()
+        self._read_conns: list[sqlite3.Connection] = []
+        self._read_conns_lock = threading.Lock()
+        self._closed = False
 
-        inode = p.stat().st_ino if p.exists() else 0
-        sig = (self.path, inode)
-        if sig not in _INITIALIZED_DBS:
-            with _INIT_LOCK:
-                if sig not in _INITIALIZED_DBS:
+        if self._is_memory:
+            self.path = raw_path
+            self.conn = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("PRAGMA busy_timeout=10000")
+            self._migrate_schema()
+        else:
+            p = Path(path).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self.path = str(p)
+            self.conn = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("PRAGMA busy_timeout=10000")
+
+            inode = p.stat().st_ino if p.exists() else 0
+            sig = (self.path, inode)
+            needs_migration = sig not in _INITIALIZED_DBS
+            if not needs_migration:
+                try:
+                    has_leads = self.conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='leads'"
+                    ).fetchone()[0]
+                    if not has_leads:
+                        needs_migration = True
+                except sqlite3.Error:
+                    needs_migration = True
+            if needs_migration:
+                with _INIT_LOCK:
                     self._migrate_schema()
                     _INITIALIZED_DBS.add((self.path, p.stat().st_ino if p.exists() else 0))
 
+    def _ro_conn(self) -> sqlite3.Connection:
+        """Return a thread-local read-only WAL connection (`PRAGMA query_only=ON`), or `self.conn` for `:memory:`."""
+        if self._closed:
+            raise RuntimeError("TaskStore is closed")
+        if self._is_memory:
+            return self.conn
+        c = getattr(self._read_local, "conn", None)
+        if c is not None:
+            return c
+        c = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA busy_timeout=10000")
+        c.execute("PRAGMA query_only=ON")
+        self._read_local.conn = c
+        with self._read_conns_lock:
+            self._read_conns.append(c)
+        return c
+
+    @contextlib.contextmanager
+    def _read_ctx(self) -> Iterator[sqlite3.Connection]:
+        if self._is_memory:
+            with self._lock:
+                yield self.conn
+        else:
+            yield self._ro_conn()
+
+    @staticmethod
+    def _add_missing_columns(conn: sqlite3.Connection, table: str, specs: list[tuple[str, str]]) -> None:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for col_name, col_def in specs:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
     def _migrate_schema(self) -> None:
         with self._lock:
-            # Ensure legacy `tasks` table gets new columns BEFORE creating composite indexes on them!
+            # Ensure legacy tables get new columns BEFORE creating composite indexes on them!
             existing_tables = {
                 r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
+            if "tenants" in existing_tables:
+                self._add_missing_columns(
+                    self.conn,
+                    "tenants",
+                    [
+                        ("media_accounts_quota", "INTEGER NOT NULL DEFAULT 20"),
+                        ("proxy_ips_quota", "INTEGER NOT NULL DEFAULT 5"),
+                        ("credits_balance", "INTEGER NOT NULL DEFAULT 10000"),
+                    ],
+                )
             if "tasks" in existing_tables:
-                cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tasks)")}
-                migrations = [
-                    ("site", "TEXT NOT NULL DEFAULT ''"),
-                    ("tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
-                    ("result_schema", "TEXT"),
-                    ("result_json", "TEXT"),
-                    ("mission_id", "INTEGER"),
-                    ("campaign_id", "INTEGER"),
-                    ("role", "TEXT NOT NULL DEFAULT 'single'"),
-                    ("intent_key", "TEXT"),
-                    ("params_json", "TEXT"),
-                    ("not_before_ts", "REAL NOT NULL DEFAULT 0"),
-                ]
-                for col_name, col_def in migrations:
-                    if col_name not in cols:
-                        self.conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
+                self._add_missing_columns(
+                    self.conn,
+                    "tasks",
+                    [
+                        ("site", "TEXT NOT NULL DEFAULT ''"),
+                        ("tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+                        ("result_schema", "TEXT"),
+                        ("result_json", "TEXT"),
+                        ("mission_id", "INTEGER"),
+                        ("campaign_id", "INTEGER"),
+                        ("role", "TEXT NOT NULL DEFAULT 'single'"),
+                        ("intent_key", "TEXT"),
+                        ("params_json", "TEXT"),
+                        ("not_before_ts", "REAL NOT NULL DEFAULT 0"),
+                    ],
+                )
+            if "account_roster" in existing_tables:
+                self._add_missing_columns(
+                    self.conn,
+                    "account_roster",
+                    [
+                        ("trust_score", "REAL NOT NULL DEFAULT 15.0"),
+                        ("device_label", "TEXT NOT NULL DEFAULT ''"),
+                        ("cookie_expires_at", "REAL"),
+                        ("last_login_verified_at", "REAL"),
+                        ("assigned_proxy_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("region_pool", "TEXT NOT NULL DEFAULT 'GLOBAL'"),
+                        ("voice_card_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("publisher_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+                    ],
+                )
             if "events" in existing_tables:
-                ecols = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
-                if "tenant_id" not in ecols:
-                    self.conn.execute("ALTER TABLE events ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+                self._add_missing_columns(
+                    self.conn, "events", [("tenant_id", "TEXT NOT NULL DEFAULT 'default'")]
+                )
             if "missions" in existing_tables:
-                mcols = {r[1] for r in self.conn.execute("PRAGMA table_info(missions)")}
-                if "watch_signals_json" not in mcols:
-                    self.conn.execute("ALTER TABLE missions ADD COLUMN watch_signals_json TEXT")
-                if "signal_threshold" not in mcols:
-                    self.conn.execute(
-                        "ALTER TABLE missions ADD COLUMN signal_threshold REAL NOT NULL DEFAULT 0.65"
-                    )
-                if "idle_streak" not in mcols:
-                    self.conn.execute(
-                        "ALTER TABLE missions ADD COLUMN idle_streak INTEGER NOT NULL DEFAULT 0"
-                    )
+                self._add_missing_columns(
+                    self.conn,
+                    "missions",
+                    [
+                        ("watch_signals_json", "TEXT"),
+                        ("signal_threshold", "REAL NOT NULL DEFAULT 0.65"),
+                        ("idle_streak", "INTEGER NOT NULL DEFAULT 0"),
+                    ],
+                )
             if "usage_ledger" in existing_tables:
-                ucols = {r[1] for r in self.conn.execute("PRAGMA table_info(usage_ledger)")}
-                if "decision_in_tok" not in ucols:
-                    self.conn.execute(
-                        "ALTER TABLE usage_ledger ADD COLUMN decision_in_tok INTEGER NOT NULL DEFAULT 0"
-                    )
+                self._add_missing_columns(
+                    self.conn,
+                    "usage_ledger",
+                    [
+                        ("decision_in_tok", "INTEGER NOT NULL DEFAULT 0"),
+                        ("action_code", "TEXT NOT NULL DEFAULT 'browser_task'"),
+                        ("credits_delta", "INTEGER NOT NULL DEFAULT 0"),
+                        ("meta_json", "TEXT"),
+                    ],
+                )
+            if "interaction_ledger" in existing_tables:
+                self._add_missing_columns(
+                    self.conn,
+                    "interaction_ledger",
+                    [
+                        ("post_group_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("parent_id", "INTEGER"),
+                        ("delay_s", "INTEGER NOT NULL DEFAULT 0"),
+                        ("live_status", "TEXT NOT NULL DEFAULT 'submitted'"),
+                        ("metrics_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("media_sha256", "TEXT NOT NULL DEFAULT ''"),
+                    ],
+                )
             if "visual_playbooks" in existing_tables:
                 vp_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(visual_playbooks)")}
                 if "tenant_id" not in vp_cols or "viewport_bucket" not in vp_cols or "semantic_sop" not in vp_cols:
@@ -863,13 +1070,13 @@ class TaskStore:
 
     # -- reads (tenant-scoped when `tenant_id` is passed) -------------------
     def get(self, task_id: int, *, tenant_id: str | None = None) -> dict | None:
-        with self._lock:
+        with self._read_ctx() as rc:
             if tenant_id is not None:
-                row = self.conn.execute(
+                row = rc.execute(
                     "SELECT * FROM tasks WHERE id=? AND tenant_id=?", (int(task_id), tenant_id)
                 ).fetchone()
             else:
-                row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+                row = rc.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
             if not row:
                 return None
             d = dict(row)
@@ -881,7 +1088,7 @@ class TaskStore:
             return d
 
     def list(self, status: str | None = None, *, tenant_id: str | None = None, limit: int = 200) -> list[dict]:
-        with self._lock:
+        with self._read_ctx() as rc:
             clauses = []
             args: list[Any] = []
             if status:
@@ -891,7 +1098,7 @@ class TaskStore:
                 clauses.append("t.tenant_id=?")
                 args.append(tenant_id)
             where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-            rows = self.conn.execute(
+            rows = rc.execute(
                 "SELECT t.*, (SELECT COUNT(*) FROM steps s WHERE s.task_id=t.id) AS steps_count "
                 f"FROM tasks t{where} ORDER BY t.id DESC LIMIT ?",
                 [*args, int(limit)],
@@ -901,6 +1108,9 @@ class TaskStore:
             if tenant_id is None:
                 items.reverse()
             return items
+
+    def list_tasks(self, status: str | None = None, *, tenant_id: str | None = None, limit: int = 200) -> list[dict]:
+        return self.list(status=status, tenant_id=tenant_id, limit=limit)
 
     def count(self, status: str, *, tenant_id: str | None = None) -> int:
         with self._lock:
@@ -1154,23 +1364,23 @@ class TaskStore:
             return self._hydrate_mission_row(row)
 
     def get_mission(self, mission_id: int, *, tenant_id: str | None = None) -> dict | None:
-        with self._lock:
+        with self._read_ctx() as rc:
             if tenant_id is not None:
-                row = self.conn.execute(
+                row = rc.execute(
                     "SELECT * FROM missions WHERE id=? AND tenant_id=?", (int(mission_id), tenant_id)
                 ).fetchone()
             else:
-                row = self.conn.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
+                row = rc.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
             return self._hydrate_mission_row(row)
 
     def list_missions(self, *, tenant_id: str | None = None) -> list[dict]:
-        with self._lock:
+        with self._read_ctx() as rc:
             if tenant_id is not None:
-                rows = self.conn.execute(
+                rows = rc.execute(
                     "SELECT * FROM missions WHERE tenant_id=? ORDER BY id DESC", (tenant_id,)
                 ).fetchall()
             else:
-                rows = self.conn.execute("SELECT * FROM missions ORDER BY id DESC").fetchall()
+                rows = rc.execute("SELECT * FROM missions ORDER BY id DESC").fetchall()
             return [m for m in (self._hydrate_mission_row(r) for r in rows) if m is not None]
 
     def _scaled_mission_intervals(self, m_row: Any, *, idle_streak: int) -> tuple[int, int]:
@@ -1257,6 +1467,11 @@ class TaskStore:
                     "AND status IN ('queued','running','waiting_rescue')",
                     (tid, prof),
                 ).fetchone()[0]
+                roster_row = self.conn.execute(
+                    "SELECT stage FROM account_roster WHERE tenant_id=? AND profile=?",
+                    (tid, prof),
+                ).fetchone()
+                needs_checkin = bool(roster_row and str(roster_row["stage"] or "") == "needs_checkin")
                 cur_streak = int(m["idle_streak"] or 0) if "idle_streak" in m.keys() else 0
                 eff_min, eff_max = self._scaled_mission_intervals(m, idle_streak=cur_streak)
                 nxt = self._compute_next_wake(
@@ -1264,10 +1479,8 @@ class TaskStore:
                     int(m["active_hour_start"]), int(m["active_hour_end"]), m["timezone_id"],
                 )
                 now = _now()
-                if inflight == 0:
+                if inflight == 0 and not needs_checkin:
                     goal = m["goal"]
-                    if m["cursor_summary"]:
-                        goal = f"{goal} [Last pulse cursor: {m['cursor_summary'][:180]}]"
                     cur = self.conn.execute(
                         "INSERT INTO tasks(tenant_id, goal, profile, planner, status, site, mission_id, created_at, updated_at) "
                         "VALUES (?,?,?,'auto','queued',?,?,?,?)",
@@ -1398,16 +1611,16 @@ class TaskStore:
     ) -> dict[str, Any] | None:
         norm_site = (site or "generic").strip().lower()
         vb = (viewport_bucket or "").strip().lower()
-        with self._lock:
+        with self._read_ctx() as rc:
             if vb and vb != "any":
-                row = self.conn.execute(
+                row = rc.execute(
                     "SELECT playbook_json, version, runs, hits, fallbacks FROM visual_playbooks "
                     "WHERE tenant_id=? AND site=? AND intent_sig=? AND viewport_bucket IN (?, 'any') "
                     "ORDER BY (viewport_bucket = ?) DESC, hits DESC, updated_at DESC LIMIT 1",
                     (tenant_id, norm_site, intent_sig, vb, vb),
                 ).fetchone()
             else:
-                row = self.conn.execute(
+                row = rc.execute(
                     "SELECT playbook_json, version, runs, hits, fallbacks FROM visual_playbooks "
                     "WHERE tenant_id=? AND site=? AND intent_sig=? "
                     "ORDER BY (viewport_bucket = 'any') DESC, hits DESC, updated_at DESC LIMIT 1",
@@ -1738,23 +1951,26 @@ class TaskStore:
             self.conn.commit()
 
     def get_campaign(self, campaign_id: int, *, tenant_id: str | None = None) -> dict[str, Any] | None:
-        with self._lock:
+        with self._read_ctx() as rc:
             if tenant_id is not None:
-                row = self.conn.execute(
+                row = rc.execute(
                     "SELECT * FROM campaigns WHERE id=? AND tenant_id=?", (int(campaign_id), tenant_id)
                 ).fetchone()
             else:
-                row = self.conn.execute("SELECT * FROM campaigns WHERE id=?", (int(campaign_id),)).fetchone()
+                row = rc.execute("SELECT * FROM campaigns WHERE id=?", (int(campaign_id),)).fetchone()
             if not row:
                 return None
-            return self._attach_campaign_counts(dict(row))
+            return self._attach_campaign_counts(dict(row), conn=rc)
 
-    def _attach_campaign_counts(self, camp: dict[str, Any]) -> dict[str, Any]:
+    def _attach_campaign_counts(
+        self, camp: dict[str, Any], *, conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any]:
         cid = int(camp["id"])
         raw_hook = camp.pop("webhook_url", None)
         camp["webhook_configured"] = bool(raw_hook)
         counts: dict[str, int] = {}
-        for st, cnt in self.conn.execute(
+        c_conn = conn if conn is not None else self._ro_conn()
+        for st, cnt in c_conn.execute(
             "SELECT status, COUNT(*) FROM tasks WHERE campaign_id=? GROUP BY status", (cid,)
         ).fetchall():
             counts[str(st)] = int(cnt)
@@ -1778,22 +1994,22 @@ class TaskStore:
         return camp
 
     def list_campaigns(self, *, tenant_id: str = "default", limit: int = 20) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self.conn.execute(
+        with self._read_ctx() as rc:
+            rows = rc.execute(
                 "SELECT * FROM campaigns WHERE tenant_id=? ORDER BY id DESC LIMIT ?",
                 (tenant_id, int(limit)),
             ).fetchall()
-            return [self._attach_campaign_counts(dict(r)) for r in rows]
+            return [self._attach_campaign_counts(dict(r), conn=rc) for r in rows]
 
     def list_campaign_tasks(self, campaign_id: int, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._read_ctx() as rc:
             if tenant_id is not None:
-                rows = self.conn.execute(
+                rows = rc.execute(
                     "SELECT * FROM tasks WHERE campaign_id=? AND tenant_id=? ORDER BY id ASC",
                     (int(campaign_id), tenant_id),
                 ).fetchall()
             else:
-                rows = self.conn.execute(
+                rows = rc.execute(
                     "SELECT * FROM tasks WHERE campaign_id=? ORDER BY id ASC",
                     (int(campaign_id),),
                 ).fetchall()
@@ -1843,12 +2059,41 @@ class TaskStore:
         viewport_bucket: str = "1366x768",
         stage: str = "provisioned",
         notes: str = "",
+        trust_score: float | None = None,
+        device_label: str | None = None,
+        cookie_expires_at: float | None = None,
+        last_login_verified_at: float | None = None,
+        assigned_proxy_id: str | None = None,
+        region_pool: str | None = None,
+        voice_card: dict[str, Any] | str | None = None,
+        publisher_mode: str | None = None,
     ) -> None:
+        tid = (tenant_id or "default").strip()
+        norm_site = (site or "").strip().lower()
+        eff_region = (
+            region_pool.strip().upper()
+            if region_pool is not None and region_pool.strip()
+            else (infer_region_pool(norm_site) if norm_site else "GLOBAL")
+        )
+        if isinstance(voice_card, dict):
+            vc_str = json.dumps(voice_card, ensure_ascii=False)
+        elif isinstance(voice_card, str) and voice_card.strip():
+            vc_str = voice_card.strip()
+        else:
+            vc_str = None
+        init_vc = vc_str if vc_str is not None else json.dumps(generate_orthogonal_voice_card(tid, profile), ensure_ascii=False)
+        init_trust = 15.0 if trust_score is None else float(trust_score)
+        init_dev = (device_label or "").strip()
+        init_px = (assigned_proxy_id or "").strip()
+        init_pub = (publisher_mode or "auto").strip()
+        has_region_explicit = 1 if (region_pool is not None and region_pool.strip()) else 0
         with self._lock:
             self.conn.execute(
                 "INSERT INTO account_roster(tenant_id, profile, site, handle, mailbox_ref, proxy_group, "
-                "os_fingerprint, viewport_bucket, stage, notes, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "os_fingerprint, viewport_bucket, stage, notes, trust_score, device_label, "
+                "cookie_expires_at, last_login_verified_at, assigned_proxy_id, region_pool, "
+                "voice_card_json, publisher_mode, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(tenant_id, profile) DO UPDATE SET "
                 "site=CASE WHEN excluded.site!='' THEN excluded.site ELSE account_roster.site END, "
                 "handle=CASE WHEN excluded.handle!='' THEN excluded.handle ELSE account_roster.handle END, "
@@ -1858,10 +2103,22 @@ class TaskStore:
                 "viewport_bucket=excluded.viewport_bucket, "
                 "stage=excluded.stage, "
                 "notes=CASE WHEN excluded.notes!='' THEN excluded.notes ELSE account_roster.notes END, "
+                "trust_score=CASE WHEN ? IS NOT NULL THEN excluded.trust_score ELSE account_roster.trust_score END, "
+                "device_label=CASE WHEN ? IS NOT NULL THEN excluded.device_label ELSE account_roster.device_label END, "
+                "cookie_expires_at=CASE WHEN ? IS NOT NULL THEN excluded.cookie_expires_at ELSE account_roster.cookie_expires_at END, "
+                "last_login_verified_at=CASE WHEN ? IS NOT NULL THEN excluded.last_login_verified_at ELSE account_roster.last_login_verified_at END, "
+                "assigned_proxy_id=CASE WHEN ? IS NOT NULL THEN excluded.assigned_proxy_id ELSE account_roster.assigned_proxy_id END, "
+                "region_pool=CASE WHEN ? = 1 THEN excluded.region_pool ELSE account_roster.region_pool END, "
+                "voice_card_json=CASE WHEN ? IS NOT NULL THEN excluded.voice_card_json ELSE account_roster.voice_card_json END, "
+                "publisher_mode=CASE WHEN ? IS NOT NULL THEN excluded.publisher_mode ELSE account_roster.publisher_mode END, "
                 "updated_at=excluded.updated_at",
                 (
-                    tenant_id, profile, site, handle, mailbox_ref, proxy_group,
-                    os_fingerprint, viewport_bucket, stage, notes, _now(),
+                    tid, profile, norm_site, handle, mailbox_ref, proxy_group,
+                    os_fingerprint, viewport_bucket, stage, notes,
+                    init_trust, init_dev, cookie_expires_at, last_login_verified_at,
+                    init_px, eff_region, init_vc, init_pub, _now(),
+                    trust_score, device_label, cookie_expires_at, last_login_verified_at,
+                    assigned_proxy_id, has_region_explicit, vc_str, publisher_mode,
                 ),
             )
             self.conn.commit()
@@ -1875,12 +2132,20 @@ class TaskStore:
             self.conn.commit()
 
     def list_roster(self, *, tenant_id: str = "default") -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self.conn.execute(
+        with self._read_ctx() as rc:
+            rows = rc.execute(
                 "SELECT * FROM account_roster WHERE tenant_id=? ORDER BY profile ASC",
                 (tenant_id,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["voice_card"] = json.loads(d.get("voice_card_json") or "{}")
+                except (TypeError, ValueError):
+                    d["voice_card"] = {}
+                out.append(d)
+            return out
 
     # -- policy events / attention / sources (indexed range queries) --------
     def add_event(self, type_: str, detail: str | None = None, *, tenant_id: str = "default") -> int:
@@ -1893,14 +2158,14 @@ class TaskStore:
             return int(cur.lastrowid)
 
     def list_events(self, limit: int = 100, *, tenant_id: str | None = None) -> list[dict]:
-        with self._lock:
+        with self._read_ctx() as rc:
             if tenant_id is not None:
-                rows = self.conn.execute(
+                rows = rc.execute(
                     "SELECT * FROM events WHERE tenant_id=? ORDER BY id DESC LIMIT ?",
                     (tenant_id, limit),
                 ).fetchall()
             else:
-                rows = self.conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                rows = rc.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
 
     def count_tasks_day(self, *, profile: str | None = None, site: str | None = None,
@@ -2211,8 +2476,14 @@ class TaskStore:
         target_url: str = "",
         reply_text: str = "",
         task_id: int | None = None,
+        post_group_id: str = "",
+        parent_id: int | None = None,
+        delay_s: int = 0,
+        live_status: str = "submitted",
+        metrics: dict[str, Any] | None = None,
+        media_sha256: str = "",
     ) -> int:
-        norm_site = (site or "generic").strip().lower()
+        norm_site = normalize_site_domain(site) or (site or "generic").strip().lower()
         t_url = (target_url or "").strip()[:500]
         eff_key = (
             canonical_interaction_target_key(norm_site, target_key)
@@ -2222,11 +2493,14 @@ class TaskStore:
         r_txt = (reply_text or "").strip()[:1000]
         now_s = _now()
         now_ts = time.time()
+        m_json = json.dumps(metrics or {}, ensure_ascii=False)
+        sha = (media_sha256 or "").strip().lower()
         with self._lock:
             cur = self.conn.execute(
                 "INSERT INTO interaction_ledger(tenant_id, profile, site, task_id, action_kind, "
-                "target_key, target_url, reply_text, created_ts, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "target_key, target_url, reply_text, post_group_id, parent_id, delay_s, "
+                "live_status, metrics_json, media_sha256, created_ts, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     tenant_id or "default",
                     profile,
@@ -2236,12 +2510,152 @@ class TaskStore:
                     eff_key,
                     t_url,
                     r_txt,
+                    str(post_group_id or "").strip(),
+                    int(parent_id) if parent_id is not None else None,
+                    max(0, int(delay_s or 0)),
+                    str(live_status or "submitted").strip(),
+                    m_json,
+                    sha,
                     now_ts,
                     now_s,
                 ),
             )
             self.conn.commit()
             return int(cur.lastrowid)
+
+    def update_interaction_verification(
+        self,
+        interaction_id: int,
+        *,
+        live_status: str,
+        metrics: dict[str, Any] | None = None,
+        target_url: str | None = None,
+        tenant_id: str | None = None,
+    ) -> bool:
+        """Update post/comment live verification status (`submitted | published | under_review | removed | verified_live`)."""
+        with self._lock:
+            q = "SELECT id, metrics_json, target_url FROM interaction_ledger WHERE id=?"
+            args: list[Any] = [int(interaction_id)]
+            if tenant_id is not None:
+                q += " AND tenant_id=?"
+                args.append(tenant_id)
+            row = self.conn.execute(q, args).fetchone()
+            if not row:
+                return False
+            merged_metrics: dict[str, Any] = {}
+            try:
+                merged_metrics = json.loads(row["metrics_json"] or "{}")
+                if not isinstance(merged_metrics, dict):
+                    merged_metrics = {}
+            except (TypeError, ValueError):
+                merged_metrics = {}
+            if metrics:
+                merged_metrics.update(metrics)
+            new_url = (target_url or "").strip()[:500] if target_url is not None else row["target_url"]
+            self.conn.execute(
+                "UPDATE interaction_ledger SET live_status=?, metrics_json=?, target_url=? WHERE id=?",
+                (str(live_status).strip(), json.dumps(merged_metrics, ensure_ascii=False), new_url, int(interaction_id)),
+            )
+            self.conn.commit()
+            return True
+
+    def check_same_platform_video_used(
+        self,
+        tenant_id: str,
+        site: str,
+        media_sha256: str,
+        *,
+        exclude_profile: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Prevent duplicate raw-video reuse across accounts on the same platform (`1 original video : 1 account`)."""
+        sha = (media_sha256 or "").strip().lower()
+        if not sha:
+            return None
+        norm_site = normalize_site_domain(site) or (site or "generic").strip().lower()
+        with self._read_ctx() as rc:
+            if exclude_profile:
+                row = rc.execute(
+                    "SELECT * FROM interaction_ledger "
+                    "WHERE tenant_id=? AND site=? AND media_sha256=? AND profile!=? "
+                    "AND live_status NOT IN ('cancelled', 'failed') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (tenant_id or "default", norm_site, sha, exclude_profile),
+                ).fetchone()
+            else:
+                row = rc.execute(
+                    "SELECT * FROM interaction_ledger "
+                    "WHERE tenant_id=? AND site=? AND media_sha256=? "
+                    "AND live_status NOT IN ('cancelled', 'failed') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (tenant_id or "default", norm_site, sha),
+                ).fetchone()
+        return dict(row) if row else None
+
+    def reserve_same_platform_video(
+        self,
+        tenant_id: str,
+        site: str,
+        media_sha256: str,
+        profile: str,
+        *,
+        task_id: int | None = None,
+    ) -> int:
+        """Atomically claim `media_sha256` on `(tenant_id, norm_site)` for `profile`, preventing concurrent TOCTOU."""
+        sha = (media_sha256 or "").strip().lower()
+        if not sha:
+            raise ValueError("media_sha256 must not be empty")
+        tid = (tenant_id or "default").strip()
+        norm_site = normalize_site_domain(site) or (site or "generic").strip().lower()
+        now_s = _now()
+        now_ts = time.time()
+        with self._lock:
+            existing = self.conn.execute(
+                "SELECT id, profile FROM interaction_ledger "
+                "WHERE tenant_id=? AND site=? AND media_sha256=? AND profile!=? "
+                "AND live_status NOT IN ('cancelled', 'failed') "
+                "ORDER BY id DESC LIMIT 1",
+                (tid, norm_site, sha, profile),
+            ).fetchone()
+            if existing:
+                raise DuplicateSamePlatformVideoError(
+                    f"duplicate_same_platform_video: sha256={sha[:12]} already claimed on {norm_site!r} by {existing['profile']!r}"
+                )
+            cur = self.conn.execute(
+                "INSERT INTO interaction_ledger(tenant_id, profile, site, task_id, action_kind, "
+                "target_key, target_url, reply_text, post_group_id, parent_id, delay_s, "
+                "live_status, metrics_json, media_sha256, created_ts, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    tid,
+                    profile,
+                    norm_site,
+                    int(task_id) if task_id is not None else None,
+                    "post",
+                    f"media:{sha[:16]}",
+                    "",
+                    "",
+                    "",
+                    None,
+                    0,
+                    "reserved",
+                    "{}",
+                    sha,
+                    now_ts,
+                    now_s,
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def finalize_media_reservation(self, interaction_id: int | None, live_status: str = "submitted") -> None:
+        if interaction_id is None:
+            return
+        with self._lock:
+            self.conn.execute(
+                "UPDATE interaction_ledger SET live_status=? WHERE id=?",
+                (str(live_status or "submitted").strip(), int(interaction_id)),
+            )
+            self.conn.commit()
 
     def check_target_claimed(
         self,
@@ -2263,9 +2677,9 @@ class TaskStore:
         if not eff_key:
             return None
         cutoff = time.time() - max(0.0, float(within_seconds))
-        with self._lock:
+        with self._read_ctx() as rc:
             if fleet_dedup or not profile:
-                row = self.conn.execute(
+                row = rc.execute(
                     "SELECT * FROM interaction_ledger "
                     "WHERE tenant_id=? AND site=? AND target_key=? AND created_ts>=? "
                     "AND action_kind IN ('reply', 'post') "
@@ -2273,7 +2687,7 @@ class TaskStore:
                     (tenant_id or "default", norm_site, eff_key, cutoff),
                 ).fetchone()
             else:
-                row = self.conn.execute(
+                row = rc.execute(
                     "SELECT * FROM interaction_ledger "
                     "WHERE tenant_id=? AND site=? AND profile=? AND target_key=? AND created_ts>=? "
                     "AND action_kind IN ('reply', 'post') "
@@ -2304,10 +2718,557 @@ class TaskStore:
             f"SELECT * FROM interaction_ledger WHERE {' AND '.join(clauses)} "
             "ORDER BY id DESC LIMIT ?"
         )
-        with self._lock:
-            rows = self.conn.execute(sql, args).fetchall()
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
         return [dict(r) for r in reversed(rows)]
+
+    # -- v1.4 Commercial Quotas, Credits Ledger, 4:1 Region-Locked Proxies & Leads --
+    def _ensure_tenant_row_locked(self, tenant_id: str) -> str:
+        tid = (tenant_id or "default").strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", tid):
+            raise ValueError(f"invalid tenant_id: {tenant_id!r}")
+        now = _now()
+        kh = hash_api_key(f"implicit:{tid}:{secrets.token_hex(8)}")
+        self.conn.execute(
+            "INSERT OR IGNORE INTO tenants(id, name, api_key_hash, last_claimed_at, "
+            "media_accounts_quota, proxy_ips_quota, credits_balance, created_at) "
+            "VALUES (?,?,?,0,20,5,10000,?)",
+            (tid, tid, kh, now),
+        )
+        return tid
+
+    def get_tenant_quotas(self, tenant_id: str = "default") -> dict[str, Any]:
+        tid = (tenant_id or "default").strip()
+        with self._read_ctx() as rc:
+            row = rc.execute(
+                "SELECT id, media_accounts_quota, proxy_ips_quota, credits_balance FROM tenants WHERE id=?",
+                (tid,),
+            ).fetchone()
+            acct_used = int(
+                rc.execute("SELECT COUNT(*) FROM account_roster WHERE tenant_id=?", (tid,)).fetchone()[0]
+            )
+            px_used = int(
+                rc.execute("SELECT COUNT(*) FROM tenant_proxies WHERE tenant_id=?", (tid,)).fetchone()[0]
+            )
+        if not row:
+            return {
+                "tenant_id": tid,
+                "media_accounts_quota": 20,
+                "proxy_ips_quota": 5,
+                "credits_balance": 10000,
+                "media_accounts_used": acct_used,
+                "proxy_ips_used": px_used,
+            }
+        return {
+            "tenant_id": str(row["id"]),
+            "media_accounts_quota": int(row["media_accounts_quota"]),
+            "proxy_ips_quota": int(row["proxy_ips_quota"]),
+            "credits_balance": int(row["credits_balance"]),
+            "media_accounts_used": acct_used,
+            "proxy_ips_used": px_used,
+        }
+
+    def configure_tenant_quotas(
+        self,
+        tenant_id: str,
+        *,
+        media_accounts_quota: int | None = None,
+        proxy_ips_quota: int | None = None,
+        credits_balance: int | None = None,
+        credits_delta: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            tid = self._ensure_tenant_row_locked(tenant_id)
+            row = self.conn.execute(
+                "SELECT media_accounts_quota, proxy_ips_quota, credits_balance FROM tenants WHERE id=?",
+                (tid,),
+            ).fetchone()
+            new_acct_q = int(row["media_accounts_quota"]) if media_accounts_quota is None else max(0, int(media_accounts_quota))
+            new_px_q = int(row["proxy_ips_quota"]) if proxy_ips_quota is None else max(0, int(proxy_ips_quota))
+            new_bal = int(row["credits_balance"]) if credits_balance is None else max(0, int(credits_balance))
+            if credits_delta is not None:
+                new_bal = max(0, new_bal + int(credits_delta))
+            self.conn.execute(
+                "UPDATE tenants SET media_accounts_quota=?, proxy_ips_quota=?, credits_balance=? WHERE id=?",
+                (new_acct_q, new_px_q, new_bal, tid),
+            )
+            self.conn.commit()
+        return self.get_tenant_quotas(tid)
+
+    def charge_credits(
+        self,
+        tenant_id: str,
+        action_code: str,
+        points: int | None = None,
+        *,
+        task_id: int | None = None,
+        profile: str = "",
+        meta: dict[str, Any] | None = None,
+        byok: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically deduct credits from `tenants.credits_balance` and append an audit row to `usage_ledger`."""
+        code = (action_code or "").strip()
+        if not code:
+            raise ValueError("action_code must not be empty")
+        if byok:
+            cost = 0
+        elif points is not None:
+            cost = max(0, int(points))
+        else:
+            if code not in CREDIT_RATES:
+                raise ValueError(f"unknown action_code {code!r} without explicit points")
+            cost = int(CREDIT_RATES[code])
+
+        meta_str = json.dumps(meta, ensure_ascii=False) if meta is not None else None
+        now = _now()
+        with self._lock:
+            tid = self._ensure_tenant_row_locked(tenant_id)
+            if cost > 0:
+                cur = self.conn.execute(
+                    "UPDATE tenants SET credits_balance = credits_balance - ? "
+                    "WHERE id = ? AND credits_balance >= ?",
+                    (cost, tid, cost),
+                )
+                if cur.rowcount == 0:
+                    self.conn.rollback()
+                    raise PermissionError("insufficient_credits")
+            bal_row = self.conn.execute(
+                "SELECT credits_balance FROM tenants WHERE id=?", (tid,)
+            ).fetchone()
+            new_balance = int(bal_row["credits_balance"]) if bal_row else 0
+            l_cur = self.conn.execute(
+                "INSERT INTO usage_ledger(tenant_id, task_id, profile, action_code, credits_delta, meta_json, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (tid, int(task_id) if task_id is not None else None, profile, code, -cost, meta_str, now),
+            )
+            self.conn.commit()
+            ledger_id = int(l_cur.lastrowid)
+        return {
+            "ok": True,
+            "tenant_id": tid,
+            "action_code": code,
+            "charged_points": cost,
+            "credits_delta": -cost,
+            "byok": bool(byok),
+            "credits_balance": new_balance,
+            "ledger_id": ledger_id,
+        }
+
+    def register_tenant_proxy(
+        self,
+        tenant_id: str,
+        proxy_id: str,
+        proxy_url: str,
+        *,
+        region_pool: str | None = None,
+        egress_ip: str = "",
+        max_accounts: int = 4,
+    ) -> dict[str, Any]:
+        pid = (proxy_id or "").strip()
+        purl = (proxy_url or "").strip()
+        if not pid or not purl:
+            raise ValueError("proxy_id and proxy_url must not be empty")
+        pool = (region_pool or "GLOBAL").strip().upper()
+        if pool not in ("CN", "GLOBAL"):
+            raise ValueError(f"invalid region_pool {region_pool!r}: expected 'CN' or 'GLOBAL'")
+        cap = max(1, int(max_accounts))
+        now = _now()
+        with self._lock:
+            tid = self._ensure_tenant_row_locked(tenant_id)
+            q_row = self.conn.execute(
+                "SELECT proxy_ips_quota FROM tenants WHERE id=?", (tid,)
+            ).fetchone()
+            px_quota = int(q_row["proxy_ips_quota"]) if q_row else 5
+            exists = self.conn.execute(
+                "SELECT 1 FROM tenant_proxies WHERE tenant_id=? AND proxy_id=?", (tid, pid)
+            ).fetchone()
+            if not exists:
+                cnt = int(
+                    self.conn.execute(
+                        "SELECT COUNT(*) FROM tenant_proxies WHERE tenant_id=?", (tid,)
+                    ).fetchone()[0]
+                )
+                if cnt >= px_quota:
+                    raise PermissionError("proxy_ips_quota_exceeded")
+            self.conn.execute(
+                "INSERT INTO tenant_proxies(proxy_id, tenant_id, proxy_url, egress_ip, region_pool, max_accounts, created_at) "
+                "VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(tenant_id, proxy_id) DO UPDATE SET "
+                "proxy_url=excluded.proxy_url, "
+                "egress_ip=CASE WHEN excluded.egress_ip!='' THEN excluded.egress_ip ELSE tenant_proxies.egress_ip END, "
+                "region_pool=excluded.region_pool, "
+                "max_accounts=excluded.max_accounts",
+                (pid, tid, purl, (egress_ip or "").strip(), pool, cap, now),
+            )
+            self.conn.commit()
+        return {
+            "proxy_id": pid,
+            "tenant_id": tid,
+            "proxy_url": purl,
+            "egress_ip": (egress_ip or "").strip(),
+            "region_pool": pool,
+            "max_accounts": cap,
+        }
+
+    def list_tenant_proxies(
+        self, tenant_id: str, *, region_pool: str | None = None
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        with self._read_ctx() as rc:
+            if region_pool:
+                rows = rc.execute(
+                    "SELECT * FROM tenant_proxies WHERE tenant_id=? AND region_pool=? "
+                    "ORDER BY created_at ASC, proxy_id ASC",
+                    (tid, region_pool.strip().upper()),
+                ).fetchall()
+            else:
+                rows = rc.execute(
+                    "SELECT * FROM tenant_proxies WHERE tenant_id=? "
+                    "ORDER BY created_at ASC, proxy_id ASC",
+                    (tid,),
+                ).fetchall()
+            roster_rows = rc.execute(
+                "SELECT profile, site, assigned_proxy_id FROM account_roster "
+                "WHERE tenant_id=? AND assigned_proxy_id!=''",
+                (tid,),
+            ).fetchall()
+        by_px: dict[str, list[dict[str, str]]] = {}
+        for rr in roster_rows:
+            by_px.setdefault(str(rr["assigned_proxy_id"]), []).append(
+                {"profile": str(rr["profile"]), "site": str(rr["site"] or "")}
+            )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            assigned = by_px.get(str(d["proxy_id"]), [])
+            d["assigned_accounts"] = [a["profile"] for a in assigned]
+            d["assigned_sites"] = sorted({a["site"] for a in assigned if a["site"]})
+            d["assigned_count"] = len(assigned)
+            out.append(d)
+        return out
+
+    @staticmethod
+    def generate_orthogonal_voice_card(tenant_id: str, profile: str) -> dict[str, Any]:
+        return generate_orthogonal_voice_card(tenant_id, profile)
+
+    def allocate_proxy_4to1(
+        self,
+        tenant_id: str,
+        profile: str,
+        site: str,
+        *,
+        region_pool: str | None = None,
+    ) -> dict[str, Any]:
+        """Allocate a region-isolated proxy (CN vs GLOBAL) prioritizing cross-platform 4:1 orthogonal binding."""
+        norm_site = normalize_site_domain(site) or (site or "").strip().lower()
+        inferred_pool = infer_region_pool(norm_site)
+        _known_global_sites = (
+            "reddit.com", "x.com", "twitter.com", "tiktok.com", "linkedin.com",
+            "youtube.com", "instagram.com", "facebook.com", "threads.net", "linux.do",
+        )
+        if region_pool is not None and region_pool.strip():
+            target_pool = region_pool.strip().upper()
+            if target_pool not in ("CN", "GLOBAL"):
+                raise ValueError(f"invalid region_pool {region_pool!r}")
+            if norm_site and inferred_pool == "CN" and target_pool != "CN":
+                raise PermissionError(f"region_pool_mismatch: CN site {norm_site!r} cannot bind {target_pool} proxy")
+            if norm_site and target_pool == "CN" and any(
+                norm_site == g or norm_site.endswith("." + g)
+                for g in _known_global_sites
+            ):
+                raise PermissionError(f"region_pool_mismatch: GLOBAL site {norm_site!r} cannot bind CN proxy")
+        else:
+            target_pool = inferred_pool
+
+        with self._lock:
+            tid = self._ensure_tenant_row_locked(tenant_id)
+            q_row = self.conn.execute(
+                "SELECT media_accounts_quota, proxy_ips_quota FROM tenants WHERE id=?", (tid,)
+            ).fetchone()
+            acct_quota = int(q_row["media_accounts_quota"]) if q_row else 20
+            px_quota = int(q_row["proxy_ips_quota"]) if q_row else 5
+
+            existing_acct = self.conn.execute(
+                "SELECT * FROM account_roster WHERE tenant_id=? AND profile=?", (tid, profile)
+            ).fetchone()
+            if existing_acct is None:
+                acct_cnt = int(
+                    self.conn.execute(
+                        "SELECT COUNT(*) FROM account_roster WHERE tenant_id=?", (tid,)
+                    ).fetchone()[0]
+                )
+                if acct_cnt >= acct_quota:
+                    raise PermissionError("media_accounts_quota_exceeded")
+
+            total_px_cnt = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM tenant_proxies WHERE tenant_id=?", (tid,)
+                ).fetchone()[0]
+            )
+            if total_px_cnt > px_quota:
+                raise PermissionError("proxy_ips_quota_exceeded")
+
+            pool_proxies = self.conn.execute(
+                "SELECT * FROM tenant_proxies WHERE tenant_id=? AND region_pool=? "
+                "ORDER BY created_at ASC, proxy_id ASC",
+                (tid, target_pool),
+            ).fetchall()
+            if not pool_proxies:
+                raise PermissionError(f"no_available_proxy_in_region:{target_pool}")
+
+            roster_rows = self.conn.execute(
+                "SELECT profile, site, assigned_proxy_id FROM account_roster "
+                "WHERE tenant_id=? AND assigned_proxy_id!='' AND profile!=?",
+                (tid, profile),
+            ).fetchall()
+            by_px: dict[str, list[tuple[str, str]]] = {}
+            for rr in roster_rows:
+                by_px.setdefault(str(rr["assigned_proxy_id"]), []).append(
+                    (
+                        str(rr["profile"]),
+                        normalize_site_domain(str(rr["site"] or "")) or str(rr["site"] or "").strip().lower(),
+                    )
+                )
+
+            orthogonal_candidates: list[tuple[int, str, sqlite3.Row, int]] = []
+            shared_candidates: list[tuple[int, int, str, sqlite3.Row, int]] = []
+            for px in pool_proxies:
+                pid = str(px["proxy_id"])
+                cap = max(1, int(px["max_accounts"]))
+                others = by_px.get(pid, [])
+                used = len(others)
+                if used >= cap:
+                    continue
+                same_site_cnt = sum(1 for _, s_other in others if norm_site and s_other == norm_site)
+                if same_site_cnt == 0:
+                    orthogonal_candidates.append((used, pid, px, used))
+                else:
+                    shared_candidates.append((same_site_cnt, used, pid, px, used))
+
+            same_site_shared = False
+            if orthogonal_candidates:
+                orthogonal_candidates.sort(key=lambda item: (item[0], item[1]))
+                _, _, chosen, used_before = orthogonal_candidates[0]
+            elif shared_candidates:
+                shared_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+                _, _, _, chosen, used_before = shared_candidates[0]
+                same_site_shared = True
+            else:
+                raise PermissionError(f"no_available_proxy_capacity:{target_pool}")
+
+            chosen_pid = str(chosen["proxy_id"])
+            vc_json = (
+                str(existing_acct["voice_card_json"])
+                if (existing_acct and existing_acct["voice_card_json"] and existing_acct["voice_card_json"] != "{}")
+                else json.dumps(generate_orthogonal_voice_card(tid, profile), ensure_ascii=False)
+            )
+            now = _now()
+            self.conn.execute(
+                "INSERT INTO account_roster(tenant_id, profile, site, proxy_group, assigned_proxy_id, "
+                "region_pool, voice_card_json, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(tenant_id, profile) DO UPDATE SET "
+                "site=CASE WHEN excluded.site!='' THEN excluded.site ELSE account_roster.site END, "
+                "proxy_group=excluded.proxy_group, "
+                "assigned_proxy_id=excluded.assigned_proxy_id, "
+                "region_pool=excluded.region_pool, "
+                "voice_card_json=CASE WHEN account_roster.voice_card_json IN ('', '{}') "
+                "THEN excluded.voice_card_json ELSE account_roster.voice_card_json END, "
+                "updated_at=excluded.updated_at",
+                (tid, profile, norm_site, f"proxy_id:{chosen_pid}", chosen_pid, target_pool, vc_json, now),
+            )
+            self.conn.commit()
+
+        return {
+            "ok": True,
+            "tenant_id": tid,
+            "profile": profile,
+            "site": norm_site,
+            "region_pool": target_pool,
+            "proxy_id": chosen_pid,
+            "assigned_proxy_id": chosen_pid,
+            "proxy_url": str(chosen["proxy_url"]),
+            "egress_ip": str(chosen["egress_ip"] or ""),
+            "max_accounts": int(chosen["max_accounts"]),
+            "slot_used_after": used_before + 1,
+            "same_site_shared": same_site_shared,
+        }
+
+    @staticmethod
+    def _hydrate_lead_row(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        d["promo_allowed"] = bool(d.get("promo_allowed"))
+        try:
+            d["custom_fields"] = json.loads(d.get("custom_fields_json") or "{}")
+        except (TypeError, ValueError):
+            d["custom_fields"] = {}
+        return d
+
+    def upsert_lead(
+        self,
+        *,
+        tenant_id: str = "default",
+        site: str,
+        source_url: str = "",
+        target_key: str = "",
+        author_handle: str = "",
+        title: str = "",
+        snippet: str = "",
+        intent_score: int = 0,
+        promo_allowed: bool | int = False,
+        stage: str = "new",
+        actor_origin: str = "AGENT",
+        assigned_profile: str = "",
+        custom_fields: dict[str, Any] | None = None,
+        webhook_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert or update a sales/customer lead and push `lead_captured` webhook when `intent_score >= 85`."""
+        tid = (tenant_id or "default").strip()
+        norm_site = (site or "generic").strip().lower()
+        s_url = (source_url or "").strip()[:500]
+        raw_key = (target_key or "").strip()
+        eff_key = (
+            canonical_interaction_target_key(norm_site, raw_key) or raw_key[:200]
+            if raw_key
+            else (
+                canonical_interaction_target_key(norm_site, s_url)
+                or s_url[:200]
+                or canonical_interaction_target_key(norm_site, title or snippet or author_handle)
+            )
+        )
+        if not eff_key:
+            eff_key = "lead:" + hashlib.sha1(
+                f"{norm_site}:{author_handle}:{title}:{snippet}".encode("utf-8")
+            ).hexdigest()[:16]
+
+        score = max(0, min(100, int(intent_score)))
+        promo_int = 1 if promo_allowed else 0
+        cf_json = json.dumps(custom_fields or {}, ensure_ascii=False)
+        now = _now()
+        now_ts = time.time()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO leads(tenant_id, site, source_url, target_key, author_handle, title, snippet, "
+                "intent_score, promo_allowed, stage, actor_origin, assigned_profile, custom_fields_json, "
+                "created_ts, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(tenant_id, site, target_key) DO UPDATE SET "
+                "source_url=CASE WHEN excluded.source_url!='' THEN excluded.source_url ELSE leads.source_url END, "
+                "author_handle=CASE WHEN excluded.author_handle!='' THEN excluded.author_handle ELSE leads.author_handle END, "
+                "title=CASE WHEN excluded.title!='' THEN excluded.title ELSE leads.title END, "
+                "snippet=CASE WHEN excluded.snippet!='' THEN excluded.snippet ELSE leads.snippet END, "
+                "intent_score=excluded.intent_score, "
+                "promo_allowed=excluded.promo_allowed, "
+                "stage=excluded.stage, "
+                "actor_origin=excluded.actor_origin, "
+                "assigned_profile=CASE WHEN excluded.assigned_profile!='' THEN excluded.assigned_profile ELSE leads.assigned_profile END, "
+                "custom_fields_json=excluded.custom_fields_json, "
+                "updated_at=excluded.updated_at",
+                (
+                    tid, norm_site, s_url, eff_key, (author_handle or "").strip()[:120],
+                    (title or "").strip()[:300], (snippet or "").strip()[:1000],
+                    score, promo_int, (stage or "new").strip(),
+                    (actor_origin or "AGENT").strip(), (assigned_profile or "").strip(),
+                    cf_json, now_ts, now, now,
+                ),
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM leads WHERE tenant_id=? AND site=? AND target_key=?",
+                (tid, norm_site, eff_key),
+            ).fetchone()
+        lead = self._hydrate_lead_row(row)
+        hook_sent = False
+        if score >= 85 and webhook_url:
+            notify(
+                f"[{tid}] 高意向线索 ({score}/100 · {norm_site}): {lead.get('title') or lead.get('snippet') or eff_key}",
+                kind="lead_captured",
+                meta={
+                    "lead_id": lead["id"],
+                    "tenant_id": tid,
+                    "site": norm_site,
+                    "target_key": eff_key,
+                    "source_url": s_url,
+                    "author_handle": lead.get("author_handle"),
+                    "intent_score": score,
+                    "promo_allowed": lead["promo_allowed"],
+                    "stage": lead.get("stage"),
+                },
+                webhook=webhook_url,
+            )
+            hook_sent = True
+        lead["webhook_triggered"] = hook_sent
+        return lead
+
+    def search_leads(
+        self,
+        tenant_id: str,
+        *,
+        query: str = "",
+        site: str = "",
+        min_score: int = 0,
+        stage: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Indexed SQL pre-filter + zero-blindspot Python CJK/English substring & bigram matching."""
+        tid = (tenant_id or "default").strip()
+        lim = max(1, min(500, int(limit)))
+        clauses = ["tenant_id=?", "intent_score>=?"]
+        args: list[Any] = [tid, int(min_score)]
+        if site:
+            clauses.append("site=?")
+            args.append(site.strip().lower())
+        if stage:
+            clauses.append("stage=?")
+            args.append(stage.strip())
+        sql_limit = lim if not query.strip() else max(lim * 20, 1000)
+        sql = (
+            f"SELECT * FROM leads WHERE {' AND '.join(clauses)} "
+            "ORDER BY intent_score DESC, created_ts DESC LIMIT ?"
+        )
+        args.append(sql_limit)
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
+
+        q_norm = re.sub(r"\s+", " ", (query or "").strip().lower())
+        if not q_norm:
+            return [self._hydrate_lead_row(r) for r in rows[:lim]]
+
+        tokens = [t for t in q_norm.split(" ") if t]
+        q_compact = q_norm.replace(" ", "")
+        matched: list[dict[str, Any]] = []
+        for r in rows:
+            hay = " ".join(
+                (
+                    str(r["title"] or ""),
+                    str(r["snippet"] or ""),
+                    str(r["author_handle"] or ""),
+                    str(r["source_url"] or ""),
+                    str(r["target_key"] or ""),
+                    str(r["custom_fields_json"] or ""),
+                )
+            ).lower()
+            if all(t in hay for t in tokens) or (q_compact and q_compact in re.sub(r"\s+", "", hay)):
+                matched.append(self._hydrate_lead_row(r))
+                if len(matched) >= lim:
+                    break
+        return matched
 
     def close(self) -> None:
         with self._lock:
-            self.conn.close()
+            self._closed = True
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+        with self._read_conns_lock:
+            for rc in self._read_conns:
+                try:
+                    rc.close()
+                except sqlite3.Error:
+                    pass
+            self._read_conns.clear()
+        if hasattr(self._read_local, "conn"):
+            try:
+                delattr(self._read_local, "conn")
+            except AttributeError:
+                pass

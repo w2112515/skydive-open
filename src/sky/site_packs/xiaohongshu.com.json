@@ -1,0 +1,18 @@
+{
+  "site": "xiaohongshu.com",
+  "version": "2026.12.1",
+  "rules": [
+    "上传文件前确认已切换至正确的「上传图文」或「上传视频」标签页。",
+    "#话题总数不超过 10 个；输入 #关键词 后等待下拉容器弹出并点选首项变为蓝色胶囊（5 秒无下拉则退格删除裸词）。",
+    "开启「定时发布」后主提交按钮文案会由「发布」变为「定时发布」，且定时提前量须 >=2 小时。",
+    "主帖正文禁止直接挂外部链接防降权，引导信息放在延时首评或私信承接。"
+  ],
+  "guardrails": {
+    "max_hashtags": 10,
+    "hashtag_dropdown_wait_s": 5,
+    "require_blue_capsule_tag": true,
+    "min_schedule_lead_hours": 2,
+    "scheduled_submit_label": "定时发布",
+    "no_external_link_in_main_post": true
+  }
+}

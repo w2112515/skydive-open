@@ -705,9 +705,10 @@ def test_slice4_alans_10_account_reddit_campaign_e2e_via_mcp_gateway(tmp_path: P
 
 
 def test_slice4_canary_failure_circuit_breaker_and_cross_tenant_cooldown_isolation(tmp_path: Path):
-    # 1. Poisson ASN grouping check
-    assert proxy_asn_group("http://u:p@198.51.100.42:8000") == "ipv4:198.51.100.0/24"
-    assert proxy_asn_group("socks5://u:p@us-gate.brightdata.com:22225") == "host:brightdata.com"
+    # 1. Poisson ASN grouping check (v1.4 Slice 1: distinct ports/users on same gateway no longer collapse!)
+    assert proxy_asn_group("http://u:p@198.51.100.42:8000").startswith("endpoint:198.51.100.42:8000:")
+    assert proxy_asn_group("http://198.51.100.42") == "ipv4:198.51.100.0/24"
+    assert proxy_asn_group("socks5://u:p@us-gate.brightdata.com:22225") != proxy_asn_group("socks5://u:p@us-gate.brightdata.com:22226")
     sched = compute_poisson_schedule(["g1", "g1", "g2"], base_ts=1000.0, stagger_min_s=45.0, stagger_max_s=60.0)
     assert sched[1] - sched[0] >= 45.0
     assert sched[2] - 1000.0 <= 12.0  # Separate ASN group `g2` does not queue behind `g1`'s full 45s cooldown!
@@ -786,9 +787,9 @@ def test_slice4_canary_failure_circuit_breaker_and_cross_tenant_cooldown_isolati
         assert all(t["report"] == "halted_by_canary_failure" for t in tasks_after[1:])
         assert fail_planner.calls == 2  # Only Canary #1 tried (batch + single fallback); followers 2..6 burned 0 calls!
 
-        # Failure lesson automatically persisted to tenant's Super-Agent disk memory
+        # v1.4 Slice 1: administrative `canary_halted` notices must NOT pollute `site_lessons.jsonl` & bust KV prefix cache!
         mem = engine.memory_store.hydrate_context("default", site="reddit.com")
-        assert len(mem["site_lessons"]) >= 1
+        assert len(mem["site_lessons"]) == 0
     finally:
         srv.server_close()
         engine.stop()

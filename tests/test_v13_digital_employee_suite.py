@@ -647,7 +647,8 @@ def test_slice4_fleet_anti_dogpile_cross_session_3gram_and_episodic_hydration(tm
         assert done_t is not None and done_t["status"] == "done"
         assert seen_tenant_ctx
         assert "ACCOUNT EPISODIC MEMORY:" in seen_tenant_ctx[0]
-        assert "last_seen_post=1fresh77" in seen_tenant_ctx[0]
+        # v1.4 Slice 1 Biba taint firewall: raw webpage `cursor_summary` must NOT be re-injected into t=0 prompt!
+        assert "last_seen_post=1fresh77" not in seen_tenant_ctx[0]
         assert "reddit.com/r/localllama/comments/1fresh77" in seen_tenant_ctx[0]
     finally:
         engine.stop()
@@ -1074,7 +1075,7 @@ def test_round1_redteam_regression_guards(tmp_path: Path):
             store, "Brand Rule: concise", tenant_id="t1", profile_name="p1", site="x.com",
             mission={"cursor_summary": "cursor_ok"},
         )
-        assert "Brand Rule: concise" in ep_ctx and "cursor_ok" in ep_ctx and "x.com/status/777" in ep_ctx
+        assert "Brand Rule: concise" in ep_ctx and "cursor_ok" not in ep_ctx and "x.com/status/777" in ep_ctx
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1215,6 +1216,7 @@ def test_round2_browser_subresource_and_active_url_guards(tmp_path: Path, monkey
         site="reddit.com",
         secret_resolver=_resolver,
         bound_credential_fields=["password", "totp"],
+        allow_host_web=True,  # Explicit opt-in for this v1.3 subtest verifying `known_urls` isolation
         verify=False,
     )
     assert st_ok == "done"

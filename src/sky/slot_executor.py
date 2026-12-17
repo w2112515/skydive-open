@@ -254,8 +254,9 @@ class DualTierSlotManager:
                 lease.rescue_reason = str(reason)
             if lease.state in ("frozen_rescue", "hibernated_rescue"):
                 return
-            tenant_frozen = sum(1 for s in self._frozen.values() if s.tenant_id == lease.tenant_id)
-            if len(self._frozen) >= self.max_frozen_rescue_slots or tenant_frozen >= self.max_rescue_per_tenant:
+            active_frozen = [s for s in self._frozen.values() if s.state == "frozen_rescue"]
+            tenant_frozen = sum(1 for s in active_frozen if s.tenant_id == lease.tenant_id)
+            if len(active_frozen) >= self.max_frozen_rescue_slots or tenant_frozen >= self.max_rescue_per_tenant:
                 raise RescueSlotsExhaustedError("Frozen rescue slot pool quota reached")
 
             self._suspend_compute(lease)

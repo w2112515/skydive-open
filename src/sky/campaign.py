@@ -13,6 +13,7 @@ Why Hydrated Disk Memory instead of 500 Always-On Resident Super-Agent Processes
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -22,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .notify import notify
 from .playbook import _render_template, canonicalize_goal_template, format_viewport_bucket
@@ -33,24 +34,38 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _IPV4_RE = re.compile(r"^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$")
 
 
-def proxy_asn_group(proxy_url: str | None) -> str:
-    """Group proxies by upstream provider hostname or `/24` IPv4 subnet for per-ASN wave pacing."""
+def proxy_asn_group(
+    proxy_url: str | None,
+    *,
+    assigned_proxy_id: str = "",
+    egress_ip: str = "",
+) -> str:
+    """Group proxies by `assigned_proxy_id` -> `egress_ip` -> `host:port` + hashed user tag (with bare IPv4 `/24` fallback)."""
+    pid = (assigned_proxy_id or "").strip()
+    if pid:
+        return f"proxy_id:{pid}"
+    eip = (egress_ip or "").strip()
+    if eip:
+        return f"egress:{eip}"
     if not proxy_url:
         return "direct"
     try:
         u = urlparse(proxy_url.strip())
         host = (u.hostname or "").lower().strip(".")
+        port = u.port
+        username = unquote(u.username) if u.username is not None else ""
     except ValueError:
         return "custom"
     if not host:
         return "direct"
     m = _IPV4_RE.match(host)
-    if m:
+    if m and port is None and not username:
         return f"ipv4:{m.group(1)}.0/24"
-    parts = host.split(".")
-    if len(parts) >= 2:
-        return "host:" + ".".join(parts[-2:])
-    return f"host:{host}"
+    endpoint = f"{host}:{port}" if port is not None else host
+    if username:
+        u_hash = hashlib.sha1(username.encode("utf-8")).hexdigest()[:10]
+        return f"endpoint:{endpoint}:u={u_hash}"
+    return f"endpoint:{endpoint}"
 
 
 def _sample_shifted_lognormal_gap(r: random.Random, lo: float, hi: float) -> float:
@@ -62,6 +77,68 @@ def _sample_shifted_lognormal_gap(r: random.Random, lo: float, hi: float) -> flo
     return lo + min(span * 2.1, span * 0.48 * ln_factor)
 
 
+def compute_dual_cox_schedule(
+    proxy_groups: list[str],
+    *,
+    base_ts: float,
+    stagger_min_s: float = 45.0,
+    stagger_max_s: float = 110.0,
+    site_global_min_s: float = 180.0,
+    site_global_max_s: float = 900.0,
+    same_ip_multiplier: float = 2.5,
+    same_site_shared_groups: set[str] | None = None,
+    initial_delay: bool = False,
+    rng: random.Random | None = None,
+) -> list[float]:
+    """Dual-Layer Cox pacing: enforces both `tenant_site_cursor` (global site gap) and `proxy_ip_cursor` (same-IP 2.5x / 15-25m)."""
+    r = rng or random.Random()
+    lo = max(0.0, float(stagger_min_s))
+    hi = max(lo, float(stagger_max_s))
+    site_lo = max(0.0, float(site_global_min_s))
+    site_hi = max(site_lo, float(site_global_max_s))
+    if hi <= 0.0 and site_hi <= 0.0:
+        return [0.0 for _ in proxy_groups]
+
+    mult = max(1.0, float(same_ip_multiplier))
+    shared_set = set(same_site_shared_groups or ())
+    tenant_site_cursor: float | None = None
+    proxy_ip_cursor: dict[str, float] = {}
+    schedule: list[float] = []
+
+    for grp in proxy_groups:
+        if tenant_site_cursor is None:
+            if initial_delay:
+                if site_hi > 0.0:
+                    t_site = base_ts + _sample_shifted_lognormal_gap(r, site_lo, site_hi)
+                else:
+                    t_site = base_ts + _sample_shifted_lognormal_gap(r, lo, hi)
+            else:
+                t_site = base_ts
+        else:
+            if site_hi > 0.0:
+                t_site = tenant_site_cursor + _sample_shifted_lognormal_gap(r, site_lo, site_hi)
+            else:
+                # Legacy mode (`site_global_max_s == 0`): distinct proxies avoid exact same-millisecond start
+                t_site = base_ts + r.uniform(0.0, min(8.0, hi * 0.2))
+
+        if grp not in proxy_ip_cursor:
+            t_ip = base_ts + (_sample_shifted_lognormal_gap(r, lo, hi) if initial_delay else 0.0)
+        else:
+            if grp in shared_set:
+                ip_lo = max(lo * mult, 900.0)
+                ip_hi = max(ip_lo, max(hi * mult, 1500.0))
+            else:
+                ip_lo = lo * mult
+                ip_hi = hi * mult
+            t_ip = proxy_ip_cursor[grp] + _sample_shifted_lognormal_gap(r, ip_lo, ip_hi)
+
+        t_next = max(t_site, t_ip)
+        tenant_site_cursor = t_next
+        proxy_ip_cursor[grp] = t_next
+        schedule.append(round(t_next, 3))
+    return schedule
+
+
 def compute_poisson_schedule(
     proxy_groups: list[str],
     *,
@@ -70,30 +147,30 @@ def compute_poisson_schedule(
     stagger_max_s: float,
     initial_delay: bool = False,
     rng: random.Random | None = None,
+    site_global_min_s: float = 0.0,
+    site_global_max_s: float = 0.0,
+    same_ip_multiplier: float = 2.5,
+    same_site_shared_groups: set[str] | None = None,
+    enforce_site_floor: bool = False,
 ) -> list[float]:
-    """Compute human-like shifted Log-Normal staggered `not_before_ts` per `proxy_group`."""
-    r = rng or random.Random()
-    lo = max(0.0, float(stagger_min_s))
-    hi = max(lo, float(stagger_max_s))
-    if hi <= 0.0:
-        return [0.0 for _ in proxy_groups]
-
-    group_cursor: dict[str, float] = {}
-    schedule: list[float] = []
-    for grp in proxy_groups:
-        if grp not in group_cursor:
-            if initial_delay:
-                t_next = base_ts + _sample_shifted_lognormal_gap(r, lo, hi)
-            else:
-                # Subtle inter-group offset (0..min(8s, hi*0.2)) so distinct proxies also avoid exact same-millisecond start
-                t_next = base_ts + (r.uniform(0.0, min(8.0, hi * 0.2)) if group_cursor else 0.0)
-            group_cursor[grp] = t_next
-            schedule.append(round(t_next, 3))
-        else:
-            t_next = group_cursor[grp] + _sample_shifted_lognormal_gap(r, lo, hi)
-            group_cursor[grp] = t_next
-            schedule.append(round(t_next, 3))
-    return schedule
+    """Compute human-like shifted Log-Normal staggered `not_before_ts` with optional Dual-Layer Cox site floor."""
+    eff_site_min = max(0.0, float(site_global_min_s))
+    eff_site_max = max(eff_site_min, float(site_global_max_s))
+    if enforce_site_floor and eff_site_max <= 0.0:
+        eff_site_min = max(float(stagger_min_s), 180.0)
+        eff_site_max = max(eff_site_min, float(stagger_max_s), 900.0)
+    return compute_dual_cox_schedule(
+        proxy_groups,
+        base_ts=base_ts,
+        stagger_min_s=stagger_min_s,
+        stagger_max_s=stagger_max_s,
+        site_global_min_s=eff_site_min,
+        site_global_max_s=eff_site_max,
+        same_ip_multiplier=same_ip_multiplier,
+        same_site_shared_groups=same_site_shared_groups,
+        initial_delay=initial_delay,
+        rng=rng,
+    )
 
 
 class TenantMemoryStore:
@@ -311,7 +388,11 @@ def plan_and_enqueue_campaign(
                 prof.viewport = native_res
         profile_store.save(prof, tenant_id=tenant_id)
 
-        p_group = proxy_asn_group(prof.proxy)
+        assigned_px_id = str(raw_t.get("assigned_proxy_id") or "").strip()
+        egress_ip_val = str(raw_t.get("egress_ip") or "").strip()
+        p_group = proxy_asn_group(
+            prof.proxy, assigned_proxy_id=assigned_px_id, egress_ip=egress_ip_val
+        )
         handle_val = str(t_params.get("handle") or t_params.get("username") or t_params.get("email") or "")
         store.upsert_roster_account(
             tenant_id=tenant_id,
@@ -323,6 +404,7 @@ def plan_and_enqueue_campaign(
             os_fingerprint=str(prof.os_fingerprint or "macos"),
             viewport_bucket=vp_bucket,
             stage="initializing",
+            assigned_proxy_id=(assigned_px_id or None),
         )
 
         concrete_goal = _render_template(tpl, t_params)
@@ -392,12 +474,20 @@ def plan_and_enqueue_campaign(
             )
             task_ids.append(ftid)
     else:
+        grp_counts: dict[str, int] = {}
+        for it in prepared:
+            g = it["proxy_group"]
+            grp_counts[g] = grp_counts.get(g, 0) + 1
+        shared_groups = {g for g, c in grp_counts.items() if c > 1 and g != "direct"}
+        use_site_floor = eff_max >= 5.0
         sched = compute_poisson_schedule(
             [it["proxy_group"] for it in prepared],
             base_ts=now_ts,
             stagger_min_s=eff_min,
             stagger_max_s=eff_max,
             initial_delay=False,
+            enforce_site_floor=use_site_floor,
+            same_site_shared_groups=shared_groups,
         )
         for idx, (it, nb_ts) in enumerate(zip(prepared, sched)):
             role = "canary" if (idx == 0 and existing_pb is None) else "follower"
@@ -467,7 +557,8 @@ def on_campaign_task_finished(
 
         if task.get("role") == "canary" and camp.get("status") == "canary_exploring":
             waiting_rows = store.conn.execute(
-                "SELECT t.id, t.profile, COALESCE(ar.proxy_group, 'direct') AS proxy_group "
+                "SELECT t.id, t.profile, COALESCE(ar.proxy_group, 'direct') AS proxy_group, "
+                "COALESCE(ar.assigned_proxy_id, '') AS assigned_proxy_id "
                 "FROM tasks t LEFT JOIN account_roster ar "
                 "ON ar.tenant_id = t.tenant_id AND ar.profile = t.profile "
                 "WHERE t.campaign_id=? AND t.status='awaiting_canary' ORDER BY t.id ASC",
@@ -476,12 +567,28 @@ def on_campaign_task_finished(
 
             if final_status == "done":
                 if waiting_rows:
+                    w_groups = [
+                        (
+                            f"proxy_id:{r['assigned_proxy_id']}"
+                            if r["assigned_proxy_id"]
+                            else str(r["proxy_group"] or "direct")
+                        )
+                        for r in waiting_rows
+                    ]
+                    g_counts: dict[str, int] = {}
+                    for wg in w_groups:
+                        g_counts[wg] = g_counts.get(wg, 0) + 1
+                    shared_groups = {g for g, c in g_counts.items() if c > 1 and g != "direct"}
+                    c_min = float(camp.get("stagger_min_s") or 0.0)
+                    c_max = float(camp.get("stagger_max_s") or 0.0)
                     sched = compute_poisson_schedule(
-                        [str(r["proxy_group"] or "direct") for r in waiting_rows],
+                        w_groups,
                         base_ts=ts,
-                        stagger_min_s=float(camp.get("stagger_min_s") or 0.0),
-                        stagger_max_s=float(camp.get("stagger_max_s") or 0.0),
+                        stagger_min_s=c_min,
+                        stagger_max_s=c_max,
                         initial_delay=True,
+                        enforce_site_floor=(c_max >= 5.0),
+                        same_site_shared_groups=shared_groups,
                     )
                     for r, nb in zip(waiting_rows, sched):
                         store.conn.execute(
@@ -561,16 +668,6 @@ def on_campaign_task_finished(
                         "text": f"[{tenant_id}] 战役 #{cid} ({c_after['name']}) 已收官：{done_cnt}/{total_t} 工位核验完成。",
                         "meta": {"campaign_id": cid, "done": done_cnt, "total": total_t},
                     }
-
-        if alert_payload is not None and alert_payload["kind"] == "campaign_canary_halted":
-            try:
-                memory_store.upsert_memory(
-                    alert_payload["tenant_id"],
-                    site=alert_payload["site"],
-                    site_lesson=alert_payload["text"],
-                )
-            except Exception:  # noqa: BLE001
-                pass
 
         store.conn.commit()
 

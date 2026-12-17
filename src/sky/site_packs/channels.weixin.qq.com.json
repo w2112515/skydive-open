@@ -1,0 +1,19 @@
+{
+  "site": "channels.weixin.qq.com",
+  "version": "2026.12.1",
+  "rules": [
+    "严禁直开 /platform/post/create（必白屏），必须从 /platform 首页点击「发表视频」进入发布页。",
+    "视频未传完 100% 且「发表」按钮未从灰变亮前，严禁提前选择合集或标签，否则会被表单重水合清空。",
+    "「短标题」严限 7~15 个字，且禁止包含 Emoji、特殊符号或外链。",
+    "等待视频转码与封面抽取就绪且主按钮高亮可点后，再点击「发表」。"
+  ],
+  "guardrails": {
+    "entry_path": "/platform",
+    "avoid_direct_path": "/platform/post/create",
+    "short_title_min_len": 7,
+    "short_title_max_len": 15,
+    "forbid_emoji_in_short_title": true,
+    "require_upload_100_before_meta": true,
+    "require_publish_button_enabled": true
+  }
+}

@@ -9,9 +9,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,13 +21,21 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .campaign import TenantMemoryStore, on_campaign_task_finished
 from .candidates import ocr_text_for_verification
+from .checkin import (
+    MorningCheckinCoordinator,
+    TeamPinGuard,
+    resolve_rescue_base_url,
+    scan_profile_cookie_expiry,
+)
 from .credentials import CredentialVault
 from .decision import create_decision_provider
 from .egress import preflight_egress_gate
 from .mailbox import MailboxVault, poll_verification
+from .media_router import EphemeralBrowserPipe, normalize_site_domain
 from .notify import notify, notify_rescue_card
 from .orchestrator import history_from_steps, run_task
 from .pixels import prepare_planner_jpeg
@@ -34,6 +44,7 @@ from .playbook import ReflexSurfer, feed_unchanged_fast_check
 from .policy import Policy
 from .profiles import ProfileStore, quarantine_dangerous_downloads
 from .rescue import RescueCoordinator
+from .site_packs import SitePackRegistry
 from .skills import inspect_session_health
 from .slot_executor import DualTierSlotManager, SlotBusyError
 from .tasks import TaskStore
@@ -106,20 +117,26 @@ def hydrate_account_episodic_context(
     site: str = "",
     mission: dict[str, Any] | None = None,
 ) -> str:
-    """Append byte-stable `ACCOUNT EPISODIC MEMORY` (`mission.cursor_summary` + recent account interactions) at `t=0`."""
+    """Append byte-stable `ACCOUNT EPISODIC MEMORY` at `t=0` with Biba taint isolation.
+
+    Never injects raw `mission.cursor_summary` webpage text or raw `text:<site>:<ocr_title>` strings
+    back into the prompt (prevents persistent cross-pulse cognitive worms).
+    """
+    del mission  # Raw `cursor_summary` intentionally excluded by Biba taint firewall (v1.4 Slice 1).
     episodic_lines: list[str] = []
-    if mission is not None and mission.get("cursor_summary"):
-        episodic_lines.append(
-            f"Previous Mission Pulse Summary: {str(mission['cursor_summary']).strip()[:240]}"
-        )
     if hasattr(store, "list_recent_interactions"):
         recent_acct = store.list_recent_interactions(
             tenant_id, site=site, profile=profile_name, limit=8
         )
         if recent_acct:
             episodic_lines.append("Recent Account Interactions (do NOT re-engage same thread or repeat copy):")
+            norm_s = (site or "generic").strip().lower()
             for it in recent_acct:
-                t_ref = str(it.get("target_key") or it.get("target_url") or "")[:90]
+                t_ref = str(it.get("target_key") or it.get("target_url") or "").strip()[:120]
+                if t_ref.startswith("text:"):
+                    # Redact raw untrusted webpage OCR title into an opaque deterministic digest!
+                    t_hash = hashlib.sha1(t_ref.encode("utf-8")).hexdigest()[:10]
+                    t_ref = f"text:{norm_s}#{t_hash}"
                 r_snip = re.sub(r"\s+", " ", str(it.get("reply_text") or "")).strip()[:64]
                 line_ep = f"  - [{it.get('action_kind', 'reply')}] target={t_ref}"
                 if r_snip:
@@ -184,6 +201,7 @@ class SkyServiceEngine:
         self.mailbox_vault = MailboxVault(profile_store.root)
         self.credential_vault = CredentialVault(profile_store.root)
         self.memory_store = TenantMemoryStore(profile_store.root)
+        self.site_pack_registry = SitePackRegistry(profile_store.root / "_site_pack_state")
         self.rescue_hibernate_seconds = max(5.0, float(rescue_hibernate_seconds))
         self.slot_manager = DualTierSlotManager(
             profile_store,
@@ -191,10 +209,30 @@ class SkyServiceEngine:
             max_frozen_rescue_slots=max_frozen_rescue_slots,
             backend=backend,
         )
+        eff_rescue_base = resolve_rescue_base_url(base_url)
         self.rescue = RescueCoordinator(
             store=store,
             default_ttl_seconds=rescue_ttl_seconds,
-            base_url=base_url,
+            base_url=eff_rescue_base,
+        )
+        self._checkin_leases: dict[str, Any] = {}
+        self._checkin_lock = threading.Lock()
+        self.checkin = MorningCheckinCoordinator(
+            base_url=eff_rescue_base,
+            activator=self._checkin_activate_account,
+            qr_fetcher=self._checkin_fetch_qr,
+            deactivator=self._checkin_deactivate_account,
+        )
+        self.ephemeral_media_pipe = EphemeralBrowserPipe(
+            ledger_checker=lambda t_id, s_nm, sha_v: (
+                self.store.check_same_platform_video_used(t_id, s_nm, sha_v) is None
+            )
+        )
+        pin_env = (os.environ.get("SKY_TEAM_RESCUE_PIN") or "").strip()
+        self.team_pin_guard = (
+            TeamPinGuard(pin_code=pin_env, secure_cookie=eff_rescue_base.startswith("https://"))
+            if pin_env
+            else None
         )
         self.planner_factory = planner_factory
         self.decision_factory = decision_factory
@@ -206,6 +244,56 @@ class SkyServiceEngine:
         self._disp_thread: threading.Thread | None = None
         self._inflight_lock = threading.Lock()
         self._inflight_threads: set[threading.Thread] = set()
+
+    def _checkin_activate_account(self, tenant_id: str, item: Any) -> bytes:
+        prof = self.profile_store.load(item.profile_name, tenant_id=tenant_id)
+        lease = self.slot_manager.acquire(prof, url=prof.start_url, timeout=15.0)
+        key = f"{tenant_id}:{item.profile_name}"
+        with self._checkin_lock:
+            old = self._checkin_leases.pop(key, None)
+            self._checkin_leases[key] = lease
+        if old is not None:
+            try:
+                self.slot_manager.release(old)
+            except Exception:  # noqa: BLE001
+                pass
+        if lease.desk is not None and hasattr(lease.desk, "get_pil_image"):
+            pil = lease.desk.get_pil_image()
+            if pil is not None:
+                return prepare_planner_jpeg(pil, max_width=1024, quality=80)
+        return b""
+
+    def _checkin_fetch_qr(self, tenant_id: str, item: Any) -> bytes:
+        key = f"{tenant_id}:{item.profile_name}"
+        with self._checkin_lock:
+            lease = self._checkin_leases.get(key)
+        if lease is not None and lease.desk is not None and hasattr(lease.desk, "get_pil_image"):
+            pil = lease.desk.get_pil_image()
+            if pil is not None:
+                return prepare_planner_jpeg(pil, max_width=1024, quality=80)
+        return b""
+
+    def _checkin_deactivate_account(self, tenant_id: str, item: Any, success: bool) -> None:
+        key = f"{tenant_id}:{item.profile_name}"
+        with self._checkin_lock:
+            lease = self._checkin_leases.pop(key, None)
+        if lease is not None:
+            try:
+                self.slot_manager.release(lease)
+            except Exception:  # noqa: BLE001
+                pass
+        if success:
+            now_ts = time.time()
+            try:
+                self.store.upsert_roster_account(
+                    tenant_id=tenant_id,
+                    profile=item.profile_name,
+                    site=item.site,
+                    stage="active",
+                    last_login_verified_at=now_ts,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def start(self) -> "SkyServiceEngine":
         if self._disp_thread is not None:
@@ -439,6 +527,26 @@ class SkyServiceEngine:
                             "Re-authenticate first using BOUND CREDENTIAL VAULT (`type_secret` / `type_totp`), "
                             "then complete the mission goal."
                         )
+                    elif os.environ.get("SKY_DEFER_PULSES_TO_MORNING_CHECKIN", "0") == "1":
+                        # Zero overnight pinned rescue threads/containers: defer to morning `/checkin/<batch_token>`!
+                        self.store.update_roster_stage(tenant_id, prof_name, "needs_checkin")
+                        elapsed = round(time.time() - t_start, 2)
+                        self.store.add_step(
+                            tid,
+                            0,
+                            {"type": "session_health_deferred", "state": "needs_checkin"},
+                            assignment_id=aid,
+                            outcome={"changed": False, "state": "needs_checkin", "reason": out_reason},
+                        )
+                        rep = json.dumps({
+                            "status": "blocked",
+                            "pulse_fast_exit": "deferred_to_morning_checkin",
+                            "failure_reason": f"needs_checkin:{out_reason}",
+                            "steps": 1,
+                            "desktop_seconds": elapsed,
+                        }, ensure_ascii=False)
+                        self.store.finish(tid, "blocked", rep, assignment_id=aid)
+                        return
                     else:
                         resumed_out = _on_rescue({
                             "reason": f"session_logged_out:{out_reason}",
@@ -776,37 +884,113 @@ class SkyServiceEngine:
 
             prof_media_dir = self.profile_store.media_dir(prof_name, tenant_id=tenant_id)
             active_slot_media_dir = getattr(lease.desk, "media_dir", None) or prof_media_dir
-            pre_media_snap = snapshot_safe_media_files(prof_media_dir)
-            history, status = run_task(
-                lease.desk,
-                planner,
-                jev,
-                task["goal"],
-                max_steps=max_steps_run,
-                store=self.store,
-                task_id=tid,
-                assignment_id=aid,
-                tenant_id=tenant_id,
-                profile_name=prof_name,
-                site=site_val,
-                proxy=profile.proxy,
-                allowed_urls=allowed_urls,
-                result_schema=result_schema,
-                result_out=result_out,
-                task_params=task_params,
-                intent_override=intent_override,
-                tenant_context=hydrated_tenant_ctx,
-                mailbox_fetcher=mailbox_fetcher,
-                secret_resolver=secret_resolver,
-                bound_credential_fields=bound_credential_fields,
-                on_rescue_needed=_on_rescue,
-                should_stop=self._stop.is_set,
-                initial_history=history_ref,
-                privacy=profile.privacy_mode,
-                verify=(planner_mode != "scripted"),
-                media_dir=active_slot_media_dir,
-                proxy_bridge=lease.proxy_bridge,
-            )
+            site_val = str(task.get("site") or "")
+            if lease.proxy_bridge is not None and hasattr(lease.proxy_bridge, "set_allowed_domains"):
+                allow_list: list[str] = []
+                if site_val:
+                    allow_list.append(normalize_site_domain(site_val) or site_val.strip().lower())
+                if profile.start_url:
+                    su_host = (urlparse(profile.start_url).hostname or "").strip().lower()
+                    if su_host:
+                        allow_list.append(su_host)
+                if allow_list and os.environ.get("SKY_ENFORCE_PROXY_ALLOWLIST", "1") == "1":
+                    lease.proxy_bridge.set_allowed_domains(allow_list)
+
+            # Ephemeral zero-retention media staging from `task_params["media_urls"]` / `media_url`
+            ephemeral_leases: list[Any] = []
+            ephemeral_staged_paths: list[Path] = []
+            media_reservation_ids: list[int] = []
+            ephemeral_completed = False
+            raw_m_urls: list[str] = []
+            if isinstance(task_params, dict):
+                if isinstance(task_params.get("media_urls"), list):
+                    raw_m_urls.extend(str(u).strip() for u in task_params["media_urls"] if str(u or "").strip())
+                elif task_params.get("media_url"):
+                    raw_m_urls.append(str(task_params["media_url"]).strip())
+            try:
+                if raw_m_urls and active_slot_media_dir is not None:
+                    active_slot_media_dir.mkdir(parents=True, exist_ok=True)
+                    task_pipe = EphemeralBrowserPipe(
+                        ledger_checker=lambda t_id, s_nm, sha_v: (
+                            self.store.check_same_platform_video_used(
+                                t_id, s_nm, sha_v, exclude_profile=prof_name
+                            )
+                            is None
+                        )
+                    )
+                    for idx_m, m_u in enumerate(raw_m_urls[:9]):
+                        ep_lease = task_pipe.lease(
+                            tenant_id=tenant_id,
+                            site=site_val or "generic",
+                            media_url=m_u,
+                            filename_hint=f"ephem_{tid}_{idx_m}_{Path(urlparse(m_u).path).name or 'media.mp4'}",
+                        )
+                        ephemeral_leases.append(ep_lease)
+                        if hasattr(self.store, "reserve_same_platform_video"):
+                            res_id = self.store.reserve_same_platform_video(
+                                tenant_id,
+                                site_val or "generic",
+                                ep_lease.sha256,
+                                prof_name,
+                                task_id=tid,
+                            )
+                            media_reservation_ids.append(res_id)
+                        staged_target = active_slot_media_dir / ep_lease.path.name
+                        shutil.copy2(ep_lease.path, staged_target)
+                        ephemeral_staged_paths.append(staged_target)
+
+                pre_media_snap = snapshot_safe_media_files(prof_media_dir)
+                history, status = run_task(
+                    lease.desk,
+                    planner,
+                    jev,
+                    task["goal"],
+                    max_steps=max_steps_run,
+                    store=self.store,
+                    task_id=tid,
+                    assignment_id=aid,
+                    tenant_id=tenant_id,
+                    profile_name=prof_name,
+                    site=site_val,
+                    proxy=profile.proxy,
+                    allowed_urls=allowed_urls,
+                    result_schema=result_schema,
+                    result_out=result_out,
+                    task_params=task_params,
+                    intent_override=intent_override,
+                    tenant_context=hydrated_tenant_ctx,
+                    mailbox_fetcher=mailbox_fetcher,
+                    secret_resolver=secret_resolver,
+                    bound_credential_fields=bound_credential_fields,
+                    on_rescue_needed=_on_rescue,
+                    should_stop=self._stop.is_set,
+                    initial_history=history_ref,
+                    privacy=profile.privacy_mode,
+                    verify=(planner_mode != "scripted"),
+                    media_dir=active_slot_media_dir,
+                    proxy_bridge=lease.proxy_bridge,
+                    site_pack_registry=self.site_pack_registry,
+                )
+                ephemeral_completed = status == "done"
+            finally:
+                for st_p in ephemeral_staged_paths:
+                    try:
+                        st_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                for ep_l in ephemeral_leases:
+                    try:
+                        ep_l.cleanup()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if media_reservation_ids and hasattr(self.store, "finalize_media_reservation"):
+                    final_res_st = "submitted" if ephemeral_completed else "cancelled"
+                    for r_id in media_reservation_ids:
+                        try:
+                            self.store.finalize_media_reservation(r_id, final_res_st)
+                        except Exception:  # noqa: BLE001
+                            pass
+
             self.slot_manager.flush_media_downloads(lease)
             harvested_artifacts = harvest_new_task_artifacts(
                 self.store,
@@ -816,6 +1000,68 @@ class SkyServiceEngine:
                 media_dir=prof_media_dir,
                 pre_snapshot=pre_media_snap,
             )
+
+            if str(task.get("role") or "") == "canary" and site_val:
+                try:
+                    pack_info = self.site_pack_registry.load_pack(site_val)
+                    pack_ver = str((pack_info or {}).get("version") or "").strip() or None
+                    self.site_pack_registry.record_canary_outcome(
+                        tenant_id, site_val, success=(status == "done"), pack_version=pack_ver
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if status == "done":
+                if not media_reservation_ids and ephemeral_leases and hasattr(self.store, "record_interaction"):
+                    for ep_l in ephemeral_leases:
+                        try:
+                            self.store.record_interaction(
+                                tenant_id=tenant_id,
+                                profile=prof_name,
+                                site=site_val or "generic",
+                                action_kind="post",
+                                target_key=f"media:{ep_l.sha256[:16]}",
+                                media_sha256=ep_l.sha256,
+                                task_id=tid,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                try:
+                    bdir = self.profile_store.browser_data_dir(prof_name, tenant_id=tenant_id)
+                    existing_roster = [
+                        r for r in self.store.list_roster(tenant_id=tenant_id) if r["profile"] == prof_name
+                    ]
+                    prev_verified = (
+                        existing_roster[0].get("last_login_verified_at")
+                        if existing_roster
+                        else None
+                    )
+                    auth_reverified = any(
+                        str((e.get("action") or {}).get("type") or "")
+                        in ("human_rescued", "type_secret", "type_totp", "fetch_mailbox_otp")
+                        for e in history
+                    )
+                    eff_verified_at = (
+                        time.time()
+                        if (auth_reverified or prev_verified is None)
+                        else prev_verified
+                    )
+                    ck_info = scan_profile_cookie_expiry(
+                        bdir,
+                        browser_engine=profile.browser_engine,
+                        site=site_val,
+                        last_login_verified_at=eff_verified_at,
+                    )
+                    self.store.upsert_roster_account(
+                        tenant_id=tenant_id,
+                        profile=prof_name,
+                        site=site_val,
+                        stage="active",
+                        cookie_expires_at=ck_info.get("effective_expires_at"),
+                        last_login_verified_at=eff_verified_at,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
             p_usage = getattr(planner, "usage", {}) or {}
             j_usage = getattr(jev, "usage", {}) or {}

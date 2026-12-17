@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .checkin import render_checkin_html
 from .mcp_server import SkyMcpDispatcher
 from .profiles import ProfileStore
 from .rescue import normalize_public_base_url
@@ -140,12 +141,42 @@ def create_gateway_server(
             if u.path == "/api/health":
                 return self._json(200, {"ok": True, "slots": engine.slot_manager.snapshot_stats(include_profiles=False)})
 
+            def _pin_cookie_valid(tenant_id_check: str) -> bool:
+                guard = getattr(engine, "team_pin_guard", None)
+                if guard is None:
+                    return True
+                cookie_hdr = self.headers.get("Cookie") or ""
+                dev_fp = self.headers.get("User-Agent") or ""
+                ver = guard.verify_cookie(cookie_hdr, tenant_id=tenant_id_check, device_fingerprint=dev_fp)
+                return bool(ver.get("valid"))
+
             # Public capability-token rescue shell (link-preview-bot safe!)
             if u.path.startswith("/rescue/"):
                 raw_tok = u.path.split("/rescue/", 1)[1].strip("/")
                 info = engine.rescue.inspect_shell(raw_tok)
+                if info and info.get("usable") and getattr(engine, "team_pin_guard", None) is not None:
+                    if not _pin_cookie_valid(str(info.get("tenant_id") or "default")):
+                        return self._send(
+                            200,
+                            render_checkin_html(raw_tok, {"usable": True, "device_label": info.get("profile")}, require_pin=True, pin_verified=False)
+                            .replace(f"/api/checkin/{raw_tok}/pin", f"/api/rescue/{raw_tok}/pin"),
+                            "text/html; charset=utf-8",
+                        )
                 code = 200 if (info and info.get("usable")) else 410
                 return self._send(code, render_rescue_html(raw_tok, info), "text/html; charset=utf-8")
+
+            if u.path.startswith("/checkin/"):
+                btok = u.path.split("/checkin/", 1)[1].strip("/")
+                info = engine.checkin.inspect_batch(btok)
+                if info and info.get("usable") and getattr(engine, "team_pin_guard", None) is not None:
+                    pin_ok = _pin_cookie_valid(str(info.get("tenant_id") or "default"))
+                    return self._send(
+                        200,
+                        render_checkin_html(btok, info, require_pin=True, pin_verified=pin_ok),
+                        "text/html; charset=utf-8",
+                    )
+                code = 200 if (info and info.get("usable")) else 410
+                return self._send(code, render_checkin_html(btok, info), "text/html; charset=utf-8")
 
             if u.path.startswith("/api/rescue/") and u.path.endswith("/frame"):
                 raw_tok = u.path.split("/api/rescue/", 1)[1].rsplit("/frame", 1)[0].strip("/")
@@ -187,6 +218,9 @@ def create_gateway_server(
                     return self._json(400, {"error": "invalid task id"})
                 try:
                     wait_s = float((q.get("wait") or ["0"])[0])
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "invalid numeric query parameter: wait"})
+                try:
                     if wait_s > 0:
                         res = mcp.call_tool("sky_task_wait", {"task_id": int(task_id_s), "timeout_seconds": wait_s}, tenant_id=tid)
                     else:
@@ -207,6 +241,9 @@ def create_gateway_server(
                     return self._json(400, {"error": "invalid campaign id"})
                 try:
                     wait_s = float((q.get("wait") or ["0"])[0])
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "invalid numeric query parameter: wait"})
+                try:
                     if wait_s > 0:
                         store.wait_for_campaign(int(cid_s), tenant_id=tid, timeout=wait_s, wake_on_rescue=True)
                     res = mcp.call_tool("sky_task_status", {"campaign_id": int(cid_s)}, tenant_id=tid)
@@ -222,6 +259,31 @@ def create_gateway_server(
 
             if u.path == "/api/v1/credentials":
                 return self._json(200, mcp.call_tool("sky_credential_upsert", {"action": "list"}, tenant_id=tid))
+
+            if u.path == "/api/v1/leads":
+                try:
+                    min_score_i = int((q.get("min_score") or ["0"])[0])
+                    limit_i = int((q.get("limit") or ["50"])[0])
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "invalid numeric query parameter: min_score/limit"})
+                return self._json(
+                    200,
+                    mcp.call_tool(
+                        "sky_leads_manage",
+                        {
+                            "action": "search",
+                            "query": (q.get("q") or q.get("query") or [""])[0],
+                            "site": (q.get("site") or [""])[0],
+                            "min_score": min_score_i,
+                            "stage": (q.get("stage") or [""])[0],
+                            "limit": limit_i,
+                        },
+                        tenant_id=tid,
+                    ),
+                )
+
+            if u.path == "/api/v1/quotas":
+                return self._json(200, mcp.call_tool("sky_commander_run", {"action": "get_quotas"}, tenant_id=tid))
 
             if u.path.startswith("/api/v1/artifacts/"):
                 aid = unquote(u.path.split("/api/v1/artifacts/", 1)[1].strip("/"))
@@ -262,6 +324,84 @@ def create_gateway_server(
         def do_POST(self) -> None:
             u = urlparse(self.path)
 
+            def _read_body_or_form() -> dict[str, Any]:
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if "application/x-www-form-urlencoded" in ctype:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    raw_f = self.rfile.read(min(65536, max(0, n))).decode("utf-8", "ignore")
+                    parsed_f = parse_qs(raw_f)
+                    return {k: (v[0] if v else "") for k, v in parsed_f.items()}
+                return self._read_json()
+
+            # Morning device-grouped checkin actions (`/api/checkin/<batch_token>/<action>`)
+            if u.path.startswith("/api/checkin/"):
+                tail = u.path.split("/api/checkin/", 1)[1]
+                if "/" not in tail:
+                    return self._json(404, {"error": "not found"})
+                btok, action = tail.rsplit("/", 1)
+                btok = btok.strip("/")
+                def _parse_bool(val: Any, default: bool = True) -> bool:
+                    if val is None:
+                        return default
+                    if isinstance(val, bool):
+                        return val
+                    if isinstance(val, (int, float)):
+                        return bool(val)
+                    return str(val).strip().lower() not in ("false", "0", "no", "off", "")
+
+                try:
+                    info = engine.checkin.inspect_batch(btok)
+                    if info is None or not info.get("usable"):
+                        return self._json(410, {"error": "Checkin batch expired or invalid"})
+                    t_owner = str(info.get("tenant_id") or "default")
+                    guard = getattr(engine, "team_pin_guard", None)
+                    body = _read_body_or_form()
+                    client_ip = str((self.client_address or ("",))[0] or "")
+                    if action == "pin":
+                        if guard is None:
+                            return self._json(200, {"ok": True, "pin_required": False})
+                        issued = guard.issue_for_pin(
+                            str(body.get("pin") or ""),
+                            tenant_id=t_owner,
+                            device_fingerprint=self.headers.get("User-Agent") or "",
+                            rate_limit_key=f"{t_owner}:{client_ip}",
+                        )
+                        raw_resp = json.dumps({"ok": True, "expires_at": issued["expires_at"]}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw_resp)))
+                        self.send_header("Set-Cookie", issued["set_cookie"])
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(raw_resp)
+                        return
+                    if guard is not None:
+                        ver = guard.verify_cookie(
+                            self.headers.get("Cookie") or "",
+                            tenant_id=t_owner,
+                            device_fingerprint=self.headers.get("User-Agent") or "",
+                        )
+                        if not ver.get("valid"):
+                            return self._json(403, {"error": f"team_pin_required:{ver.get('reason')}"})
+                    if action == "next":
+                        return self._json(200, engine.checkin.start_next_account(btok))
+                    if action == "refresh":
+                        return self._json(200, engine.checkin.refresh_active_qr(btok))
+                    if action == "complete":
+                        return self._json(
+                            200,
+                            engine.checkin.complete_current(
+                                btok,
+                                success=_parse_bool(body.get("success"), default=True),
+                                note=str(body.get("note") or ""),
+                            ),
+                        )
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": str(exc)})
+                return self._json(404, {"error": "unknown checkin endpoint"})
+
             # One-time rescue actions (capability-token authenticated)
             if u.path.startswith("/api/rescue/"):
                 tail = u.path.split("/api/rescue/", 1)[1]
@@ -270,7 +410,39 @@ def create_gateway_server(
                 raw_tok, action = tail.rsplit("/", 1)
                 raw_tok = raw_tok.strip("/")
                 try:
-                    body = self._read_json()
+                    guard = getattr(engine, "team_pin_guard", None)
+                    info = engine.rescue.inspect_shell(raw_tok)
+                    body = _read_body_or_form()
+                    client_ip = str((self.client_address or ("",))[0] or "")
+                    if action == "pin":
+                        if info is None or not info.get("usable"):
+                            return self._json(410, {"error": "Rescue session expired or invalid"})
+                        if guard is None:
+                            return self._json(200, {"ok": True, "pin_required": False})
+                        t_owner = str(info.get("tenant_id") or "default")
+                        issued = guard.issue_for_pin(
+                            str(body.get("pin") or ""),
+                            tenant_id=t_owner,
+                            device_fingerprint=self.headers.get("User-Agent") or "",
+                            rate_limit_key=f"{t_owner}:{client_ip}",
+                        )
+                        raw_resp = json.dumps({"ok": True, "expires_at": issued["expires_at"]}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw_resp)))
+                        self.send_header("Set-Cookie", issued["set_cookie"])
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(raw_resp)
+                        return
+                    if guard is not None and info is not None:
+                        ver = guard.verify_cookie(
+                            self.headers.get("Cookie") or "",
+                            tenant_id=str(info.get("tenant_id") or "default"),
+                            device_fingerprint=self.headers.get("User-Agent") or "",
+                        )
+                        if not ver.get("valid"):
+                            return self._json(403, {"error": f"team_pin_required:{ver.get('reason')}"})
                     if action == "activate":
                         return self._json(200, engine.rescue.activate_stream(raw_tok))
                     if action == "input":
@@ -334,6 +506,12 @@ def create_gateway_server(
                     return self._json(200, mcp.call_tool("sky_credential_upsert", body, tenant_id=tid))
                 if u.path == "/api/v1/missions":
                     return self._json(200, mcp.call_tool("sky_mission_control", body, tenant_id=tid))
+                if u.path == "/api/v1/commander":
+                    return self._json(200, mcp.call_tool("sky_commander_run", body, tenant_id=tid))
+                if u.path == "/api/v1/leads":
+                    return self._json(200, mcp.call_tool("sky_leads_manage", body, tenant_id=tid))
+                if u.path == "/api/v1/checkin":
+                    return self._json(200, mcp.call_tool("sky_checkin_manage", body, tenant_id=tid))
             except PermissionError as exc:
                 return self._json(403, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001

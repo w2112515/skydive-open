@@ -49,6 +49,7 @@ from .playbook import (
     wait_until_target_ready,
 )
 from .profiles import BLOCKED_DOWNLOAD_EXTENSIONS, quarantine_dangerous_downloads
+from .site_packs import SitePackRegistry
 from .skills import (
     _run_crop_ocr,
     format_site_atlas_block,
@@ -404,6 +405,8 @@ def run_task(
     policy: Any = None,
     media_dir: Path | str | None = None,
     proxy_bridge: Any = None,
+    allow_host_web: bool | None = None,
+    site_pack_registry: SitePackRegistry | None = None,
 ) -> tuple[list, str]:
     """Execute `goal` on `desk` via VSCR Reflex Playbook -> 3-Ring Full-Duplex DeepSeek Loop.
 
@@ -547,6 +550,8 @@ def run_task(
             on_demand_sheet=on_demand_sheet,
             multi_frame=multi_frame,
             diff_crop_on_stall=diff_crop_on_stall,
+            allow_host_web=allow_host_web,
+            site_pack_registry=site_pack_registry,
         )
     finally:
         _sync_host_facts()
@@ -615,6 +620,8 @@ def _run_task_inner(
     on_demand_sheet: bool,
     multi_frame: int,
     diff_crop_on_stall: bool,
+    allow_host_web: bool | None = None,
+    site_pack_registry: SitePackRegistry | None = None,
 ) -> tuple[list, str]:
     last_win_title = initial_win_title
 
@@ -647,6 +654,13 @@ def _run_task_inner(
         except Exception:  # noqa: BLE001
             site_skills = []
     site_atlas_str = format_site_atlas_block(site, site_skills) if site else ""
+    if site and site_pack_registry is not None:
+        try:
+            pack_block = site_pack_registry.get_prompt_block(tenant_id, site)
+            if pack_block:
+                site_atlas_str = f"{site_atlas_str}\n\n{pack_block}".strip() if site_atlas_str else pack_block
+        except Exception:  # noqa: BLE001
+            pass
     if bound_credential_fields:
         cred_notice = (
             f"BOUND CREDENTIAL VAULT: fields={json.dumps(list(bound_credential_fields))} -> "
@@ -1418,6 +1432,25 @@ def _run_task_inner(
 
         # ---- Control & Meta Actions ---------------------------------------
         if kind in ("search", "fetch"):
+            host_web_blocked = (
+                allow_host_web is False
+                or (allow_host_web is None and (bool(proxy) or bool(site) or task_id is not None))
+            )
+            if host_web_blocked:
+                pending.clear()
+                _drain_stream()
+                no_change_streak += 1
+                outcome = {
+                    "changed": False,
+                    "error": "host_web_disabled_in_browser_sandbox",
+                }
+                focus_hint = (
+                    "Host-side search/fetch is disabled inside browser sandboxes to protect proxy JA4 "
+                    "and prevent data exfiltration; use the browser window directly."
+                )
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                continue
             from .websearch import fetch as _fetch
             from .websearch import search as _search
             try:
