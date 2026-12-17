@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc" xmlns:xi="http://www.w3.org/2001/XInclude">
+  <resistance>
+    <strength>0</strength>
+    <screen_edge_strength>0</screen_edge_strength>
+  </resistance>
+  <focus>
+    <focusNew>yes</focusNew>
+    <followMouse>no</followMouse>
+    <raiseOnFocus>yes</raiseOnFocus>
+  </focus>
+  <placement>
+    <policy>Smart</policy>
+    <center>yes</center>
+  </placement>
+  <desktops>
+    <number>1</number>
+    <firstdesk>1</firstdesk>
+  </desktops>
+  <applications>
+    <!-- Main browser window fills 100% of Xvfb viewport without a 26px WM titlebar cropping bottom CTAs -->
+    <application type="normal">
+      <decor>no</decor>
+      <maximized>true</maximized>
+      <focus>yes</focus>
+      <position force="yes">
+        <x>0</x>
+        <y>0</y>
+      </position>
+    </application>
+    <!-- Native GTK3 FileChooser & OAuth dialog windows stay decorated, centered, focused, and above main window -->
+    <application type="dialog">
+      <decor>yes</decor>
+      <maximized>false</maximized>
+      <focus>yes</focus>
+      <layer>above</layer>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+    </application>
+    <application type="utility">
+      <decor>yes</decor>
+      <maximized>false</maximized>
+      <focus>yes</focus>
+      <layer>above</layer>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+    </application>
+  </applications>
+</openbox_config>

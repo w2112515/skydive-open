@@ -12,16 +12,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import os
 import random
 import re
+import shutil
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from PIL import Image, ImageChops, ImageFilter
 
+from .desktop import sample_box_point
 from .grounding import local_ocr_snap, normalize_box_01
 from .pixels import dhash_bytes, hamming_distance_hex
 from .skills import (
+    _run_crop_ocr,
     check_chroma_compatible,
     check_lexical_antonym_and_label,
     compute_lab_chroma_signature,
@@ -55,7 +60,8 @@ _OPTIONAL_POPUP_DISMISS_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_HINT_RE = re.compile(
-    r"(\bpassword\b|\bpasscode\b|\bsign\s*in\b|\blog\s*in\b|密码|口令|登录)",
+    r"(\bpassword\b|\bpasscode\b|\bsign\s*in\b|\blog\s*in\b|\b2fa\b|\btotp\b|\bauthenticator\b|"
+    r"\bverification\s*code\b|密码|口令|登录|两步验证|动态码|验证码)",
     re.IGNORECASE,
 )
 _AUTH_CREDENTIAL_INPUT_RE = re.compile(
@@ -72,6 +78,174 @@ _RISK_TITLE_RE = re.compile(
     r"challenge|access denied|安全验证|验证码|扫码登录|账号异常)",
     re.IGNORECASE,
 )
+
+_READY_BADGE_RE = re.compile(
+    r"(\b100\s*%|\buploaded\b|\bupload\s+complete\b|\bprocessing\s+complete\b|"
+    r"\bready\s+to\s+(?:post|publish)\b|\bchecks?\s+complete\b|\bno\s+issues?\s+found\b|"
+    r"上传完成|上传成功|处理完成|转码完成|检测通过|可发布)",
+    re.IGNORECASE,
+)
+
+
+def pick_files_in_gtk_dialog(
+    desk: Any,
+    filenames: list[str],
+    *,
+    container_media_dir: str = "/workspace/media",
+    host_media_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Select 1 or N staged files in a single GTK3/OS file-chooser session without leaking `Ctrl+L` to the browser.
+
+    - Single file (`N == 1`): `Ctrl+L` -> `<container_media_dir>/<name>` -> `Enter`.
+    - Multi-file (`N >= 2`, e.g. carousel images): stages ordered links/copies `01_<name>`, `02_<name>`, ...
+      into `<host_media_dir>/_batch_pick/`, then in ONE dialog session navigates into
+      `<container_media_dir>/_batch_pick/` (`Enter` enters directory without closing dialog) -> `Ctrl+A` -> `Enter`.
+    """
+    clean_files: list[str] = []
+    for raw in filenames or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        base = Path(s).name.strip()
+        if not base or base in (".", "..") or ".." in base or "/" in base or "\\" in base:
+            raise ValueError(f"unsafe media filename: {raw!r}")
+        if base not in clean_files:
+            clean_files.append(base)
+    if not clean_files:
+        raise ValueError("file_dialog_pick requires at least one filename")
+
+    c_dir = (container_media_dir or getattr(desk, "container_media_dir", None) or "/workspace/media").rstrip("/")
+    h_dir = Path(host_media_dir) if host_media_dir else getattr(desk, "media_dir", None)
+
+    if h_dir is not None and Path(h_dir).exists():
+        existing_regular = [
+            f.name for f in Path(h_dir).iterdir()
+            if f.is_file() and not f.name.startswith(".")
+        ]
+        for fn in clean_files:
+            if not (Path(h_dir) / fn).is_file():
+                raise FileNotFoundError(
+                    f"staged media file not found: {fn!r} (available: {sorted(existing_regular)[:10]})"
+                )
+
+    def _type_path_clean(p_str: str) -> None:
+        try:
+            desk.type_text(p_str, allow_typo=False, clear_first=True)
+        except TypeError:
+            try:
+                desk.type_text(p_str, allow_typo=False)
+            except TypeError:
+                desk.type_text(p_str)
+
+    if hasattr(desk, "expect_visual_jump"):
+        desk.expect_visual_jump(1.2)
+
+    if len(clean_files) == 1:
+        full_path = f"{c_dir}/{clean_files[0]}"
+        desk.press("ctrl+l")
+        time.sleep(0.18)
+        _type_path_clean(full_path)
+        desk.press("Enter")
+        return {"mode": "single", "picked_files": clean_files, "dialog_target": full_path}
+
+    if h_dir is not None and Path(h_dir).exists():
+        batch_dir = Path(h_dir) / "_batch_pick"
+        shutil.rmtree(batch_dir, ignore_errors=True)
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        for idx, fn in enumerate(clean_files, start=1):
+            src_f = Path(h_dir) / fn
+            if src_f.is_file():
+                dst_f = batch_dir / f"{idx:02d}_{fn}"
+                try:
+                    os.link(src_f, dst_f)
+                except OSError:
+                    shutil.copy2(src_f, dst_f)
+
+    batch_target = f"{c_dir}/_batch_pick/"
+    desk.press("ctrl+l")
+    time.sleep(0.18)
+    _type_path_clean(batch_target)
+    desk.press("Enter")
+    time.sleep(0.28)
+    desk.press("ctrl+a")
+    time.sleep(0.12)
+    desk.press("Enter")
+    return {"mode": "batch_dir", "picked_files": clean_files, "dialog_target": batch_target}
+
+
+def wait_until_target_ready(
+    desk: Any,
+    target: str,
+    approx_box_01: dict[str, float] | None,
+    *,
+    timeout_s: float = 60.0,
+    poll_s: float = 0.45,
+    min_enabled_chroma: float = 13.5,
+    should_stop: Callable[[], bool] | None = None,
+    ocr_fn: Callable[[Image.Image], str] | None = None,
+    exclude_texts: list[str] | None = None,
+) -> dict[str, Any]:
+    """Zero-Token local rendezvous waiter for long video/media uploads & transcoding progress.
+
+    Polls CIE-Lab opponent chroma saturation (gray disabled CTA -> bright active CTA) and ROI completion OCR,
+    while aborting immediately on operator stop, CAPTCHA window titles, rate-limit banners, or error toasts.
+    """
+    del target
+    roi = normalize_box_01(approx_box_01) or {"left": 0.25, "top": 0.25, "right": 0.75, "bottom": 0.75}
+    eff_timeout = max(0.5, min(180.0, float(timeout_s)))
+    eff_poll = max(0.05, min(2.0, float(poll_s)))
+    t0 = time.time()
+    deadline = t0 + eff_timeout
+
+    img0 = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
+    base_mag = float(compute_lab_chroma_signature(img0, roi).get("chroma_mag", 0.0)) if img0 is not None else 0.0
+    polls = 0
+
+    while True:
+        if should_stop is not None and should_stop():
+            return {"ready": False, "reason": "stopped", "waited_s": round(time.time() - t0, 2)}
+
+        img = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
+        if img is not None:
+            polls += 1
+            safe, s_reason = check_risk_sentinel(desk, img, allow_overlay_latch=False)
+            if not safe and s_reason.startswith(("risk_window_title", "human_pointer")):
+                return {"ready": False, "reason": s_reason, "waited_s": round(time.time() - t0, 2)}
+
+            sig = compute_lab_chroma_signature(img, roi)
+            cur_mag = float(sig.get("chroma_mag", 0.0))
+            if cur_mag >= min_enabled_chroma and (base_mag >= min_enabled_chroma or cur_mag >= base_mag + 6.0):
+                return {
+                    "ready": True,
+                    "reason": f"chroma_enabled({base_mag:.1f}->{cur_mag:.1f})",
+                    "chroma_mag": round(cur_mag, 2),
+                    "waited_s": round(time.time() - t0, 2),
+                }
+
+            roi_txt = _run_crop_ocr(img, roi, pad_px=12, ocr_fn=ocr_fn).strip()
+            if roi_txt and _READY_BADGE_RE.search(roi_txt):
+                return {
+                    "ready": True,
+                    "reason": "ready_badge_ocr",
+                    "waited_s": round(time.time() - t0, 2),
+                }
+
+            if polls % 2 == 0:
+                banner = inspect_post_action_banners(img, ocr_fn=ocr_fn, exclude_texts=exclude_texts)
+                if banner.get("kind") in ("error_toast", "cooldown"):
+                    return {
+                        "ready": False,
+                        "reason": f"banner_{banner['kind']}:{banner.get('reason') or banner.get('raw_text', '')[:60]}",
+                        "banner": banner,
+                        "waited_s": round(time.time() - t0, 2),
+                    }
+
+        now = time.time()
+        if now >= deadline:
+            break
+        time.sleep(min(eff_poll, max(0.02, deadline - now)))
+
+    return {"ready": False, "reason": "await_ready_timeout", "waited_s": round(time.time() - t0, 2)}
 
 PATCH_W = 36
 PATCH_H = 36
@@ -437,16 +611,34 @@ def distill_semantic_sop(site: str, intent_sig: str, compiled_steps: list[dict[s
         sid = st.get("step_id")
         op = st.get("op")
         if op == "visual_click":
-            tag = "input" if st.get("is_text_input") else "click"
+            gesture = str(st.get("gesture") or "click")
+            if gesture == "hover":
+                tag = "hover"
+            elif int(st.get("button") or 1) == 3:
+                tag = "right_click"
+            elif int(st.get("clicks") or 1) >= 2:
+                tag = "double_click"
+            else:
+                tag = "input" if st.get("is_text_input") else "click"
             parts.append(f"{sid}.{tag}[{str(st.get('target_template') or 'element')[:44]}]")
+        elif op == "drag":
+            parts.append(f"{sid}.drag")
         elif op == "type":
             parts.append(f"{sid}.type({str(st.get('text_template') or '')[:32]})")
+        elif op == "type_secret":
+            parts.append(f"{sid}.type_secret({str(st.get('field') or 'password')[:24]})")
+        elif op == "type_totp":
+            parts.append(f"{sid}.type_totp")
         elif op == "press":
             parts.append(f"{sid}.press({st.get('key')})")
         elif op == "await_otp":
             parts.append(f"{sid}.await_otp(auto_type={bool(st.get('auto_type', True))})")
+        elif op == "file_dialog_pick":
+            parts.append(f"{sid}.file_dialog_pick({st.get('filenames') or st.get('media_slot')})")
+        elif op == "await_ready":
+            parts.append(f"{sid}.await_ready[{str(st.get('target_template') or 'cta')[:32]}]")
         elif op == "scroll":
-            parts.append(f"{sid}.scroll({int(st.get('dy', 0))})")
+            parts.append(f"{sid}.scroll(dy={int(st.get('dy', 0))},dx={int(st.get('dx', 0))})")
     flow = " -> ".join(parts)
     return (
         f"SEMANTIC SOP ({site or 'generic'} :: {intent_sig[:90]}): {flow}. "
@@ -462,13 +654,16 @@ def _prune_canary_entries(history: list[dict[str, Any]]) -> list[dict[str, Any]]
         act = entry.get("action") or {}
         out = entry.get("outcome") or {}
         kind = act.get("type")
-        if kind in ("checkpoint", "reset", "wait", "stopped", "search", "fetch", "human_rescued"):
+        if kind in ("checkpoint", "reset", "wait", "stopped", "search", "fetch", "human_rescued", "zoom", "budget_exceeded"):
             continue
         if kind == "done":
             break
-        if kind in ("click", "press", "scroll", "await_otp") and not out.get("changed", True):
+        if (
+            kind in ("click", "double_click", "right_click", "drag", "press", "scroll", "await_otp", "type_secret", "type_totp")
+            and not out.get("changed", True)
+        ):
             continue
-        if kind == "click":
+        if kind in ("click", "double_click", "right_click"):
             tgt_raw = str(act.get("target") or "")
             # Strip browser-chrome Save Password bubble clicks (`5x Never button in Save password popup`!)
             if _CHROME_PASSWORD_BUBBLE_RE.search(tgt_raw):
@@ -538,16 +733,16 @@ def _tag_auth_login_prefix(compiled_steps: list[dict[str, Any]]) -> None:
         st = compiled_steps[idx]
         op = st.get("op")
         tgt = str(st.get("target_template") or "")
-        if _AUTH_HINT_RE.search(tgt):
+        if _AUTH_HINT_RE.search(tgt) or op in ("type_secret", "type_totp"):
             saw_auth_marker = True
         if (
-            op in ("type", "await_otp")
+            op in ("type", "await_otp", "type_secret", "type_totp")
             and idx >= 1
             and compiled_steps[idx - 1].get("op") == "visual_click"
             and bool(compiled_steps[idx - 1].get("is_text_input"))
         ):
             prev_tgt = str(compiled_steps[idx - 1].get("target_template") or "")
-            if saw_auth_marker or _AUTH_CREDENTIAL_INPUT_RE.search(prev_tgt):
+            if saw_auth_marker or op in ("type_secret", "type_totp") or _AUTH_CREDENTIAL_INPUT_RE.search(prev_tgt):
                 saw_credential_fill = True
             continue
         if saw_auth_marker and saw_credential_fill:
@@ -558,12 +753,15 @@ def _tag_auth_login_prefix(compiled_steps: list[dict[str, Any]]) -> None:
             )
             is_enter_press = op == "press" and str(st.get("key") or "").lower() in ("enter", "return")
             if is_submit_click or is_enter_press:
-                # Look ahead for 2nd-stage password/OTP prompt (`Email -> Next -> Password -> Log in`)
+                # Look ahead for 2nd-stage password/OTP/TOTP prompt (`Email -> Next -> Password -> Log in -> 2FA`)
                 has_stage2 = (
-                    idx + 2 < scan_limit
+                    idx + 2 < len(compiled_steps)
                     and compiled_steps[idx + 1].get("op") == "visual_click"
                     and bool(compiled_steps[idx + 1].get("is_text_input"))
-                    and bool(_AUTH_HINT_RE.search(str(compiled_steps[idx + 1].get("target_template") or "")))
+                    and (
+                        bool(_AUTH_HINT_RE.search(str(compiled_steps[idx + 1].get("target_template") or "")))
+                        or compiled_steps[idx + 2].get("op") in ("type_secret", "type_totp", "await_otp")
+                    )
                 )
                 if not has_stage2:
                     auth_end = idx
@@ -659,8 +857,8 @@ def compile_playbook_from_run(
                 continue
             return None
 
-        if kind == "click":
-            box = normalize_box_01(grounded.get("box") or act.get("approx_box"))
+        if kind in ("click", "double_click", "right_click", "hover"):
+            box = normalize_box_01(grounded.get("box") or act.get("approx_box") or act.get("box"))
             gx = grounded.get("x")
             gy = grounded.get("y")
             if box is None and gx is not None and gy is not None:
@@ -729,12 +927,18 @@ def compile_playbook_from_run(
             raw_target = str(act.get("target") or "")
             target_txt = _templatize_text(raw_target, val_to_slot)
             is_opt = bool(act.get("optional")) or bool(_OPTIONAL_POPUP_DISMISS_RE.search(raw_target))
-
-            compiled_steps.append({
+            raw_btn = act.get("button")
+            btn_num = (
+                3
+                if (kind == "right_click" or str(raw_btn or "").lower() in ("right", "3", "secondary"))
+                else (2 if str(raw_btn or "").lower() in ("middle", "2") else 1)
+            )
+            n_clicks = 2 if kind == "double_click" else max(1, min(3, int(act.get("clicks") or 1)))
+            vc_step: dict[str, Any] = {
                 "step_id": len(compiled_steps) + 1,
                 "op": "visual_click",
                 "target_template": target_txt,
-                "is_text_input": bool(act.get("is_text_input")),
+                "is_text_input": bool(act.get("is_text_input")) and kind != "hover",
                 "optional": is_opt,
                 "locator": {
                     "prior_box": box,
@@ -749,15 +953,65 @@ def compile_playbook_from_run(
                     "landmark": encode_landmark_anchor(box, w, h),
                     "min_ncc_score": 0.78,
                 },
+            }
+            if kind == "hover":
+                vc_step["gesture"] = "hover"
+            if btn_num != 1:
+                vc_step["button"] = btn_num
+            if n_clicks != 1:
+                vc_step["clicks"] = n_clicks
+            if act.get("clear_first"):
+                vc_step["clear_first"] = True
+            compiled_steps.append(vc_step)
+
+        elif kind == "drag":
+            fb = normalize_box_01(grounded.get("from_box") or act.get("from_box") or act.get("start_box"))
+            tb = normalize_box_01(grounded.get("to_box") or act.get("to_box") or act.get("end_box"))
+            if fb is None and grounded.get("x1") is not None and grounded.get("y1") is not None:
+                x1n, y1n = float(grounded["x1"]) / max(1, w), float(grounded["y1"]) / max(1, h)
+                fb = normalize_box_01({"left": x1n - 0.02, "right": x1n + 0.02, "top": y1n - 0.02, "bottom": y1n + 0.02})
+            if tb is None and grounded.get("x2") is not None and grounded.get("y2") is not None:
+                x2n, y2n = float(grounded["x2"]) / max(1, w), float(grounded["y2"]) / max(1, h)
+                tb = normalize_box_01({"left": x2n - 0.02, "right": x2n + 0.02, "top": y2n - 0.02, "bottom": y2n + 0.02})
+            if fb is None or tb is None:
+                return None
+            compiled_steps.append({
+                "step_id": len(compiled_steps) + 1,
+                "op": "drag",
+                "target_template": _templatize_text(str(act.get("target") or ""), val_to_slot),
+                "from_box": fb,
+                "to_box": tb,
             })
 
         elif kind == "type":
             txt = _templatize_text(str(act.get("text") or ""), val_to_slot)
-            compiled_steps.append({
+            t_step: dict[str, Any] = {
                 "step_id": len(compiled_steps) + 1,
                 "op": "type",
                 "text_template": txt,
-            })
+            }
+            if act.get("clear_first"):
+                t_step["clear_first"] = True
+            compiled_steps.append(t_step)
+
+        elif kind == "type_secret":
+            ts_step: dict[str, Any] = {
+                "step_id": len(compiled_steps) + 1,
+                "op": "type_secret",
+                "field": str(act.get("field") or "password"),
+            }
+            if act.get("clear_first"):
+                ts_step["clear_first"] = True
+            compiled_steps.append(ts_step)
+
+        elif kind == "type_totp":
+            tt_step: dict[str, Any] = {
+                "step_id": len(compiled_steps) + 1,
+                "op": "type_totp",
+            }
+            if act.get("clear_first"):
+                tt_step["clear_first"] = True
+            compiled_steps.append(tt_step)
 
         elif kind == "press":
             compiled_steps.append({
@@ -767,11 +1021,18 @@ def compile_playbook_from_run(
             })
 
         elif kind == "scroll":
-            compiled_steps.append({
+            default_dy = 0.0 if ("dx" in act and "dy" not in act) else 400.0
+            sc_step: dict[str, Any] = {
                 "step_id": len(compiled_steps) + 1,
                 "op": "scroll",
-                "dy": float(act.get("dy", 400)),
-            })
+                "dy": float(act.get("dy", default_dy)),
+            }
+            if float(act.get("dx", 0.0)) != 0.0:
+                sc_step["dx"] = float(act.get("dx", 0.0))
+            sc_box = normalize_box_01(grounded.get("box") or act.get("approx_box") or act.get("box"))
+            if sc_box is not None:
+                sc_step["target_box"] = sc_box
+            compiled_steps.append(sc_step)
 
         elif kind == "await_otp":
             compiled_steps.append({
@@ -782,11 +1043,28 @@ def compile_playbook_from_run(
             })
 
         elif kind == "file_dialog_pick":
+            raw_fns = act.get("filenames")
+            if isinstance(raw_fns, list) and raw_fns:
+                fn_templates = [_templatize_text(Path(str(x)).name, val_to_slot) for x in raw_fns if str(x).strip()]
+            else:
+                single_s = str(act.get("media_slot") or act.get("path") or "").strip()
+                fn_templates = [_templatize_text(Path(single_s).name, val_to_slot)] if single_s else []
             compiled_steps.append({
                 "step_id": len(compiled_steps) + 1,
                 "op": "file_dialog_pick",
-                "media_slot": _templatize_text(str(act.get("media_slot") or act.get("path") or ""), val_to_slot),
+                "filenames": fn_templates,
+                "media_slot": fn_templates[0] if fn_templates else "",
                 "loop_param": act.get("loop_param"),
+            })
+
+        elif kind == "await_ready":
+            ar_box = normalize_box_01(grounded.get("box") or act.get("approx_box") or act.get("box"))
+            compiled_steps.append({
+                "step_id": len(compiled_steps) + 1,
+                "op": "await_ready",
+                "target_template": _templatize_text(str(act.get("target") or ""), val_to_slot),
+                "target_box": ar_box,
+                "timeout_s": float(act.get("timeout_s") or 60.0),
             })
         else:
             return None
@@ -1069,7 +1347,7 @@ class ReflexRunner:
                     return idx
                 if not st.get("optional"):
                     skipped_required_click = True
-            elif op in ("type", "await_otp", "file_dialog_pick"):
+            elif op in ("type", "type_secret", "type_totp", "await_otp", "file_dialog_pick"):
                 # Allow crossing `auth_login` inputs ONLY via `_find_post_auth_skip_step` above; never leapfrog same-form inputs!
                 break
         return None
@@ -1084,6 +1362,7 @@ class ReflexRunner:
         step_offset: int = 0,
         media_dir: str = "/workspace/media",
         mailbox_fetcher: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        secret_resolver: Callable[[str], tuple[str, dict[str, Any]]] | None = None,
         container_box_01: dict[str, float] | None = None,
         shuffle_inputs: bool = False,
         goal: str = "",
@@ -1109,6 +1388,10 @@ class ReflexRunner:
 
         idx = max(0, int(start_step))
         first_frame_guard = True
+        input_focused = False
+        recent_file_upload = False
+        address_bar_armed = False
+        verified_address_bar_url = ""
         while idx < len(steps):
             st = steps[idx]
             if self.should_stop is not None and self.should_stop():
@@ -1140,6 +1423,8 @@ class ReflexRunner:
                 }
 
             op = st.get("op")
+            if op != "press":
+                address_bar_armed = False
             base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
             prev_clip = desk.read_clipboard() if hasattr(desk, "read_clipboard") else ""
 
@@ -1151,6 +1436,36 @@ class ReflexRunner:
                     recorded_viewport=rec_vp,
                     container_box_01=container_box_01,
                 )
+                if hit_box is None and recent_file_upload and not bool(st.get("is_text_input")):
+                    # Post-upload CTA may still be gray/disabled while video transcodes -> wait locally in 0 Tokens!
+                    loc_pb = normalize_box_01((st.get("locator") or {}).get("prior_box"))
+                    r_wait = wait_until_target_ready(
+                        desk,
+                        target_txt,
+                        loc_pb,
+                        timeout_s=float(os.environ.get("SKY_UPLOAD_READY_TIMEOUT", "45.0")),
+                        should_stop=self.should_stop,
+                        ocr_fn=self.ocr_fn,
+                        exclude_texts=typed_texts,
+                    )
+                    if (r_wait.get("banner") or {}).get("kind") == "cooldown":
+                        b_cd = r_wait["banner"]
+                        return "cooldown", history, {
+                            "retry_after_s": int(b_cd.get("retry_after_s") or 180),
+                            "reason": str(b_cd.get("raw_text") or "rate_limited"),
+                            "clipboard_history": clipboard_history,
+                            "step_images": reflex_step_images,
+                        }
+                    if r_wait.get("ready"):
+                        img = desk.get_pil_image() if hasattr(desk, "get_pil_image") else img
+                        if img is not None:
+                            hit_box, match_source, match_conf, target_txt = self._match_visual_click(
+                                img,
+                                st,
+                                runtime_params,
+                                recorded_viewport=rec_vp,
+                                container_box_01=container_box_01,
+                            )
                 if hit_box is None:
                     # Teleo-Reactive Skip 1: Already logged-in account skips `auth_login` prefix in 0 Tokens!
                     if idx == 0 and st.get("block") == "auth_login":
@@ -1172,9 +1487,51 @@ class ReflexRunner:
                     }
 
                 is_input = bool(st.get("is_text_input"))
+                gesture = str(st.get("gesture") or "click")
+                btn_num = int(st.get("button") or 1)
+                n_clicks = max(1, int(st.get("clicks") or 1))
+                clear_first_click = bool(st.get("clear_first", False))
+                if gesture != "hover":
+                    input_focused = bool(is_input and btn_num == 1)
+                    address_bar_armed = False
+
+                if gesture == "hover":
+                    if hasattr(desk, "hover_box"):
+                        px, py = desk.hover_box(hit_box)
+                    else:
+                        px, py = sample_box_point(hit_box, desk.width, desk.height, rng=self.rng)
+                        if hasattr(desk, "hover"):
+                            desk.hover(px, py)
+                        else:
+                            desk.move_to(px, py)
+                    _, changed, waited = desk.wait_for_change(since=base_seq, fast_focus=True, timeout=0.8)
+                    step_no_cur = step_offset + len(history)
+                    reflex_step_images[step_no_cur] = img
+                    history.append({
+                        "step": step_no_cur,
+                        "action": {"type": "hover", "target": target_txt, "reflex": True},
+                        "grounded": {"box": hit_box, "x": round(px, 1), "y": round(py, 1),
+                                     "confidence": match_conf, "source": match_source},
+                        "outcome": {"changed": changed, "wait_s": round(waited, 2), "reflex": True},
+                    })
+                    idx += 1
+                    continue
+
+                if not is_input:
+                    recent_file_upload = False
                 if not is_input and hasattr(desk, "expect_visual_jump"):
                     desk.expect_visual_jump(0.8)
-                px, py = desk.click_box(hit_box)
+                if n_clicks == 2 and btn_num == 1 and hasattr(desk, "double_click_box"):
+                    px, py = desk.double_click_box(hit_box)
+                elif btn_num == 3 and n_clicks == 1 and hasattr(desk, "right_click_box"):
+                    px, py = desk.right_click_box(hit_box)
+                elif btn_num != 1 or n_clicks != 1:
+                    try:
+                        px, py = desk.click_box(hit_box, button=btn_num, clicks=n_clicks)
+                    except TypeError:
+                        px, py = desk.click_box(hit_box)
+                else:
+                    px, py = desk.click_box(hit_box)
                 if (
                     is_input
                     and getattr(desk, "cursor_focus_verify", False)
@@ -1187,6 +1544,12 @@ class ReflexRunner:
                     px = max(2.0, min(desk.width - 3.0, cx_px + 6.0))
                     py = max(2.0, min(desk.height - 3.0, cy_px))
                     desk.click(px, py)
+                if clear_first_click:
+                    if hasattr(desk, "clear_focused_input"):
+                        desk.clear_focused_input()
+                    else:
+                        desk.press("ctrl+a")
+                        desk.press("BackSpace")
                 _, changed, waited = desk.wait_for_change(
                     since=base_seq,
                     fast_focus=is_input,
@@ -1203,9 +1566,26 @@ class ReflexRunner:
                         out_dict["changed"] = True
                 step_no_cur = step_offset + len(history)
                 reflex_step_images[step_no_cur] = img
+                rec_act_type = (
+                    "right_click"
+                    if (btn_num == 3 and n_clicks == 1)
+                    else ("double_click" if (n_clicks == 2 and btn_num == 1) else "click")
+                )
+                rec_act: dict[str, Any] = {
+                    "type": rec_act_type,
+                    "target": target_txt,
+                    "is_text_input": is_input,
+                    "reflex": True,
+                }
+                if rec_act_type == "click" and btn_num != 1:
+                    rec_act["button"] = "right" if btn_num == 3 else btn_num
+                if rec_act_type == "click" and n_clicks != 1:
+                    rec_act["clicks"] = n_clicks
+                if clear_first_click:
+                    rec_act["clear_first"] = True
                 history.append({
                     "step": step_no_cur,
-                    "action": {"type": "click", "target": target_txt, "is_text_input": is_input, "reflex": True},
+                    "action": rec_act,
                     "grounded": {"box": hit_box, "x": round(px, 1), "y": round(py, 1),
                                  "confidence": match_conf, "source": match_source},
                     "outcome": out_dict,
@@ -1221,20 +1601,141 @@ class ReflexRunner:
                         "step_images": reflex_step_images,
                     }
 
+            elif op == "drag":
+                input_focused = False
+                fb = normalize_box_01(st.get("from_box"))
+                tb = normalize_box_01(st.get("to_box"))
+                if fb is None or tb is None:
+                    return "handoff", history, {
+                        "handoff_step": idx,
+                        "reason": "invalid_drag_boxes",
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                if hasattr(desk, "drag_box_to_box"):
+                    (x1, y1), (x2, y2) = desk.drag_box_to_box(fb, tb)
+                else:
+                    x1, y1 = sample_box_point(fb, desk.width, desk.height, rng=self.rng)
+                    x2, y2 = sample_box_point(tb, desk.width, desk.height, rng=self.rng)
+                    desk.drag(x1, y1, x2, y2)
+                _, changed, waited = desk.wait_for_change(since=base_seq, timeout=3.5)
+                step_no_cur = step_offset + len(history)
+                reflex_step_images[step_no_cur] = img
+                history.append({
+                    "step": step_no_cur,
+                    "action": {"type": "drag", "from_box": fb, "to_box": tb, "reflex": True},
+                    "grounded": {"from_box": fb, "to_box": tb,
+                                 "x1": round(x1, 1), "y1": round(y1, 1),
+                                 "x2": round(x2, 1), "y2": round(y2, 1),
+                                 "source": "reflex_drag"},
+                    "outcome": {"changed": changed, "wait_s": round(waited, 2), "reflex": True},
+                })
+
             elif op == "type":
+                input_focused = True
                 txt = _render_template(str(st.get("text_template") or ""), runtime_params)
+                clear_first_t = bool(st.get("clear_first", False))
                 if len(txt.strip()) >= 8:
                     typed_texts.append(txt)
+                if clear_first_t:
+                    if hasattr(desk, "clear_focused_input"):
+                        desk.clear_focused_input()
+                    else:
+                        desk.press("ctrl+a")
+                        desk.press("BackSpace")
                 desk.type_text(txt)
                 _, changed, waited = desk.wait_for_change(since=base_seq, fast_focus=True, timeout=0.6)
+                t_act: dict[str, Any] = {"type": "type", "text": txt, "reflex": True}
+                if clear_first_t:
+                    t_act["clear_first"] = True
                 history.append({
                     "step": step_offset + len(history),
-                    "action": {"type": "type", "text": txt, "reflex": True},
+                    "action": t_act,
                     "outcome": {"changed": changed, "wait_s": round(waited, 2), "reflex": True},
+                })
+
+            elif op in ("type_secret", "type_totp"):
+                if secret_resolver is None:
+                    return "handoff", history, {
+                        "handoff_step": idx,
+                        "reason": "no_secret_resolver",
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                focus_ok = (
+                    desk.cursor_shape() in ("ibeam", "wait", "")
+                    if (getattr(desk, "cursor_focus_verify", False) and hasattr(desk, "cursor_shape"))
+                    else (bool(input_focused) or (hasattr(desk, "cursor_shape") and desk.cursor_shape() == "ibeam"))
+                )
+                if not focus_ok:
+                    return "handoff", history, {
+                        "handoff_step": idx,
+                        "reason": "unfocused_secret_field_refused",
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                req_field = "totp" if op == "type_totp" else str(st.get("field") or "password")
+                clear_first_s = bool(st.get("clear_first", False))
+                cur_win_t = ""
+                if hasattr(desk, "window_titles"):
+                    wt_list = desk.window_titles() or []
+                    cur_win_t = str(wt_list[0]) if wt_list else ""
+                # Only pass `active_url` when explicitly captured from the browser address bar (`ctrl+l -> ctrl+c`),
+                # never from arbitrary share-link clipboard contents!
+                sec_ctx = {"active_url": verified_address_bar_url, "window_title": cur_win_t}
+                try:
+                    try:
+                        secret_val, secret_meta = secret_resolver(req_field, sec_ctx)  # type: ignore[call-arg]
+                    except TypeError:
+                        secret_val, secret_meta = secret_resolver(req_field)
+                except (KeyError, PermissionError, ValueError) as exc:
+                    return "handoff", history, {
+                        "handoff_step": idx,
+                        "reason": f"reflex_secret_error:{type(exc).__name__}:{exc}",
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                if hasattr(desk, "type_secret_physical"):
+                    desk.type_secret_physical(secret_val, clear_first=clear_first_s)
+                else:
+                    if clear_first_s and hasattr(desk, "clear_focused_input"):
+                        desk.clear_focused_input()
+                    desk.type_text(secret_val, allow_typo=False)
+                input_focused = True
+                _, changed, waited = desk.wait_for_change(since=base_seq, fast_focus=True, timeout=0.6)
+                s_act: dict[str, Any] = {"type": op, "reflex": True}
+                if op == "type_secret":
+                    s_act["field"] = req_field
+                if clear_first_s:
+                    s_act["clear_first"] = True
+                s_out: dict[str, Any] = {"changed": changed, "wait_s": round(waited, 2), "reflex": True}
+                if op == "type_totp":
+                    s_out["totp_filled"] = True
+                    if secret_meta.get("remaining_s") is not None:
+                        s_out["totp_remaining_s"] = int(secret_meta["remaining_s"])
+                else:
+                    s_out["secret_filled"] = True
+                    s_out["field"] = req_field
+                history.append({
+                    "step": step_offset + len(history),
+                    "action": s_act,
+                    "outcome": s_out,
                 })
 
             elif op == "press":
                 key = str(st.get("key") or "Enter")
+                norm_k = key.lower().replace(" ", "")
+                was_armed = address_bar_armed
+                if norm_k in ("ctrl+l", "control+l", "alt+d", "meta+l"):
+                    address_bar_armed = True
+                elif norm_k in ("ctrl+c", "control+c", "meta+c") and was_armed:
+                    address_bar_armed = True
+                else:
+                    address_bar_armed = False
+                if key.lower() == "tab":
+                    input_focused = True
+                elif key.lower() in ("enter", "return", "escape", "esc"):
+                    input_focused = False
                 is_copy_chord = "c" in key.lower() and ("ctrl" in key.lower() or "control" in key.lower())
                 if key.lower() in ("enter", "return") and hasattr(desk, "expect_visual_jump"):
                     desk.expect_visual_jump(1.0)
@@ -1249,6 +1750,9 @@ class ReflexRunner:
                         out_p["clipboard"] = clean_clip
                         changed = True
                         out_p["changed"] = True
+                        if address_bar_armed and is_copy_chord and clean_clip.startswith(("http://", "https://")):
+                            verified_address_bar_url = clean_clip
+                            address_bar_armed = False
                 history.append({
                     "step": step_offset + len(history),
                     "action": {"type": "press", "key": key, "reflex": True},
@@ -1263,12 +1767,29 @@ class ReflexRunner:
                     }
 
             elif op == "scroll":
-                dy = float(st.get("dy", 400))
-                desk.scroll(dy)
+                input_focused = False
+                dy = float(st.get("dy", 0.0))
+                dx = float(st.get("dx", 0.0))
+                tb = normalize_box_01(st.get("target_box"))
+                sx, sy = (sample_box_point(tb, desk.width, desk.height, rng=self.rng) if tb else (None, None))
+                try:
+                    desk.scroll(dy, dx=dx, x=sx, y=sy)
+                except TypeError:
+                    desk.scroll(dy)
                 _, changed, waited = desk.wait_for_change(since=base_seq, timeout=2.0)
+                sc_act: dict[str, Any] = {"type": "scroll", "dy": dy, "reflex": True}
+                if dx != 0.0:
+                    sc_act["dx"] = dx
+                if tb is not None:
+                    sc_act["approx_box"] = [
+                        round(tb["left"] * 1000, 1),
+                        round(tb["top"] * 1000, 1),
+                        round(tb["right"] * 1000, 1),
+                        round(tb["bottom"] * 1000, 1),
+                    ]
                 history.append({
                     "step": step_offset + len(history),
-                    "action": {"type": "scroll", "dy": dy, "reflex": True},
+                    "action": sc_act,
                     "outcome": {"changed": changed, "wait_s": round(waited, 2), "reflex": True},
                 })
 
@@ -1313,28 +1834,111 @@ class ReflexRunner:
                 })
 
             elif op == "file_dialog_pick":
+                input_focused = False
                 loop_key = st.get("loop_param")
                 if loop_key:
                     raw_files = runtime_params.get(loop_key)
-                    file_list = list(raw_files) if isinstance(raw_files, (list, tuple)) else ([str(raw_files)] if raw_files else [])
+                    if isinstance(raw_files, (list, tuple)):
+                        file_list = [str(x) for x in raw_files if str(x).strip()]
+                    elif isinstance(raw_files, str) and "," in raw_files:
+                        file_list = [p.strip() for p in raw_files.split(",") if p.strip()]
+                    else:
+                        file_list = [str(raw_files)] if raw_files else []
+                elif isinstance(st.get("filenames"), list) and st["filenames"]:
+                    file_list = [
+                        _render_template(str(fn_tpl), runtime_params)
+                        for fn_tpl in st["filenames"]
+                        if str(fn_tpl).strip()
+                    ]
                 else:
                     fname_single = _render_template(str(st.get("media_slot") or ""), runtime_params)
                     file_list = [fname_single] if fname_single else []
-                for fname in file_list:
-                    full_path = f"{media_dir.rstrip('/')}/{str(fname).lstrip('/')}"
-                    desk.press("ctrl+l")
-                    time.sleep(0.18)
-                    try:
-                        desk.type_text(full_path, allow_typo=False)
-                    except TypeError:
-                        desk.type_text(full_path)
-                    desk.press("Enter")
-                    _, changed, waited = desk.wait_for_change(since=base_seq, timeout=3.5)
-                    history.append({
-                        "step": step_offset + len(history),
-                        "action": {"type": "file_dialog_pick", "path": full_path, "reflex": True},
-                        "outcome": {"changed": changed, "wait_s": round(waited, 2), "reflex": True},
-                    })
+
+                try:
+                    pick_res = pick_files_in_gtk_dialog(
+                        desk,
+                        file_list,
+                        container_media_dir=media_dir,
+                        host_media_dir=getattr(desk, "media_dir", None),
+                    )
+                except (ValueError, FileNotFoundError) as exc:
+                    return "handoff", history, {
+                        "handoff_step": idx,
+                        "reason": f"reflex_file_pick_error:{exc}",
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                recent_file_upload = True
+                _, changed, waited = desk.wait_for_change(since=base_seq, timeout=3.5)
+                history.append({
+                    "step": step_offset + len(history),
+                    "action": {
+                        "type": "file_dialog_pick",
+                        "filenames": pick_res["picked_files"],
+                        "path": pick_res["dialog_target"],
+                        "reflex": True,
+                    },
+                    "outcome": {
+                        "changed": changed,
+                        "wait_s": round(waited, 2),
+                        "picked_files": pick_res["picked_files"],
+                        "pick_mode": pick_res["mode"],
+                        "reflex": True,
+                    },
+                })
+
+            elif op == "await_ready":
+                ar_target = _render_template(str(st.get("target_template") or ""), runtime_params)
+                ar_box = normalize_box_01(st.get("target_box"))
+                ar_timeout = float(st.get("timeout_s") or 60.0)
+                r_wait = wait_until_target_ready(
+                    desk,
+                    ar_target,
+                    ar_box,
+                    timeout_s=ar_timeout,
+                    should_stop=self.should_stop,
+                    ocr_fn=self.ocr_fn,
+                    exclude_texts=typed_texts,
+                )
+                if r_wait.get("reason") == "stopped":
+                    return "stopped", history, {
+                        "stopped_at": idx,
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                if (r_wait.get("banner") or {}).get("kind") == "cooldown":
+                    b_cd = r_wait["banner"]
+                    return "cooldown", history, {
+                        "retry_after_s": int(b_cd.get("retry_after_s") or 180),
+                        "reason": str(b_cd.get("raw_text") or "rate_limited"),
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                history.append({
+                    "step": step_offset + len(history),
+                    "action": {
+                        "type": "await_ready",
+                        "target": ar_target,
+                        "timeout_s": ar_timeout,
+                        "reflex": True,
+                    },
+                    "grounded": {"box": ar_box, "source": "reflex_await_ready"},
+                    "outcome": {
+                        "changed": bool(r_wait.get("ready")),
+                        "ready": bool(r_wait.get("ready")),
+                        "wait_s": r_wait.get("waited_s", 0.0),
+                        "reason": r_wait.get("reason"),
+                        "reflex": True,
+                    },
+                })
+                if not r_wait.get("ready"):
+                    return "handoff", history, {
+                        "handoff_step": idx,
+                        "reason": f"await_ready_failed:{r_wait.get('reason')}",
+                        "clipboard_history": clipboard_history,
+                        "step_images": reflex_step_images,
+                    }
+                recent_file_upload = False
 
             idx += 1
 
@@ -1388,6 +1992,7 @@ class ReflexRunner:
         anchor_box_01: dict[str, float] | None = None,
         step_offset: int = 0,
         mailbox_fetcher: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        secret_resolver: Callable[[str], tuple[str, dict[str, Any]]] | None = None,
         prior_replies: list[str] | None = None,
         shuffle_inputs: bool = False,
     ) -> tuple[str, list[dict], dict[str, Any]]:
@@ -1455,6 +2060,7 @@ class ReflexRunner:
             call_args,
             step_offset=step_offset,
             mailbox_fetcher=mailbox_fetcher,
+            secret_resolver=secret_resolver,
             container_box_01=anchor_box_01,
             shuffle_inputs=shuffle_inputs,
         )

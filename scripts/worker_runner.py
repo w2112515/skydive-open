@@ -16,8 +16,14 @@ sys.path.insert(0, str(ROOT / "src"))
 from sky.desktop import Desktop  # noqa: E402
 from sky.egress import preflight_egress_gate  # noqa: E402
 from sky.orchestrator import history_from_steps, run_task  # noqa: E402
+from sky.planner_deepseek import compact_step_line  # noqa: E402
 from sky.policy import Policy  # noqa: E402
 from sky.profiles import ProfileStore  # noqa: E402
+from sky.scheduler import (  # noqa: E402
+    harvest_new_task_artifacts,
+    hydrate_account_episodic_context,
+    snapshot_safe_media_files,
+)
 from sky.tasks import TaskStore  # noqa: E402
 
 INPUT_XY = (460, 419)
@@ -116,6 +122,7 @@ def main() -> int:
             )
 
         from sky.campaign import TenantMemoryStore, on_campaign_task_finished
+        from sky.credentials import CredentialVault
         from sky.mailbox import MailboxVault, poll_verification
 
         mem_store = TenantMemoryStore(pstore.root)
@@ -176,17 +183,65 @@ def main() -> int:
 
             mailbox_fetcher = _fetch_otp
 
+        secret_resolver = None
+        bound_credential_fields: list[str] = []
+        if profile.credential_ref:
+            c_ref = str(profile.credential_ref)
+            cred_vault = CredentialVault(pstore.root)
+            bound_credential_fields = cred_vault.available_fields(tenant_id, c_ref)
+
+            def _resolve_secret(field_name: str, ctx: dict | None = None) -> tuple[str, dict]:
+                obs_doms = (
+                    desk._bridges[-1].get_observed_domains()
+                    if (getattr(desk, "_bridges", None) and hasattr(desk._bridges[-1], "get_observed_domains"))
+                    else None
+                )
+                rec_doms = (
+                    desk._bridges[-1].get_recent_domains()
+                    if (getattr(desk, "_bridges", None) and hasattr(desk._bridges[-1], "get_recent_domains"))
+                    else None
+                )
+                c_map = ctx or {}
+                return cred_vault.resolve_secret(
+                    tenant_id,
+                    c_ref,
+                    field_name,
+                    current_site=site_str,
+                    observed_domains=obs_doms,
+                    recent_domains=rec_doms,
+                    active_url=str(c_map.get("active_url") or ""),
+                    window_title=str(c_map.get("window_title") or ""),
+                )
+
+            secret_resolver = _resolve_secret
+
+        prof_media_dir = pstore.media_dir(profile.name, tenant_id=tenant_id)
+        pre_media_snap = snapshot_safe_media_files(prof_media_dir)
+
         if planner_mode == "auto":
             from sky.decision import create_decision_provider
             from sky.planner_deepseek import DeepSeekPlanner
             planner = DeepSeekPlanner(reasoning_effort=os.environ.get("SKY_DEEPSEEK_EFFORT", "low"))
             jev = create_decision_provider()
-            tenant_ctx = mem_store.format_planner_context(tenant_id, site=site_str)
+            mission_row = (
+                store.get_mission(int(task["mission_id"]), tenant_id=tenant_id)
+                if task.get("mission_id")
+                else None
+            )
+            tenant_ctx = hydrate_account_episodic_context(
+                store,
+                mem_store.format_planner_context(tenant_id, site=site_str),
+                tenant_id=tenant_id,
+                profile_name=profile.name,
+                site=site_str,
+                mission=mission_row,
+            )
             history, status = run_task(
                 desk, planner, jev, task["goal"],
                 max_steps=min(18, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
                 tenant_id=tenant_id,
+                profile_name=profile.name,
                 site=site_str,
                 proxy=profile.proxy,
                 allowed_urls=allowed_urls,
@@ -196,6 +251,8 @@ def main() -> int:
                 intent_override=intent_override,
                 tenant_context=tenant_ctx,
                 mailbox_fetcher=mailbox_fetcher,
+                secret_resolver=secret_resolver,
+                bound_credential_fields=bound_credential_fields,
                 should_stop=should_stop,
                 plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
                 privacy=profile.privacy_mode,
@@ -203,6 +260,8 @@ def main() -> int:
                 dry_run=(profile.mode == "guide"),
                 review_all=(profile.mode == "review"),
                 use_sheet=os.environ.get("SKY_USE_SHEET", "0") == "1",
+                policy=policy,
+                media_dir=prof_media_dir,
             )
             p_usage = dict(planner.usage)
             j_usage = dict(jev.usage) if jev else {}
@@ -251,8 +310,29 @@ def main() -> int:
                 return 0
             status = "blocked"
 
+        harvested_arts = harvest_new_task_artifacts(
+            store,
+            tenant_id=tenant_id,
+            task_id=int(task["id"]),
+            profile_name=profile.name,
+            media_dir=prof_media_dir,
+            pre_snapshot=pre_media_snap,
+        )
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
-        report = json.dumps({"status": status, "steps": len(history), "usage": usage}, ensure_ascii=False)
+        rep_obj: dict = {"status": status, "steps": len(history), "usage": usage}
+        if harvested_arts:
+            rep_obj["artifacts_count"] = len(harvested_arts)
+        if final_status != "done":
+            last_out = (history[-1].get("outcome") or {}) if history else {}
+            rep_obj["failure_reason"] = str(
+                result_out.get("blocked_reason")
+                or last_out.get("done_reason")
+                or last_out.get("error")
+                or last_out.get("reason")
+                or f"terminal_status:{status}"
+            )[:240]
+            rep_obj["tail_steps"] = [compact_step_line(e) for e in history[-3:]]
+        report = json.dumps(rep_obj, ensure_ascii=False)
         store.finish(task["id"], final_status, report, assignment_id=args.assignment_id,
                      result=result_out.get("result"))
         on_campaign_task_finished(store, mem_store, int(task["id"]), final_status)

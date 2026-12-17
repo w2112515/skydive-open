@@ -344,7 +344,10 @@ class DeepSeekGrounder:
         # Tier 2: If no approx_box at all, ask off-thinking planner for coarse location first
         if norm_approx is None and hasattr(self.planner, "locate"):
             jpeg = prepare_planner_jpeg(img, max_width=1024, quality=78)
-            loc = self.planner.locate(jpeg, target)
+            try:
+                loc = self.planner.locate(jpeg, target, screen_size=(w, h))
+            except TypeError:
+                loc = self.planner.locate(jpeg, target)
             if loc and "x" in loc and "y" in loc:
                 cx = max(0.0, min(1.0, float(loc["x"]) / max(1, w)))
                 cy = max(0.0, min(1.0, float(loc["y"]) / max(1, h)))

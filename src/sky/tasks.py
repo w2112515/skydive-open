@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mimetypes
 import random
 import re
 import secrets
@@ -21,6 +22,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 try:
     from zoneinfo import ZoneInfo
@@ -260,6 +262,33 @@ CREATE TABLE IF NOT EXISTS visual_skills (
   UNIQUE(tenant_id, site, skill_name)
 );
 
+CREATE TABLE IF NOT EXISTS task_artifacts (
+  artifact_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  task_id INTEGER NOT NULL,
+  profile TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  sha256 TEXT NOT NULL DEFAULT '',
+  host_path TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS interaction_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  profile TEXT NOT NULL,
+  site TEXT NOT NULL DEFAULT '',
+  task_id INTEGER,
+  action_kind TEXT NOT NULL DEFAULT 'reply',
+  target_key TEXT NOT NULL DEFAULT '',
+  target_url TEXT NOT NULL DEFAULT '',
+  reply_text TEXT NOT NULL DEFAULT '',
+  created_ts REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status_site ON tasks(status, site, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_campaign ON tasks(campaign_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_profile ON tasks(tenant_id, profile, status);
@@ -268,6 +297,9 @@ CREATE INDEX IF NOT EXISTS idx_steps_task_created ON steps(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_assignments_status_hb ON assignments(status, heartbeat_at);
 CREATE INDEX IF NOT EXISTS idx_missions_wake ON missions(status, next_wake_at);
 CREATE INDEX IF NOT EXISTS idx_usage_tenant ON usage_ledger(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_task ON task_artifacts(tenant_id, task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_interactions_target ON interaction_ledger(tenant_id, site, target_key, created_ts);
+CREATE INDEX IF NOT EXISTS idx_interactions_profile ON interaction_ledger(tenant_id, profile, site, created_ts);
 """
 
 _INITIALIZED_DBS: set[tuple[str, int]] = set()
@@ -293,6 +325,53 @@ def hash_api_key(raw_key: str) -> str:
 def notify_task_state_change() -> None:
     with _TASK_EVENTS_COND:
         _TASK_EVENTS_COND.notify_all()
+
+
+def canonical_interaction_target_key(site: str, raw_url_or_text: str) -> str:
+    """Normalize thread/post URLs or card titles into a deterministic, idempotent fleet deduplication key."""
+    raw = (raw_url_or_text or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("text:"):
+        return raw[:200]
+    norm_site = (site or "generic").strip().lower()
+    if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}/[^\s]*$", raw, re.IGNORECASE):
+        raw = f"https://{raw}"
+    if raw.startswith(("http://", "https://")):
+        try:
+            u = urlparse(raw)
+        except ValueError:
+            return ""
+        host = (u.hostname or "").lower().strip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        if host == "old.reddit.com":
+            host = "reddit.com"
+        if host == "twitter.com":
+            host = "x.com"
+        path = re.sub(r"/+", "/", (u.path or "/")).rstrip("/")
+        # Reddit thread root: `/r/<sub>/comments/<post_id>[/<slug>[/<comment_id>]]` -> `reddit.com/r/<sub>/comments/<post_id>`
+        m_red = re.match(r"^(/r/[^/]+/comments/[A-Za-z0-9]+)", path, re.IGNORECASE)
+        if m_red and "reddit" in host:
+            return f"reddit.com{m_red.group(1).lower()}"
+        # X/Twitter status root: `/<handle>/status/<id>` -> `x.com/status/<id>`
+        m_x = re.search(r"/status/(\d+)", path, re.IGNORECASE)
+        if m_x and host in ("x.com", "mobile.x.com"):
+            return f"x.com/status/{m_x.group(1)}"
+        # Discourse topic root: `/t/<slug>/<topic_id>[/<floor>]` or `/t/<topic_id>` -> `<host>/t/<topic_id>`
+        m_disc = re.match(r"^/t/(?:[^/]+/)?(\d+)(?:/\d+)?$", path, re.IGNORECASE)
+        if m_disc:
+            return f"{host}/t/{m_disc.group(1)}"
+        # Xiaohongshu note root: `/explore/<note_id>` or `/discovery/item/<note_id>`
+        m_xhs = re.search(r"/(?:explore|discovery/item)/([A-Za-z0-9]+)", path)
+        if m_xhs and "xiaohongshu" in host:
+            return f"xiaohongshu.com/explore/{m_xhs.group(1)}"
+        return f"{host}{path}".lower()[:200]
+
+    norm_txt = re.sub(r"\s+", " ", raw).strip().lower()
+    if len(norm_txt) < 6:
+        return ""
+    return f"text:{norm_site}:{norm_txt[:120]}"
 
 
 class TaskStore:
@@ -1946,6 +2025,217 @@ class TaskStore:
                 (int(task_id), json.dumps(sheet, ensure_ascii=False), _now()),
             )
             self.conn.commit()
+
+    # -- downloaded task artifacts (`#20`) ----------------------------------
+    @staticmethod
+    def _public_artifact_dict(row_dict: dict[str, Any]) -> dict[str, Any]:
+        aid = str(row_dict["artifact_id"])
+        return {
+            "artifact_id": aid,
+            "tenant_id": row_dict.get("tenant_id") or "default",
+            "task_id": int(row_dict["task_id"]),
+            "profile": str(row_dict["profile"]),
+            "filename": str(row_dict["filename"]),
+            "mime_type": str(row_dict.get("mime_type") or "application/octet-stream"),
+            "size_bytes": int(row_dict.get("size_bytes") or 0),
+            "sha256": str(row_dict.get("sha256") or ""),
+            "download_path": f"/api/v1/artifacts/{aid}",
+            "created_at": row_dict.get("created_at"),
+        }
+
+    def register_artifact(
+        self,
+        *,
+        tenant_id: str,
+        task_id: int,
+        profile: str,
+        file_path: str | Path,
+    ) -> dict[str, Any]:
+        fp = Path(file_path).resolve()
+        if not fp.is_file():
+            raise FileNotFoundError(f"artifact file not found: {fp}")
+        h = hashlib.sha256()
+        size = 0
+        with fp.open("rb") as fh:
+            while True:
+                blk = fh.read(65536)
+                if not blk:
+                    break
+                size += len(blk)
+                h.update(blk)
+        sha = h.hexdigest()
+        aid = f"art_{int(task_id)}_{sha[:12]}"
+        mime = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
+        now = _now()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO task_artifacts(artifact_id, tenant_id, task_id, profile, filename, mime_type, "
+                "size_bytes, sha256, host_path, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(artifact_id) DO UPDATE SET size_bytes=excluded.size_bytes, "
+                "host_path=excluded.host_path, created_at=excluded.created_at",
+                (aid, tenant_id, int(task_id), profile, fp.name, mime, size, sha, str(fp), now),
+            )
+            self.conn.commit()
+        return self._public_artifact_dict({
+            "artifact_id": aid,
+            "tenant_id": tenant_id,
+            "task_id": int(task_id),
+            "profile": profile,
+            "filename": fp.name,
+            "mime_type": mime,
+            "size_bytes": size,
+            "sha256": sha,
+            "created_at": now,
+        })
+
+    def list_task_artifacts(self, task_id: int, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if tenant_id is not None:
+                rows = self.conn.execute(
+                    "SELECT * FROM task_artifacts WHERE task_id=? AND tenant_id=? ORDER BY created_at ASC, artifact_id ASC",
+                    (int(task_id), tenant_id),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM task_artifacts WHERE task_id=? ORDER BY created_at ASC, artifact_id ASC",
+                    (int(task_id),),
+                ).fetchall()
+        return [self._public_artifact_dict(dict(r)) for r in rows]
+
+    def get_artifact(
+        self,
+        artifact_id: str,
+        *,
+        tenant_id: str | None = None,
+        include_host_path: bool = False,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            if tenant_id is not None:
+                row = self.conn.execute(
+                    "SELECT * FROM task_artifacts WHERE artifact_id=? AND tenant_id=?",
+                    (str(artifact_id), tenant_id),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT * FROM task_artifacts WHERE artifact_id=?",
+                    (str(artifact_id),),
+                ).fetchone()
+        if not row:
+            return None
+        rd = dict(row)
+        out = self._public_artifact_dict(rd)
+        if include_host_path:
+            out["host_path"] = str(rd["host_path"])
+        return out
+
+    # -- longitudinal episodic memory & fleet anti-dogpile ledger (`#21`) ---
+    def record_interaction(
+        self,
+        *,
+        tenant_id: str,
+        profile: str,
+        site: str,
+        action_kind: str = "reply",
+        target_key: str = "",
+        target_url: str = "",
+        reply_text: str = "",
+        task_id: int | None = None,
+    ) -> int:
+        norm_site = (site or "generic").strip().lower()
+        t_url = (target_url or "").strip()[:500]
+        eff_key = (
+            canonical_interaction_target_key(norm_site, target_key)
+            if target_key
+            else canonical_interaction_target_key(norm_site, t_url)
+        )
+        r_txt = (reply_text or "").strip()[:1000]
+        now_s = _now()
+        now_ts = time.time()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO interaction_ledger(tenant_id, profile, site, task_id, action_kind, "
+                "target_key, target_url, reply_text, created_ts, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    tenant_id or "default",
+                    profile,
+                    norm_site,
+                    int(task_id) if task_id is not None else None,
+                    str(action_kind or "reply"),
+                    eff_key,
+                    t_url,
+                    r_txt,
+                    now_ts,
+                    now_s,
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def check_target_claimed(
+        self,
+        tenant_id: str,
+        site: str,
+        target_key_or_url: str,
+        *,
+        profile: str | None = None,
+        fleet_dedup: bool = True,
+        within_seconds: float = 30 * 86400.0,
+    ) -> dict[str, Any] | None:
+        """Return existing engagement record if `(tenant_id, site, target_key)` was already engaged by this profile or fleet."""
+        norm_site = (site or "generic").strip().lower()
+        eff_key = (
+            target_key_or_url
+            if target_key_or_url.startswith("text:")
+            else canonical_interaction_target_key(norm_site, target_key_or_url)
+        )
+        if not eff_key:
+            return None
+        cutoff = time.time() - max(0.0, float(within_seconds))
+        with self._lock:
+            if fleet_dedup or not profile:
+                row = self.conn.execute(
+                    "SELECT * FROM interaction_ledger "
+                    "WHERE tenant_id=? AND site=? AND target_key=? AND created_ts>=? "
+                    "AND action_kind IN ('reply', 'post') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (tenant_id or "default", norm_site, eff_key, cutoff),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT * FROM interaction_ledger "
+                    "WHERE tenant_id=? AND site=? AND profile=? AND target_key=? AND created_ts>=? "
+                    "AND action_kind IN ('reply', 'post') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (tenant_id or "default", norm_site, profile, eff_key, cutoff),
+                ).fetchone()
+        return dict(row) if row else None
+
+    def list_recent_interactions(
+        self,
+        tenant_id: str,
+        *,
+        site: str = "",
+        profile: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        norm_site = (site or "").strip().lower()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tenant_id or "default"]
+        if norm_site:
+            clauses.append("site=?")
+            args.append(norm_site)
+        if profile:
+            clauses.append("profile=?")
+            args.append(profile)
+        args.append(max(1, min(200, int(limit))))
+        sql = (
+            f"SELECT * FROM interaction_ledger WHERE {' AND '.join(clauses)} "
+            "ORDER BY id DESC LIMIT ?"
+        )
+        with self._lock:
+            rows = self.conn.execute(sql, args).fetchall()
+        return [dict(r) for r in reversed(rows)]
 
     def close(self) -> None:
         with self._lock:

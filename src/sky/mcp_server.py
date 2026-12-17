@@ -16,13 +16,21 @@ import base64
 import json
 import os
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urljoin, urlparse
+
+import requests
 
 from .campaign import plan_and_enqueue_campaign
+from .mailbox import validate_public_mailbox_host
 from .profiles import Profile, ProfileStore
+from .rescue import normalize_public_base_url
 from .scheduler import SkyServiceEngine
 from .tasks import TaskStore
+from .ui import render_rescue_html
 
 PROTOCOL_VERSION = "2025-03-26"
 
@@ -35,6 +43,128 @@ def _opt_float(args: dict[str, Any], key: str, default: float) -> float:
 def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
     v = args.get(key)
     return default if v is None else int(v)
+
+
+def _stream_public_media_url(source_url: str, *, max_bytes: int = 150 * 1024 * 1024):
+    """Stream media from a public HTTP(S) URL with per-hop DNS/IP SSRF validation and size cap."""
+    cur_url = (source_url or "").strip()
+    if not cur_url.startswith(("https://", "http://")):
+        raise ValueError("`source_url` must start with https:// or http://")
+
+    for _hop in range(4):
+        pu = urlparse(cur_url)
+        if (pu.scheme or "").lower() not in ("https", "http") or not pu.hostname:
+            raise ValueError(f"invalid `source_url`: {cur_url!r}")
+        port = pu.port or (443 if pu.scheme.lower() == "https" else 80)
+        validate_public_mailbox_host(pu.hostname, port=port)
+        resp = requests.get(cur_url, stream=True, timeout=30.0, allow_redirects=False)
+        if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
+            nxt = urljoin(cur_url, resp.headers["Location"])
+            resp.close()
+            cur_url = nxt
+            continue
+        try:
+            resp.raise_for_status()
+            clen = resp.headers.get("Content-Length")
+            if clen and clen.isdigit() and int(clen) > max_bytes:
+                raise ValueError(f"remote media Content-Length ({clen}) exceeds {max_bytes} byte limit")
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    yield chunk
+            return
+        finally:
+            resp.close()
+    raise PermissionError("SSRF guard: too many HTTP redirects while fetching `source_url`")
+
+
+def start_local_rescue_http_server(
+    engine: SkyServiceEngine,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+) -> ThreadingHTTPServer:
+    """Start a lightweight background HTTP daemon for `/rescue/<token>` during local `stdio` MCP sessions."""
+
+    class _LocalRescueHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):  # noqa: D401
+            pass
+
+        def _send(self, code: int, body: bytes | str, ctype: str = "application/json; charset=utf-8") -> None:
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if raw:
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _json(self, code: int, payload: Any) -> None:
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+
+        def do_GET(self) -> None:
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if u.path == "/api/health":
+                return self._json(200, {"ok": True, "mode": "stdio_rescue_daemon"})
+            if u.path.startswith("/rescue/"):
+                raw_tok = u.path.split("/rescue/", 1)[1].strip("/")
+                info = engine.rescue.inspect_shell(raw_tok)
+                code = 200 if (info and info.get("usable")) else 410
+                return self._send(code, render_rescue_html(raw_tok, info), "text/html; charset=utf-8")
+            if u.path.startswith("/api/rescue/") and u.path.endswith("/frame"):
+                raw_tok = u.path.split("/api/rescue/", 1)[1].rsplit("/frame", 1)[0].strip("/")
+                nonce = (q.get("nonce") or [""])[0]
+                try:
+                    jpg = engine.rescue.grab_live_frame(raw_tok, nonce)
+                    return self._send(200, jpg, "image/jpeg")
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(500, {"error": str(exc)})
+            return self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            u = urlparse(self.path)
+            if not u.path.startswith("/api/rescue/"):
+                return self._json(404, {"error": "not found"})
+            tail = u.path.split("/api/rescue/", 1)[1]
+            if "/" not in tail:
+                return self._json(404, {"error": "not found"})
+            raw_tok, action = tail.rsplit("/", 1)
+            raw_tok = raw_tok.strip("/")
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 2 * 1024 * 1024:
+                    raise ValueError("rescue payload too large")
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                if action == "activate":
+                    return self._json(200, engine.rescue.activate_stream(raw_tok))
+                if action == "input":
+                    nonce = str(body.get("nonce") or "")
+                    return self._json(200, engine.rescue.send_input(raw_tok, nonce, body))
+                if action == "complete":
+                    act_mode = str(body.get("action") or "resume")
+                    return self._json(200, engine.rescue.complete(raw_tok, action=act_mode))
+            except PermissionError as exc:
+                return self._json(403, {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                return self._json(400, {"error": str(exc)})
+            return self._json(404, {"error": "unknown rescue action"})
+
+    srv = ThreadingHTTPServer((host, int(port)), _LocalRescueHandler)
+    actual_port = int(srv.server_address[1])
+    engine.rescue.base_url = normalize_public_base_url(
+        f"http://{host}:{actual_port}", fallback_port=actual_port
+    )
+    threading.Thread(target=srv.serve_forever, name="sky-stdio-rescue-http", daemon=True).start()
+    return srv
 
 MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -58,6 +188,10 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional host-side mailbox key registered via `sky_mailbox_upsert` (0 secrets in container)",
                 },
+                "credential_ref": {
+                    "type": "string",
+                    "description": "Optional host-side zero-knowledge credential/TOTP key registered via `sky_credential_upsert`",
+                },
                 "timezone_id": {"type": "string", "description": "IANA timezone (auto-aligned to proxy exit IP)"},
                 "locale": {"type": "string", "default": "en-US"},
                 "start_url": {"type": "string"},
@@ -75,9 +209,29 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "profile": {"type": "string"},
                 "filename": {"type": "string", "description": "Target filename inside /workspace/media/ (omit to list)"},
                 "content_base64": {"type": "string", "description": "Base64-encoded file payload"},
+                "source_url": {
+                    "type": "string",
+                    "description": "Public HTTP(S) URL streamed directly on host (SSRF-guarded, up to 150MB)",
+                },
                 "source_path": {"type": "string", "description": "Optional local path (stdio mode only)"},
             },
             "required": ["profile"],
+        },
+    },
+    {
+        "name": "sky_artifact_get",
+        "description": (
+            "List or retrieve files downloaded/exported by a task (`task_artifacts`), returning metadata and "
+            "base64 payload (or `/api/v1/artifacts/<artifact_id>` download path for large exports)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string", "description": "Specific artifact ID (e.g. 'art_12_...')"},
+                "task_id": {"type": "integer", "description": "List all artifacts produced by `task_id`"},
+                "include_base64": {"type": "boolean", "default": True},
+                "max_inline_bytes": {"type": "integer", "default": 10485760},
+            },
         },
     },
     {
@@ -127,16 +281,16 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "sky_task_wait",
         "description": (
-            "Server-side zero-Token blocking long-poll: waits up to `timeout_seconds` (max 50s) until the task "
-            "completes OR hits `waiting_rescue` (returning a one-time human `rescue_url`). Eliminates rapid polling."
+            "Server-side zero-Token blocking long-poll: waits up to `timeout_seconds` (max 50s) until a single "
+            "`task_id` OR an entire `campaign_id` completes OR hits `waiting_rescue` (returning `rescue_url`)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {"type": "integer"},
+                "task_id": {"type": "integer", "description": "Single task ID to wait on"},
+                "campaign_id": {"type": "integer", "description": "Campaign ID to wait on (wakes on wave finish or rescue)"},
                 "timeout_seconds": {"type": "number", "default": 45.0},
             },
-            "required": ["task_id"],
         },
     },
     {
@@ -169,7 +323,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "name": {"type": "string", "description": "Optional human-readable campaign label"},
                 "targets": {
                     "type": "array",
-                    "description": "List of {profile, params: {...}, proxy?, mailbox_ref?, browser_engine?, os_fingerprint?}",
+                    "description": "List of {profile, params: {...}, proxy?, mailbox_ref?, credential_ref?, browser_engine?, os_fingerprint?}",
                     "items": {"type": "object"},
                 },
                 "planner": {"type": "string", "enum": ["auto", "scripted"], "default": "auto"},
@@ -230,6 +384,29 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "sky_credential_upsert",
+        "description": (
+            "Bind, list, or delete host-only (`0o600`, 0 secrets in container/prompt/clipboard) account credentials "
+            "and RFC 6238 TOTP 2FA seeds (`otpauth://...` or Base32) for zero-knowledge `type_secret` / `type_totp` injection."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["upsert", "list", "delete"], "default": "upsert"},
+                "credential_ref": {"type": "string", "description": "Vault reference ID ([A-Za-z0-9_.-]{1,64})"},
+                "username": {"type": "string"},
+                "password": {"type": "string"},
+                "totp_secret": {"type": "string", "description": "otpauth://totp/... URI or Base32 TOTP secret"},
+                "extra_secrets": {"type": "object", "description": "Optional extra named secret fields"},
+                "allowed_domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowed target domains e.g. ['reddit.com'] (blocks cross-domain phishing exfiltration)",
+                },
+            },
+        },
+    },
+    {
         "name": "sky_mission_control",
         "description": "Inspect/pause/resume/stop `pulse_24x7` missions and query tenant `usage_ledger` & VSCR playbooks.",
         "inputSchema": {
@@ -281,6 +458,7 @@ class SkyMcpDispatcher:
         r_url = self.engine.rescue.rescue_url_for_task(tid)
         if r_url:
             out["rescue_url"] = r_url
+        out["artifacts"] = self.store.list_task_artifacts(tid, tenant_id=out["tenant_id"])
         return out
 
     def call_tool(self, name: str, args: dict[str, Any], *, tenant_id: str = "default") -> dict[str, Any]:
@@ -288,7 +466,7 @@ class SkyMcpDispatcher:
             pname = str(args["profile"])
             prof = self.profile_store.load(pname, tenant_id=tenant_id)
             for field_k in (
-                "proxy", "browser_engine", "os_fingerprint", "mailbox_ref",
+                "proxy", "browser_engine", "os_fingerprint", "mailbox_ref", "credential_ref",
                 "timezone_id", "locale", "start_url", "privacy_mode",
             ):
                 if field_k in args and args[field_k] is not None:
@@ -300,14 +478,71 @@ class SkyMcpDispatcher:
             pname = str(args["profile"])
             if not args.get("filename"):
                 return {"ok": True, "profile": pname, "files": self.profile_store.list_media(pname, tenant_id=tenant_id)}
+            max_stage_b = int(os.environ.get("SKY_MAX_MEDIA_BYTES", str(150 * 1024 * 1024)))
             if args.get("content_base64"):
                 raw = base64.b64decode(str(args["content_base64"]))
+                if len(raw) > max_stage_b:
+                    raise ValueError(f"staged media exceeds {max_stage_b} byte limit")
+                dest = self.profile_store.stage_media_bytes(pname, str(args["filename"]), raw, tenant_id=tenant_id)
+                n_bytes = len(raw)
+            elif args.get("source_url"):
+                dest, n_bytes = self.profile_store.stage_media_stream(
+                    pname,
+                    str(args["filename"]),
+                    _stream_public_media_url(str(args["source_url"]), max_bytes=max_stage_b),
+                    max_bytes=max_stage_b,
+                    tenant_id=tenant_id,
+                )
             elif args.get("source_path") and self.allow_local_paths:
-                raw = Path(str(args["source_path"])).read_bytes()
+                src_p = Path(str(args["source_path"]))
+                def _file_chunks():
+                    with src_p.open("rb") as fh:
+                        while True:
+                            blk = fh.read(65536)
+                            if not blk:
+                                break
+                            yield blk
+                dest, n_bytes = self.profile_store.stage_media_stream(
+                    pname,
+                    str(args["filename"]),
+                    _file_chunks(),
+                    max_bytes=max_stage_b,
+                    tenant_id=tenant_id,
+                )
             else:
-                raise ValueError("Provide `content_base64` (or `source_path` in local stdio mode)")
-            dest = self.profile_store.stage_media_bytes(pname, str(args["filename"]), raw, tenant_id=tenant_id)
-            return {"ok": True, "filename": dest.name, "size_bytes": len(raw), "container_path": f"/workspace/media/{dest.name}"}
+                raise ValueError("Provide `content_base64`, `source_url`, or (in local stdio mode) `source_path`")
+            return {"ok": True, "filename": dest.name, "size_bytes": n_bytes, "container_path": f"/workspace/media/{dest.name}"}
+
+        if name == "sky_artifact_get":
+            if args.get("artifact_id"):
+                aid = str(args["artifact_id"]).strip()
+                art = self.store.get_artifact(aid, tenant_id=tenant_id, include_host_path=True)
+                if art is None:
+                    raise PermissionError(f"Artifact {aid!r} not found under tenant {tenant_id!r}")
+                raw_hp = str(art.pop("host_path"))
+                hp = self.profile_store.verify_artifact_file_path(
+                    str(art["profile"]), raw_hp, tenant_id=tenant_id
+                )
+                if not hp.is_file():
+                    raise FileNotFoundError(f"Artifact file missing on host: {art['filename']!r}")
+                inc_b64 = bool(args.get("include_base64", True))
+                max_inl = max(0, min(50 * 1024 * 1024, _opt_int(args, "max_inline_bytes", 10 * 1024 * 1024)))
+                out_art: dict[str, Any] = {"ok": True, "artifact": art}
+                if self.allow_local_paths:
+                    out_art["local_path"] = str(hp)
+                if inc_b64 and int(art["size_bytes"]) <= max_inl:
+                    out_art["content_base64"] = base64.b64encode(hp.read_bytes()).decode("ascii")
+                    out_art["truncated"] = False
+                elif inc_b64:
+                    out_art["truncated"] = True
+                return out_art
+            if args.get("task_id") is not None:
+                tid_a = int(args["task_id"])
+                t_row = self.store.get(tid_a, tenant_id=tenant_id)
+                if t_row is None:
+                    raise PermissionError(f"Task {tid_a} not found under tenant {tenant_id!r}")
+                return {"ok": True, "task_id": tid_a, "artifacts": self.store.list_task_artifacts(tid_a, tenant_id=tenant_id)}
+            raise ValueError("Provide either `artifact_id` or `task_id` to `sky_artifact_get`")
 
         if name == "sky_dispatch":
             if isinstance(args.get("targets"), list) and args["targets"]:
@@ -385,8 +620,21 @@ class SkyMcpDispatcher:
             return {"ok": True, "mode": "on_demand", "task_ids": task_ids, "tasks": views}
 
         if name == "sky_task_wait":
-            tid = int(args["task_id"])
             timeout_s = max(0.5, min(50.0, _opt_float(args, "timeout_seconds", 45.0)))
+            if args.get("campaign_id") is not None and args.get("task_id") is None:
+                cid = int(args["campaign_id"])
+                camp = self.store.wait_for_campaign(cid, tenant_id=tenant_id, timeout=timeout_s, wake_on_rescue=True)
+                if camp is None:
+                    raise PermissionError(f"Campaign {cid} not found under tenant {tenant_id!r}")
+                ctasks = self.store.list_campaign_tasks(cid, tenant_id=tenant_id)
+                return {
+                    "ok": True,
+                    "campaign": camp,
+                    "tasks": [self.format_task_view(t) for t in ctasks],
+                }
+            if args.get("task_id") is None:
+                raise ValueError("`sky_task_wait` requires either `task_id` or `campaign_id`")
+            tid = int(args["task_id"])
             t = self.store.wait_for_task(tid, tenant_id=tenant_id, timeout=timeout_s, wake_on_rescue=True)
             if t is None:
                 raise PermissionError(f"Task {tid} not found under tenant {tenant_id!r}")
@@ -507,6 +755,27 @@ class SkyMcpDispatcher:
             saved = self.engine.mailbox_vault.upsert_mailbox(tenant_id, mref, args)
             return {"ok": True, "mailbox": saved}
 
+        if name == "sky_credential_upsert":
+            act = str(args.get("action") or "upsert").lower()
+            if act == "list":
+                return {"ok": True, "credentials": self.engine.credential_vault.list_credentials(tenant_id)}
+            cref = str(args.get("credential_ref") or "").strip()
+            if not cref:
+                raise ValueError("`credential_ref` is required")
+            if act == "delete":
+                removed = self.engine.credential_vault.delete_credential(tenant_id, cref)
+                return {"ok": True, "credential_ref": cref, "deleted": removed}
+            saved_c = self.engine.credential_vault.upsert_credential(
+                tenant_id,
+                cref,
+                username=args.get("username"),
+                password=args.get("password"),
+                totp_secret=args.get("totp_secret"),
+                extra_secrets=args.get("extra_secrets") if isinstance(args.get("extra_secrets"), dict) else None,
+                allowed_domains=list(args["allowed_domains"]) if isinstance(args.get("allowed_domains"), list) else None,
+            )
+            return {"ok": True, "credential": saved_c}
+
         raise KeyError(f"Unknown MCP tool: {name!r}")
 
     def handle_jsonrpc(self, req: Any, *, tenant_id: str = "default") -> dict[str, Any] | None:
@@ -550,7 +819,7 @@ class SkyMcpDispatcher:
                 "result": {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "skydive-open", "version": "1.1.0"},
+                    "serverInfo": {"name": "skydive-open", "version": "1.3.0"},
                 },
             }
 
@@ -615,6 +884,8 @@ def main_stdio() -> int:
     store = TaskStore(db_path)
     pstore = ProfileStore(tenants_dir)
     engine = SkyServiceEngine(store, pstore, max_active_slots=max_slots).start()
+    rescue_port = int(os.environ.get("SKY_RESCUE_PORT", "0"))
+    rescue_srv = start_local_rescue_http_server(engine, host="127.0.0.1", port=rescue_port)
     dispatcher = SkyMcpDispatcher(engine, allow_local_paths=True)
 
     try:
@@ -631,6 +902,11 @@ def main_stdio() -> int:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
     finally:
+        try:
+            rescue_srv.shutdown()
+            rescue_srv.server_close()
+        except Exception:  # noqa: BLE001
+            pass
         engine.stop()
         store.close()
     return 0

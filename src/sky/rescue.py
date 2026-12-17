@@ -81,16 +81,46 @@ class RescueSession:
         return time.time() >= self.expires_at or self.status in ("handed_back", "cancelled", "expired")
 
 
+def normalize_public_base_url(base_url: str | None, *, fallback_port: int = 8770) -> str:
+    """Resolve externally clickable base URL (`SKY_PUBLIC_BASE_URL` first; never emit `0.0.0.0` or `[::]`)."""
+    import os as _os
+    from urllib.parse import urlparse as _urlparse
+
+    env_pub = (_os.environ.get("SKY_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if env_pub.startswith(("http://", "https://")):
+        return env_pub
+
+    raw = (base_url or f"http://127.0.0.1:{fallback_port}").strip().rstrip("/")
+    if not raw.startswith(("http://", "https://")):
+        raw = f"http://{raw}"
+    u = _urlparse(raw)
+    host = (u.hostname or "127.0.0.1").strip()
+    port = u.port
+    if host in ("0.0.0.0", "::", "[::]", ""):
+        host = "127.0.0.1"
+    host_fmt = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    port_fmt = f":{port}" if port else ""
+    return f"{u.scheme or 'http'}://{host_fmt}{port_fmt}"
+
+
 class RescueCoordinator:
     """Thread-safe coordinator managing one-time rescue links, freeze/thaw lifecycle, and remote input."""
 
     def __init__(self, *, store: Any = None, default_ttl_seconds: float = 900.0, base_url: str = "http://127.0.0.1:8770"):
         self.store = store
         self.default_ttl_seconds = float(default_ttl_seconds)
-        self.base_url = base_url.rstrip("/")
+        self._base_url = normalize_public_base_url(base_url)
         self._lock = threading.Lock()
         self._by_hash: dict[str, RescueSession] = {}
         self._by_task: dict[int, tuple[str, str]] = {}  # task_id -> (raw_token, token_hash)
+
+    @property
+    def base_url(self) -> str:
+        return normalize_public_base_url(self._base_url)
+
+    @base_url.setter
+    def base_url(self, val: str) -> None:
+        self._base_url = normalize_public_base_url(val)
 
     def create_rescue(
         self,
@@ -111,7 +141,10 @@ class RescueCoordinator:
 
         # Immediately freeze container/process (0% CPU) so queued healthy tasks take over the active slot!
         if slot_manager is not None and lease is not None:
-            slot_manager.freeze_for_rescue(lease)
+            try:
+                slot_manager.freeze_for_rescue(lease, reason=str(reason)[:120])
+            except TypeError:
+                slot_manager.freeze_for_rescue(lease)
 
         sess = RescueSession(
             token_hash=th,

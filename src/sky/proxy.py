@@ -14,7 +14,10 @@ import socket
 import struct
 import threading
 from pathlib import Path
+from typing import Callable
 from urllib.parse import unquote, urlparse
+
+MAX_OBSERVED_DOMAINS = 512
 
 
 def _parse_upstream(url: str) -> tuple[str, str, int, str | None, str | None]:
@@ -29,13 +32,19 @@ def _parse_upstream(url: str) -> tuple[str, str, int, str | None, str | None]:
     return scheme, u.hostname, int(u.port), user, pw
 
 
-async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                       idle_timeout: float = 90.0) -> None:
+async def _pipe_stream(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    idle_timeout: float = 90.0,
+    on_bytes: Callable[[int], None] | None = None,
+) -> None:
     try:
         while True:
             chunk = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout)
             if not chunk:
                 break
+            if on_bytes is not None:
+                on_bytes(len(chunk))
             writer.write(chunk)
             await writer.drain()
     except Exception:  # noqa: BLE001
@@ -139,7 +148,46 @@ class LocalProxyBridge:
         self._unix_server: asyncio.AbstractServer | None = None
         self._active_writers: set[asyncio.StreamWriter] = set()
         self._startup_err: BaseException | None = None
-        self.stats = {"accepted": 0, "active": 0, "errors": 0}
+        self._telemetry_lock = threading.Lock()
+        self.observed_domains: set[str] = set()
+        self._recent_domains: list[str] = []
+        self.bytes_transferred: int = 0
+        self.stats = {"accepted": 0, "active": 0, "errors": 0, "bytes_transferred": 0}
+
+    def _record_domain(self, host: str) -> None:
+        norm = (host or "").strip().strip("[]").lower().rstrip(".")
+        if not norm:
+            return
+        with self._telemetry_lock:
+            if norm in self.observed_domains or len(self.observed_domains) < MAX_OBSERVED_DOMAINS:
+                self.observed_domains.add(norm)
+            if not self._recent_domains or self._recent_domains[-1] != norm:
+                self._recent_domains.append(norm)
+                if len(self._recent_domains) > 64:
+                    del self._recent_domains[:-64]
+
+    def _add_bytes(self, count: int) -> None:
+        if count <= 0:
+            return
+        with self._telemetry_lock:
+            self.bytes_transferred += int(count)
+            self.stats["bytes_transferred"] = self.bytes_transferred
+
+    def get_observed_domains(self) -> list[str]:
+        """Thread-safe snapshot of lowercased destination domains traversed through this proxy."""
+        with self._telemetry_lock:
+            return sorted(self.observed_domains)
+
+    def get_recent_domains(self, limit: int = 16) -> list[str]:
+        """Chronological tail of recently contacted destination domains (oldest -> newest)."""
+        with self._telemetry_lock:
+            return list(self._recent_domains[-max(1, int(limit)):])
+
+    def reset_observed_domains(self) -> None:
+        """Clear observed destination domains (e.g. between tasks sharing a warm proxy bridge)."""
+        with self._telemetry_lock:
+            self.observed_domains.clear()
+            self._recent_domains.clear()
 
     @property
     def url(self) -> str:
@@ -294,6 +342,7 @@ class LocalProxyBridge:
             head, leftover = raw.split(b"\r\n\r\n", 1)
             lines = head.split(b"\r\n")
             method, dest_host, dest_port = self._extract_target_host_port(lines[0], head)
+            self._record_domain(dest_host)
 
             if self.scheme in ("socks5", "socks5h"):
                 u_reader, u_writer = await _open_socks5_tunnel(
@@ -305,6 +354,7 @@ class LocalProxyBridge:
                     c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     await c_writer.drain()
                     if leftover:
+                        self._add_bytes(len(leftover))
                         u_writer.write(leftover)
                         await u_writer.drain()
                 else:
@@ -317,7 +367,9 @@ class LocalProxyBridge:
                         ln for ln in lines[1:]
                         if not ln.lower().startswith((b"proxy-authorization:", b"proxy-connection:"))
                     ]
-                    u_writer.write(b"\r\n".join([new_first, *filtered]) + b"\r\n\r\n" + leftover)
+                    out_payload = b"\r\n".join([new_first, *filtered]) + b"\r\n\r\n" + leftover
+                    self._add_bytes(len(out_payload))
+                    u_writer.write(out_payload)
                     await u_writer.drain()
             else:
                 # HTTP/HTTPS upstream proxy
@@ -332,12 +384,13 @@ class LocalProxyBridge:
                 if self._auth_header:
                     rebuilt += self._auth_header
                 rebuilt += b"\r\n" + leftover
+                self._add_bytes(len(rebuilt))
                 u_writer.write(rebuilt)
                 await u_writer.drain()
 
             await asyncio.gather(
-                _pipe_stream(c_reader, u_writer, idle_timeout=self.idle_timeout),
-                _pipe_stream(u_reader, c_writer, idle_timeout=self.idle_timeout),
+                _pipe_stream(c_reader, u_writer, idle_timeout=self.idle_timeout, on_bytes=self._add_bytes),
+                _pipe_stream(u_reader, c_writer, idle_timeout=self.idle_timeout, on_bytes=self._add_bytes),
                 return_exceptions=True,
             )
         except Exception:  # noqa: BLE001

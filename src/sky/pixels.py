@@ -5,7 +5,7 @@ import io
 import time
 from typing import Sequence
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 
 def sample_bgra_grid(bgra: bytes | memoryview, width: int, height: int,
@@ -255,3 +255,152 @@ def sobel_edge_bytes(img: Image.Image, size: tuple[int, int] = (48, 48)) -> byte
     gray = img.convert("L").resize(size, Image.Resampling.BILINEAR)
     edges = gray.filter(ImageFilter.FIND_EDGES)
     return edges.tobytes()
+
+
+def draw_click_reticle(
+    img: Image.Image,
+    click_xy: tuple[float, float],
+    *,
+    radius_px: int = 14,
+) -> Image.Image:
+    """Return a NEW RGB image with a 14px semi-transparent magenta/red target reticle at `click_xy`.
+
+    NEVER mutates `img` (safe for `step_images`, Edge-ZNCC, and dHash).
+    """
+    base_rgba = img.convert("RGBA")
+    overlay = Image.new("RGBA", base_rgba.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    w, h = base_rgba.size
+    cx = max(0.0, min(float(w - 1), float(click_xy[0])))
+    cy = max(0.0, min(float(h - 1), float(click_xy[1])))
+    r = max(6, int(radius_px))
+    arm = r + 5
+    gap = 3
+
+    # Subtle outer white contrast halo so the magenta/red reticle stands out on dark UI too
+    halo = (255, 255, 255, 145)
+    reticle_col = (235, 24, 92, 200)
+    draw.ellipse((cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1), outline=halo, width=3)
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=reticle_col, width=2)
+
+    for seg in (
+        [(cx - arm, cy), (cx - gap, cy)],
+        [(cx + gap, cy), (cx + arm, cy)],
+        [(cx, cy - arm), (cx, cy - gap)],
+        [(cx, cy + gap), (cx, cy + arm)],
+    ):
+        draw.line(seg, fill=halo, width=3)
+        draw.line(seg, fill=reticle_col, width=2)
+
+    return Image.alpha_composite(base_rgba, overlay).convert("RGB")
+
+
+def overlay_click_reticle_jpeg(
+    img: Image.Image,
+    click_xy: tuple[float, float],
+    *,
+    radius_px: int = 14,
+    max_width: int = 1024,
+    quality: int = 78,
+) -> bytes:
+    """Downscale a copy of `img` for the planner and overlay a crisp 14px semi-transparent click reticle.
+
+    NEVER mutates `img` in place.
+    """
+    src_w, src_h = img.size
+    rgb = img.convert("RGB")
+    scale_x = 1.0
+    scale_y = 1.0
+    if rgb.width > max_width:
+        scale_x = max_width / float(max(1, src_w))
+        new_h = max(1, int(round(src_h * scale_x)))
+        scale_y = new_h / float(max(1, src_h))
+        rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
+    scaled_xy = (float(click_xy[0]) * scale_x, float(click_xy[1]) * scale_y)
+    annotated = draw_click_reticle(rgb, scaled_xy, radius_px=radius_px)
+    buf = io.BytesIO()
+    annotated.save(buf, format="JPEG", quality=quality, optimize=False)
+    return buf.getvalue()
+
+
+def render_native_zoom_crop(
+    img: Image.Image,
+    box_01: dict[str, float],
+    *,
+    pad_px: int = 36,
+    max_width: int = 1024,
+    quality: int = 92,
+) -> tuple[bytes, tuple[int, int, int, int], dict[str, int]]:
+    """Crop the native unscaled `img` around `box_01` with a crisp `0..1000` full-screen coordinate ruler.
+
+    Preserves native 1:1 High-DPI pixels (or 2x upscales tiny <320px crops) while fitting within `max_width`
+    so `_normalize_frame` passes the JPEG through untouched without re-compression.
+    Returns `(jpeg_bytes, (x0, y0, x1, y1), {"left": nx0, "top": ny0, "right": nx1, "bottom": ny1})`.
+    """
+    w, h = img.size
+    bx0 = int(round(float(box_01["left"]) * w))
+    by0 = int(round(float(box_01["top"]) * h))
+    bx1 = int(round(float(box_01["right"]) * w))
+    by1 = int(round(float(box_01["bottom"]) * h))
+
+    cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+    half_w = max(64, (bx1 - bx0) // 2 + pad_px)
+    half_h = max(48, (by1 - by0) // 2 + pad_px)
+
+    x0 = max(0, cx - half_w)
+    y0 = max(0, cy - half_h)
+    x1 = min(w, cx + half_w)
+    y1 = min(h, cy + half_h)
+    if x1 - x0 < 32:
+        x0, x1 = 0, w
+    if y1 - y0 < 32:
+        y0, y1 = 0, h
+
+    crop = img.crop((x0, y0, x1, y1)).convert("RGB")
+    ruler_left = 40
+    ruler_top = 24
+    avail_w = max(128, max_width - ruler_left)
+
+    cw, ch = crop.size
+    if cw < 320 and cw * 2 <= avail_w:
+        crop = crop.resize((cw * 2, ch * 2), Image.Resampling.BICUBIC)
+    elif cw > avail_w:
+        sc = avail_w / float(cw)
+        crop = crop.resize((avail_w, max(32, int(round(ch * sc)))), Image.Resampling.BICUBIC)
+
+    dw, dh = crop.size
+    canvas = Image.new("RGB", (ruler_left + dw, ruler_top + dh), (20, 23, 30))
+    canvas.paste(crop, (ruler_left, ruler_top))
+    draw = ImageDraw.Draw(canvas)
+
+    nx0 = int(round(x0 / max(1, w) * 1000))
+    ny0 = int(round(y0 / max(1, h) * 1000))
+    nx1 = int(round(x1 / max(1, w) * 1000))
+    ny1 = int(round(y1 / max(1, h) * 1000))
+
+    # Border frame + 0..1000 full-screen coordinate ruler ticks (0%, 25%, 50%, 75%, 100%)
+    draw.rectangle((ruler_left, ruler_top, ruler_left + dw - 1, ruler_top + dh - 1), outline=(75, 85, 99), width=1)
+    for idx, frac in enumerate((0.0, 0.25, 0.5, 0.75, 1.0)):
+        px_x = ruler_left + int(round((dw - 1) * frac))
+        px_y = ruler_top + int(round((dh - 1) * frac))
+        val_nx = int(round(nx0 + (nx1 - nx0) * frac))
+        val_ny = int(round(ny0 + (ny1 - ny0) * frac))
+
+        tick_col = (235, 48, 84) if idx == 2 else (96, 165, 250)
+        draw.line([(px_x, ruler_top - 5), (px_x, ruler_top + 4)], fill=tick_col, width=1)
+        draw.line([(ruler_left - 5, px_y), (ruler_left + 4, px_y)], fill=tick_col, width=1)
+        if 0 < idx < 4:
+            # Subtle interior crosshair ticks for precision visual alignment
+            for step_t in range(ruler_top + 12, ruler_top + dh, 24):
+                draw.point((px_x, step_t), fill=tick_col)
+            for step_l in range(ruler_left + 12, ruler_left + dw, 24):
+                draw.point((step_l, px_y), fill=tick_col)
+
+        lx = max(ruler_left, min(ruler_left + dw - 26, px_x - 10))
+        ly = max(ruler_top, min(ruler_top + dh - 12, px_y - 6))
+        draw.text((lx, 4), str(val_nx), fill=(241, 245, 249))
+        draw.text((4, ly), str(val_ny), fill=(241, 245, 249))
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=quality, optimize=False)
+    return buf.getvalue(), (x0, y0, x1, y1), {"left": nx0, "top": ny0, "right": nx1, "bottom": ny1}

@@ -25,6 +25,7 @@ from PIL import Image
 
 from .display import Xvfb
 from .pixels import grid_diff_metrics, prepare_planner_jpeg, sample_bgra_grid
+from .profiles import BLOCKED_DOWNLOAD_EXTENSIONS, quarantine_dangerous_downloads
 
 _MODS = {
     "ctrl": "Control_L", "control": "Control_L",
@@ -182,8 +183,12 @@ def find_browser(engine: str = "chromium") -> str:
     raise RuntimeError("no Chrome/Chromium binary found")
 
 
-def ensure_chromium_clean_prefs(user_data_dir: Path | str) -> None:
-    """Suppress Chromium native `Save password?`, Autofill, Translate, and crash-restore bubbles natively."""
+def ensure_chromium_clean_prefs(
+    user_data_dir: Path | str,
+    *,
+    download_dir: str | None = "/workspace/media",
+) -> None:
+    """Suppress Chromium `Save password?`, Notification/Geo/Media permission bubbles, and set silent download dir."""
     default_dir = Path(user_data_dir) / "Default"
     default_dir.mkdir(parents=True, exist_ok=True)
     prefs_path = default_dir / "Preferences"
@@ -204,7 +209,32 @@ def ensure_chromium_clean_prefs(user_data_dir: Path | str) -> None:
     prof_sec["password_manager_leak_detection"] = False
     prof_sec["exit_type"] = "Normal"
     prof_sec["exited_cleanly"] = True
+    dcsv = prof_sec.get("default_content_setting_values")
+    if not isinstance(dcsv, dict):
+        dcsv = {}
+    dcsv["notifications"] = 2
+    dcsv["geolocation"] = 2
+    dcsv["media_stream_mic"] = 2
+    dcsv["media_stream_camera"] = 2
+    dcsv["automatic_downloads"] = 1
+    prof_sec["default_content_setting_values"] = dcsv
     prefs["profile"] = prof_sec
+
+    if download_dir:
+        dl_str = str(download_dir)
+        dl_sec = prefs.get("download")
+        if not isinstance(dl_sec, dict):
+            dl_sec = {}
+        dl_sec["default_directory"] = dl_str
+        dl_sec["prompt_for_download"] = False
+        dl_sec["directory_upgrade"] = True
+        prefs["download"] = dl_sec
+        sf_sec = prefs.get("savefile")
+        if not isinstance(sf_sec, dict):
+            sf_sec = {}
+        sf_sec["default_directory"] = dl_str
+        prefs["savefile"] = sf_sec
+
     af_sec = prefs.get("autofill")
     if not isinstance(af_sec, dict):
         af_sec = {}
@@ -244,6 +274,7 @@ def configure_camoufox_profile_dir(
     locale: str | None = "en-US",
     timezone_id: str | None = "America/New_York",
     proxy_url: str | None = None,
+    download_dir: str = "/workspace/media",
 ) -> tuple[str, dict[str, str]]:
     """Write Camoufox C++ engine fingerprint JSON + `user.js` proxy/platform prefs and return chunked env vars."""
     bpath = Path(bdir)
@@ -292,10 +323,28 @@ def configure_camoufox_profile_dir(
             ln for ln in user_js.read_text(encoding="utf-8", errors="ignore").splitlines()
             if marker not in ln
         ]
+    dl_escaped = (download_dir or "/workspace/media").replace("\\", "\\\\").replace('"', '\\"')
+    silent_mime_list = (
+        "text/csv,text/plain,application/csv,application/pdf,application/json,"
+        "application/zip,application/octet-stream,"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,"
+        "application/vnd.ms-excel,image/png,image/jpeg,image/webp,video/mp4"
+    )
     existing_lines.extend([
         f'user_pref("general.platform.override", "{nav_platform}"); {marker}',
         f'user_pref("general.oscpu.override", "{nav_oscpu}"); {marker}',
         f'user_pref("privacy.resistFingerprinting", false); {marker}',
+        f'user_pref("browser.download.folderList", 2); {marker}',
+        f'user_pref("browser.download.dir", "{dl_escaped}"); {marker}',
+        f'user_pref("browser.download.useDownloadDir", true); {marker}',
+        f'user_pref("browser.download.manager.showWhenStarting", false); {marker}',
+        f'user_pref("browser.download.alwaysOpenPanel", false); {marker}',
+        f'user_pref("browser.helperApps.neverAsk.saveToDisk", "{silent_mime_list}"); {marker}',
+        f'user_pref("permissions.default.desktop-notification", 2); {marker}',
+        f'user_pref("permissions.default.geo", 2); {marker}',
+        f'user_pref("permissions.default.camera", 2); {marker}',
+        f'user_pref("permissions.default.microphone", 2); {marker}',
+        f'user_pref("dom.webnotifications.enabled", false); {marker}',
     ])
     if proxy_url:
         from urllib.parse import urlparse
@@ -578,11 +627,14 @@ class Desktop:
         }
         self._esc2_event: threading.Event | None = None
         self._mem_clipboard: str = ""
+        self._secret_type_count: int = 0
         self._xlib_c: Any = None
         self._xfixes_c: Any = None
         self._c_dpy: ctypes.c_void_p | None = None
         self._xfixes_init_tried: bool = False
         self.cursor_focus_verify: bool = False
+        self.media_dir: Path | None = None
+        self.container_media_dir: str = "/workspace/media"
         self.allowed_apps = [a.lower() for a in allowed_apps] if allowed_apps else None
 
     # -- lifecycle ----------------------------------------------------------
@@ -905,8 +957,8 @@ class Desktop:
         with self._frame_lock:
             return dict(self._cap_stats)
 
-    def graceful_close_windows(self) -> None:
-        """Send WM_DELETE_WINDOW so browsers flush SQLite Cookies cleanly before process teardown."""
+    def graceful_close_windows(self, *, timeout_s: float = 2.2) -> None:
+        """Send WM_DELETE_WINDOW and wait for viewable X11 browser windows to drain so SQLite WAL flushes cleanly."""
         if self.xd is None:
             return
         X, _, _, _ = _load_xlib()
@@ -915,9 +967,13 @@ class Desktop:
                 from Xlib.protocol import event as xevent
                 wm_protocols = self.xd.intern_atom("WM_PROTOCOLS")
                 wm_delete = self.xd.intern_atom("WM_DELETE_WINDOW")
+                sent_any = False
                 for w in self.xd.screen().root.query_tree().children:
                     try:
                         if w.get_attributes().map_state != X.IsViewable:
+                            continue
+                        g = w.get_geometry()
+                        if g.width < 40 or g.height < 40:
                             continue
                         ev = xevent.ClientMessage(
                             window=w,
@@ -925,12 +981,34 @@ class Desktop:
                             data=(32, [wm_delete, X.CurrentTime, 0, 0, 0]),
                         )
                         w.send_event(ev, event_mask=X.NoEventMask)
+                        sent_any = True
                     except Exception:  # noqa: BLE001
                         continue
                 self.xd.flush()
-                time.sleep(0.25)
             except Exception:  # noqa: BLE001
-                pass
+                return
+
+        if not sent_any:
+            return
+        deadline = time.time() + max(0.25, float(timeout_s))
+        while time.time() < deadline:
+            remaining_viewable = 0
+            with self._x_lock:
+                try:
+                    for w in self.xd.screen().root.query_tree().children:
+                        try:
+                            if w.get_attributes().map_state == X.IsViewable:
+                                g = w.get_geometry()
+                                if g.width >= 40 and g.height >= 40:
+                                    remaining_viewable += 1
+                        except Exception:  # noqa: BLE001
+                            continue
+                except Exception:  # noqa: BLE001
+                    break
+            if remaining_viewable == 0:
+                time.sleep(0.10)
+                return
+            time.sleep(0.08)
 
     def stop(self) -> None:
         self.stop_capture()
@@ -963,6 +1041,8 @@ class Desktop:
                 pass
         self._bridges.clear()
         self._close_xfixes()
+        if self.media_dir is not None:
+            quarantine_dangerous_downloads(self.media_dir)
         if self.xd is not None:
             try:
                 self.xd.close()
@@ -1039,7 +1119,9 @@ class Desktop:
         if locale:
             env_extra["LANG"] = locale.replace("-", "_") + ".UTF-8"
         if download_dir:
-            Path(download_dir).mkdir(parents=True, exist_ok=True)
+            self.media_dir = Path(download_dir)
+            self.media_dir.mkdir(parents=True, exist_ok=True)
+            self.container_media_dir = str(download_dir)
             env_extra["XDG_DOWNLOAD_DIR"] = str(download_dir)
 
         if eng == "camoufox":
@@ -1051,6 +1133,7 @@ class Desktop:
                 locale=locale,
                 timezone_id=timezone_id,
                 proxy_url=proxy_url,
+                download_dir=str(download_dir or "/workspace/media"),
             )
             env_extra.update(cam_env)
             args = [
@@ -1070,7 +1153,7 @@ class Desktop:
             return self.launch(args, cwd=download_dir, env_extra=env_extra)
 
         # Memory-lean, keyring-consistent, save-password-bubble-free, zero-CDP native Chromium flags
-        ensure_chromium_clean_prefs(user_data_dir)
+        ensure_chromium_clean_prefs(user_data_dir, download_dir=str(download_dir or "/workspace/media"))
         args = [
             exe,
             f"--user-data-dir={user_data_dir}",
@@ -1151,31 +1234,69 @@ class Desktop:
         return buf.getvalue()
 
     def window_titles(self) -> list[str]:
+        """Return viewable top-level window titles ordered with `_NET_ACTIVE_WINDOW` first, then top-to-bottom Z-order."""
         if self.xd is None:
             return []
+        X, _, _, _ = _load_xlib()
         out: list[str] = []
+        seen_ids: set[int] = set()
         with self._x_lock:
             try:
                 root = self.xd.screen().root
-                net_atom = self.xd.intern_atom("_NET_WM_NAME")
+                net_name_atom = self.xd.intern_atom("_NET_WM_NAME")
+                net_active_atom = self.xd.intern_atom("_NET_ACTIVE_WINDOW")
                 utf8 = self.xd.intern_atom("UTF8_STRING")
-                for w in root.query_tree().children:
+
+                def _title_for_win(win_obj: Any, *, check_viewable: bool = True) -> str | None:
+                    try:
+                        if check_viewable:
+                            if win_obj.get_attributes().map_state != X.IsViewable:
+                                return None
+                            geom = win_obj.get_geometry()
+                            if geom.width < 40 or geom.height < 40:
+                                return None
+                    except Exception:  # noqa: BLE001
+                        if check_viewable:
+                            return None
                     name = None
                     try:
-                        prop = w.get_full_property(net_atom, utf8)
+                        prop = win_obj.get_full_property(net_name_atom, utf8)
                         if prop and prop.value:
                             name = bytes(prop.value).decode("utf-8", "ignore")
                     except Exception:  # noqa: BLE001
                         pass
                     if not name:
                         try:
-                            name = w.get_wm_name()
+                            name = win_obj.get_wm_name()
                         except Exception:  # noqa: BLE001
                             name = None
                     if isinstance(name, bytes):
                         name = name.decode("utf-8", "ignore")
-                    if name:
-                        out.append(str(name))
+                    s = str(name or "").strip()
+                    return s or None
+
+                # 1. Foreground `_NET_ACTIVE_WINDOW` first (e.g. Openbox focused file dialog / OAuth popup)
+                try:
+                    act_prop = root.get_full_property(net_active_atom, X.AnyPropertyType)
+                    if act_prop and act_prop.value and int(act_prop.value[0]) > 0:
+                        act_id = int(act_prop.value[0])
+                        act_win = self.xd.create_resource_object("window", act_id)
+                        act_title = _title_for_win(act_win, check_viewable=False)
+                        if act_title:
+                            out.append(act_title)
+                            seen_ids.add(act_id)
+                except Exception:  # noqa: BLE001
+                    pass
+
+                # 2. Remaining viewable >=40x40 windows in top-to-bottom stacking order (`reversed(children)`)
+                for w in reversed(list(root.query_tree().children)):
+                    if getattr(w, "id", None) in seen_ids:
+                        continue
+                    t_str = _title_for_win(w, check_viewable=True)
+                    if t_str:
+                        out.append(t_str)
+                        if getattr(w, "id", None) is not None:
+                            seen_ids.add(int(w.id))
             except Exception:  # noqa: BLE001
                 pass
         return out
@@ -1368,31 +1489,66 @@ class Desktop:
         val = math.exp(math.log(median_s) + self.rng.gauss(0.0, sigma))
         return max(lo, min(hi, val))
 
-    def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1) -> None:
+    def _check_allowed_app(self, x: float, y: float) -> None:
         if self.allowed_apps is not None and self.xd is not None:
             app = self.app_at(x, y)
             if app is None or app.lower() not in self.allowed_apps:
                 raise PermissionError(f"app not allowed at ({x},{y}): {app!r}")
+
+    def hover(self, x: float, y: float) -> None:
+        """Minimum-Jerk arc move + human hover dwell (`0.18..0.34s`) without clicking (reveals hover menus/tooltips)."""
+        self._check_allowed_app(x, y)
+        with self._x_lock:
+            self.move_to(x, y)
+            dwell = self.rng.uniform(0.18, 0.34)
+            if self.xd is not None and self.rng.random() < 0.35:
+                self._sleep(dwell * 0.55)
+                jx = max(0.0, min(self.width - 1.0, float(x) + self.rng.uniform(-0.8, 0.8)))
+                jy = max(0.0, min(self.height - 1.0, float(y) + self.rng.uniform(-0.8, 0.8)))
+                self._emit_motion(jx, jy, sync=True)
+                self._sleep(dwell * 0.45)
+            else:
+                self._sleep(dwell)
+
+    def hover_box(self, box_01: dict[str, float] | list[float]) -> tuple[float, float]:
+        px, py = sample_box_point(box_01, self.width, self.height, rng=self.rng)
+        self.hover(px, py)
+        return px, py
+
+    def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1) -> None:
+        self._check_allowed_app(x, y)
         with self._x_lock:
             self.move_to(x, y)
             if self.xd is None:
                 return
             X, _, _, xtest = _load_xlib()
-            for c_idx in range(clicks):
-                self._sleep(self.rng.uniform(0.028, 0.11))
+            n_clicks = max(1, int(clicks))
+            cur_x, cur_y = float(x), float(y)
+            for c_idx in range(n_clicks):
+                if c_idx == 0:
+                    self._sleep(self.rng.uniform(0.028, 0.10))
+                else:
+                    # Natural <=1.5px micro-jitter between multi-click strikes
+                    ang = self.rng.uniform(0.0, 2.0 * math.pi)
+                    rad = self.rng.uniform(0.0, 1.45)
+                    cur_x = max(0.0, min(self.width - 1.0, float(x) + math.cos(ang) * rad))
+                    cur_y = max(0.0, min(self.height - 1.0, float(y) + math.sin(ang) * rad))
+                    self._emit_motion(cur_x, cur_y, sync=True)
+                    self._x, self._y = cur_x, cur_y
                 xtest.fake_input(self.xd, X.ButtonPress, button)
                 self._sync()
-                dwell = self._lognormal_dwell(0.085, 0.25, 0.052, 0.140)
+                dwell = self._lognormal_dwell(0.082, 0.24, 0.050, 0.135)
                 if self.rng.random() < 0.20:
                     self._sleep(dwell * 0.5)
-                    self._emit_motion(x + self.rng.choice((-1, 1)), y + self.rng.choice((-1, 0, 1)))
+                    self._emit_motion(cur_x + self.rng.choice((-1, 1)), cur_y + self.rng.choice((-1, 0, 1)))
                     self._sleep(dwell * 0.5)
                 else:
                     self._sleep(dwell)
                 xtest.fake_input(self.xd, X.ButtonRelease, button)
                 self._sync()
-                if c_idx + 1 < clicks:
-                    self._sleep(self.rng.uniform(0.065, 0.135))
+                if c_idx + 1 < n_clicks:
+                    # Natural human double-click cadence: 0.075..0.125s release-to-press interval
+                    self._sleep(self.rng.uniform(0.075, 0.125))
 
     def click_box(self, box: dict[str, float] | list[float], *, button: int = 1,
                   clicks: int = 1) -> tuple[float, float]:
@@ -1404,35 +1560,127 @@ class Desktop:
     def double_click(self, x: float, y: float, *, button: int = 1) -> None:
         self.click(x, y, button=button, clicks=2)
 
-    def scroll(self, dy: float, x: float | None = None, y: float | None = None) -> None:
-        if x is None:
-            x = self.width * self.rng.uniform(0.38, 0.64)
-        if y is None:
-            y = self.height * self.rng.uniform(0.36, 0.66)
+    def double_click_box(self, box_01: dict[str, float] | list[float], *, button: int = 1) -> tuple[float, float]:
+        px, py = sample_box_point(box_01, self.width, self.height, rng=self.rng)
+        self.double_click(px, py, button=button)
+        return px, py
+
+    def right_click(self, x: float, y: float) -> None:
+        self.click(x, y, button=3, clicks=1)
+
+    def right_click_box(self, box_01: dict[str, float] | list[float]) -> tuple[float, float]:
+        px, py = sample_box_point(box_01, self.width, self.height, rng=self.rng)
+        self.right_click(px, py)
+        return px, py
+
+    def drag(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        duration: float | None = None,
+        button: int = 1,
+    ) -> None:
+        """Human drag: move to `(x1,y1)` -> press -> `0.08..0.15s` grab dwell -> Minimum-Jerk arc to `(x2,y2)` -> `0.06..0.12s` settle -> release."""
+        self._check_allowed_app(x1, y1)
+        self._check_allowed_app(x2, y2)
+        dist = math.hypot(float(x2) - float(x1), float(y2) - float(y1))
+        drag_dur = (
+            duration
+            if duration is not None
+            else min(1.45, max(0.14, 0.10 + 0.115 * math.log2(1.0 + dist / 16.0)))
+        )
         with self._x_lock:
-            self.move_to(x, y)
+            self.move_to(x1, y1)
             if self.xd is None:
+                self._sleep(self.rng.uniform(0.08, 0.15))
+                self.move_to(x2, y2, duration=drag_dur)
+                self._sleep(self.rng.uniform(0.06, 0.12))
                 return
             X, _, _, xtest = _load_xlib()
-            button = 5 if dy > 0 else 4
-            # Damped-inertia scroll decomposition (eliminates fixed `dy=400` uniform step signature)
-            total_px = abs(float(dy)) * self.rng.uniform(0.92, 1.09)
-            n_bursts = max(1, int(self.persona.get("scroll_bursts", 2.0))) if total_px >= 180.0 else 1
-            weights = [self.rng.uniform(0.6, 1.4) for _ in range(n_bursts)]
-            w_sum = sum(weights) or 1.0
-            for b_idx, w_part in enumerate(weights):
-                burst_px = total_px * (w_part / w_sum)
-                n_clicks = max(1, int(round(burst_px / 95.0)))
-                dt_base = self.rng.uniform(0.016, 0.036)
-                for k in range(n_clicks):
-                    xtest.fake_input(self.xd, X.ButtonPress, button)
-                    xtest.fake_input(self.xd, X.ButtonRelease, button)
-                    self._flush()
-                    # Exponentially decaying wheel momentum within each flick
-                    self._sleep(min(0.14, dt_base * math.exp(0.24 * min(k, 6))))
+            pressed = False
+            try:
+                self._sleep(self.rng.uniform(0.025, 0.075))
+                xtest.fake_input(self.xd, X.ButtonPress, button)
                 self._sync()
-                if b_idx + 1 < n_bursts:
-                    self._sleep(self.rng.uniform(0.09, 0.28))
+                pressed = True
+                # Human grab dwell before starting drag trajectory
+                self._sleep(self.rng.uniform(0.08, 0.15))
+                self.move_to(x2, y2, duration=drag_dur)
+                # Release settle dwell at destination before lifting finger
+                self._sleep(self.rng.uniform(0.06, 0.12))
+                xtest.fake_input(self.xd, X.ButtonRelease, button)
+                self._sync()
+                pressed = False
+            finally:
+                if pressed:
+                    xtest.fake_input(self.xd, X.ButtonRelease, button)
+                    self._sync()
+
+    def drag_box_to_box(
+        self,
+        from_box: dict[str, float] | list[float],
+        to_box: dict[str, float] | list[float],
+        *,
+        duration: float | None = None,
+    ) -> tuple[tuple[float, float], tuple[float, float]]:
+        x1, y1 = sample_box_point(from_box, self.width, self.height, rng=self.rng)
+        x2, y2 = sample_box_point(to_box, self.width, self.height, rng=self.rng)
+        self.drag(x1, y1, x2, y2, duration=duration)
+        return (x1, y1), (x2, y2)
+
+    def _emit_scroll_bursts(self, delta_px: float, *, pos_button: int, neg_button: int) -> None:
+        if self.xd is None or abs(float(delta_px)) < 1e-3:
+            return
+        X, _, _, xtest = _load_xlib()
+        button = pos_button if delta_px > 0 else neg_button
+        # Damped-inertia scroll decomposition (eliminates fixed uniform step signature)
+        total_px = abs(float(delta_px)) * self.rng.uniform(0.92, 1.09)
+        n_bursts = max(1, int(self.persona.get("scroll_bursts", 2.0))) if total_px >= 180.0 else 1
+        weights = [self.rng.uniform(0.6, 1.4) for _ in range(n_bursts)]
+        w_sum = sum(weights) or 1.0
+        for b_idx, w_part in enumerate(weights):
+            burst_px = total_px * (w_part / w_sum)
+            n_clicks = max(1, int(round(burst_px / 95.0)))
+            dt_base = self.rng.uniform(0.016, 0.036)
+            for k in range(n_clicks):
+                xtest.fake_input(self.xd, X.ButtonPress, button)
+                xtest.fake_input(self.xd, X.ButtonRelease, button)
+                self._flush()
+                # Exponentially decaying wheel momentum within each flick
+                self._sleep(min(0.14, dt_base * math.exp(0.24 * min(k, 6))))
+            self._sync()
+            if b_idx + 1 < n_bursts:
+                self._sleep(self.rng.uniform(0.09, 0.28))
+
+    def scroll(
+        self,
+        dy: float = 0.0,
+        *,
+        dx: float = 0.0,
+        x: float | None = None,
+        y: float | None = None,
+    ) -> None:
+        """Cursor-targeted bidirectional container scroll (vertical X11 buttons 4/5 + horizontal buttons 6/7)."""
+        if x is not None and y is not None:
+            tx, ty = float(x), float(y)
+        else:
+            tx = float(x) if x is not None else self.width * self.rng.uniform(0.38, 0.64)
+            ty = float(y) if y is not None else self.height * self.rng.uniform(0.36, 0.66)
+        with self._x_lock:
+            # Smoothly move pointer into target scrollable container FIRST so dual-pane modals scroll intended pane
+            self.move_to(tx, ty)
+            if self.xd is None:
+                return
+            if abs(float(dy)) >= 1e-3:
+                self._emit_scroll_bursts(float(dy), pos_button=5, neg_button=4)
+            if abs(float(dx)) >= 1e-3:
+                if abs(float(dy)) >= 1e-3:
+                    self._sleep(self.rng.uniform(0.04, 0.11))
+                # X11 horizontal wheel convention: button 6 = left (dx < 0), button 7 = right (dx > 0)
+                self._emit_scroll_bursts(float(dx), pos_button=7, neg_button=6)
 
     # -- keyboard (with Unicode dynamic mapping + clipboard dual-mode) ------
     @staticmethod
@@ -1515,8 +1763,16 @@ class Desktop:
             self._sync()
             self._sleep(self.rng.uniform(0.025, 0.075))
 
-    def type_text(self, text: str, *, allow_typo: bool = True) -> None:
+    def clear_focused_input(self) -> None:
+        """Select-all & BackSpace focused input (`ctrl+a` -> `0.05s` pause -> `BackSpace`)."""
+        self.press("ctrl+a")
+        self._sleep(0.05)
+        self.press("BackSpace")
+
+    def type_text(self, text: str, *, allow_typo: bool = True, clear_first: bool = False) -> None:
         """Biometric human input: Ex-Gaussian digraph typing up to 280 ASCII chars + CJK phrase cadence."""
+        if clear_first:
+            self.clear_focused_input()
         if not text:
             return
         if self.xd is None:
@@ -1607,3 +1863,64 @@ class Desktop:
             elif ch in ".,!?;:，。！？；":
                 self._sleep(self.rng.uniform(0.14, 0.38))
             prev_ch = ch
+
+    def type_secret_physical(self, secret: str, *, clear_first: bool = False) -> int:
+        """Zero-clipboard physical keystroke injection for host-resolved passwords & TOTP codes.
+
+        Guarantees:
+          - NEVER writes to X11 `CLIPBOARD` or `self._mem_clipboard` (defeating web JS clipboard snooping
+            and preventing step-log `[clipboard=...]` leakage).
+          - NEVER injects neighbor-key typos.
+          - Scrubs any dynamically remapped X11 keycode back to `NoSymbol` before returning.
+        """
+        if clear_first:
+            self.clear_focused_input()
+        if not secret:
+            return 0
+        self._secret_type_count += 1
+        if self.xd is None:
+            return len(secret)
+
+        ikd_mean = float(self.persona.get("ikd_mean_s", 0.068))
+        ikd_tau = float(self.persona.get("ikd_tau_s", 0.024))
+        remapped_spare_kc: int | None = None
+        prev_ch = ""
+        try:
+            for ch in secret:
+                if ch == "\n":
+                    self.press("enter")
+                    prev_ch = ch
+                    continue
+                if ch == "\t":
+                    self.press("tab")
+                    prev_ch = ch
+                    continue
+                ks = self._unicode_keysym(ch)
+                with self._x_lock:
+                    existing_kc = self.xd.keysym_to_keycode(ks)
+                kc, shift = self._keycode_for(ks)
+                if not existing_kc:
+                    remapped_spare_kc = kc
+                self._tap(kc, shift=shift)
+
+                low_ch = ch.lower()
+                same_hand = (
+                    prev_ch
+                    and prev_ch.isalpha()
+                    and ch.isalpha()
+                    and ((prev_ch.lower() in _LEFT_HAND_CHARS) == (low_ch in _LEFT_HAND_CHARS))
+                )
+                mult = 1.24 if same_hand else 0.92
+                gauss_part = max(0.018, self.rng.gauss(ikd_mean * mult, ikd_mean * 0.20))
+                exp_tail = self.rng.expovariate(1.0 / max(0.005, ikd_tau))
+                self._sleep(min(0.28, gauss_part + min(0.14, exp_tail)))
+                prev_ch = ch
+        finally:
+            if remapped_spare_kc is not None and self.xd is not None:
+                try:
+                    with self._x_lock:
+                        self.xd.change_keyboard_mapping(remapped_spare_kc, [(0, 0, 0, 0)])
+                        self.xd.sync()
+                except Exception:  # noqa: BLE001
+                    pass
+        return len(secret)

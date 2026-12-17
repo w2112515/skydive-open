@@ -64,6 +64,21 @@ _ERROR_TOAST_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ACCOUNT_SUSPENDED_RE = re.compile(
+    r"(\baccount\s+suspended\b|\byour\s+account\s+(?:has\s+been\s+|is\s+)?(?:suspended|locked|banned|disabled|terminated|deactivated)\b|"
+    r"\bpermanently\s+banned\b|\bsuspended\s+from\s+(?:reddit|x|linkedin|tiktok)\b|"
+    r"账号已(?:被)?(?:封禁|冻结|停用|永久封禁)|该账号已被封禁|账户已(?:被)?冻结)",
+    re.IGNORECASE,
+)
+
+_LOGGED_OUT_WALL_RE = re.compile(
+    r"(\blog\s*in\s+to\s+(?:x|twitter|reddit|linkedin|tiktok|continue|view|your\s+account)\b|"
+    r"\bsign\s*in\s+to\s+(?:x|twitter|reddit|linkedin|tiktok|continue|view|your\s+account)\b|"
+    r"\bdon'?t\s+miss\s+what'?s\s+happening\b|\bjoin\s+x\s+today\b|"
+    r"登录后(?:查看|继续|使用)|请先登录|扫码登录|立即登录以继续)",
+    re.IGNORECASE,
+)
+
 BASE_SITE_PHASE_GATES: dict[str, str] = {
     "reddit.com": (
         "PHASE-GATE [reddit.com]: (1) Skip cards labeled 'Promoted'/'Sponsored' or pinned mod rules; "
@@ -548,6 +563,44 @@ def inspect_post_action_banners(
     if err is not None:
         return {"kind": "error_toast", "reason": err, "raw_text": norm_combined[:180]}
     return {"kind": "ok"}
+
+
+def inspect_session_health(
+    img: Image.Image | None,
+    window_titles: list[str] | None = None,
+    *,
+    ocr_fn: Callable[[Image.Image], str] | None = None,
+) -> dict[str, str]:
+    """`SessionHealthSentinel`: pre-gate `pulse_24x7` missions against dead/suspended or logged-out accounts.
+
+    Prevents static 'Account Suspended' or logged-out walls from fooling `feed_unchanged_fast_check`
+    or `ReflexSurfer` into reporting zombie `done` pulses forever.
+    """
+    title_blob = " | ".join(str(t or "") for t in (window_titles or []) if t).strip()
+    if title_blob:
+        m_sus_t = _ACCOUNT_SUSPENDED_RE.search(title_blob)
+        if m_sus_t:
+            return {"state": "suspended", "reason": m_sus_t.group(1), "source": "window_title"}
+        m_out_t = _LOGGED_OUT_WALL_RE.search(title_blob)
+        if m_out_t:
+            return {"state": "logged_out", "reason": m_out_t.group(1), "source": "window_title"}
+
+    if img is None:
+        return {"state": "healthy", "reason": "ok"}
+
+    center_col = {"left": 0.08, "top": 0.04, "right": 0.92, "bottom": 0.92}
+    raw_txt = _run_crop_ocr(img, center_col, pad_px=0, ocr_fn=ocr_fn).strip()
+    if not raw_txt:
+        return {"state": "healthy", "reason": "ok"}
+    norm_txt = re.sub(r"\s+", " ", raw_txt).strip()
+
+    m_sus = _ACCOUNT_SUSPENDED_RE.search(norm_txt)
+    if m_sus:
+        return {"state": "suspended", "reason": m_sus.group(1), "source": "screen_ocr", "excerpt": norm_txt[:180]}
+    m_out = _LOGGED_OUT_WALL_RE.search(norm_txt)
+    if m_out:
+        return {"state": "logged_out", "reason": m_out.group(1), "source": "screen_ocr", "excerpt": norm_txt[:180]}
+    return {"state": "healthy", "reason": "ok"}
 
 
 # ---------------------------------------------------------------------------

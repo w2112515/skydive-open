@@ -53,12 +53,23 @@ def _seed_gecko_profile(profile_dir: pathlib.Path, home_dir: pathlib.Path) -> No
         )
     prefs_p = profile_dir / "prefs.js"
     if not prefs_p.exists():
+        dl_dir = os.environ.get("XDG_DOWNLOAD_DIR") or "/workspace/media"
         prefs_p.write_text(
             'user_pref("browser.shell.checkDefaultBrowser", false);\n'
             'user_pref("toolkit.startup.max_resumed_crashes", -1);\n'
             'user_pref("browser.sessionstore.resume_from_crash", false);\n'
             'user_pref("signon.rememberSignons", false);\n'
-            'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n',
+            'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+            'user_pref("browser.download.folderList", 2);\n'
+            f'user_pref("browser.download.dir", "{dl_dir}");\n'
+            'user_pref("browser.download.useDownloadDir", true);\n'
+            'user_pref("browser.download.manager.showWhenStarting", false);\n'
+            'user_pref("browser.download.alwaysOpenPanel", false);\n'
+            'user_pref("permissions.default.desktop-notification", 2);\n'
+            'user_pref("permissions.default.geo", 2);\n'
+            'user_pref("permissions.default.camera", 2);\n'
+            'user_pref("permissions.default.microphone", 2);\n'
+            'user_pref("dom.webnotifications.enabled", false);\n',
             encoding="utf-8",
         )
 

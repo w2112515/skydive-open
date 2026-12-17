@@ -20,10 +20,17 @@ class InterruptedActionError(RuntimeError):
     """Raised when the 120ms spindle interrupts an active multi-step `run_code` sequence."""
 
 
-_ALLOWED_DESK_METHODS = frozenset({
-    "click", "double_click", "click_box", "move", "type_text", "press",
-    "scroll", "wait", "wait_change", "size", "clipboard", "read_clipboard", "write_clipboard",
+ALLOWED_DESK_METHODS = frozenset({
+    "click", "click_box",
+    "double_click", "double_click_box",
+    "right_click", "right_click_box",
+    "hover", "hover_box",
+    "drag", "drag_box_to_box",
+    "move", "type_text", "clear_focused_input", "press",
+    "scroll", "wait", "wait_change", "size",
+    "clipboard", "read_clipboard", "write_clipboard",
 })
+_ALLOWED_DESK_METHODS = ALLOWED_DESK_METHODS
 
 _SAFE_FUNCS: dict[str, Callable[..., Any]] = {
     "len": len, "min": min, "max": max, "int": int, "str": str,
@@ -139,33 +146,113 @@ class _DeskProxy:
             if method == "click":
                 x = float(_arg(args, kwargs, 0, "x"))
                 y = float(_arg(args, kwargs, 1, "y"))
-                btn = int(_arg(args, kwargs, 2, "button", default=1))
-                return desk.click(x, y, button=btn)
+                raw_btn = _arg(args, kwargs, 2, "button", default=1)
+                btn = 3 if str(raw_btn).lower() == "right" else (2 if str(raw_btn).lower() == "middle" else int(raw_btn))
+                clicks = int(_arg(args, kwargs, 3, "clicks", default=1))
+                try:
+                    return desk.click(x, y, button=btn, clicks=clicks)
+                except TypeError:
+                    return desk.click(x, y, button=btn)
             if method == "double_click":
                 x = float(_arg(args, kwargs, 0, "x"))
                 y = float(_arg(args, kwargs, 1, "y"))
                 return desk.double_click(x, y)
-            if method == "click_box":
-                b = _arg(args, kwargs, 0, "box")
-                if hasattr(desk, "click_box"):
-                    return desk.click_box(b)
+            if method == "double_click_box":
+                b = _arg(args, kwargs, 0, "box", "box_01")
+                if hasattr(desk, "double_click_box"):
+                    return desk.double_click_box(b)
                 cx = (float(b["left"]) + float(b["right"])) * 0.5 * desk.width
                 cy = (float(b["top"]) + float(b["bottom"])) * 0.5 * desk.height
-                return desk.click(cx, cy)
+                return desk.double_click(cx, cy)
+            if method == "right_click":
+                x = float(_arg(args, kwargs, 0, "x"))
+                y = float(_arg(args, kwargs, 1, "y"))
+                if hasattr(desk, "right_click"):
+                    return desk.right_click(x, y)
+                return desk.click(x, y, button=3)
+            if method == "right_click_box":
+                b = _arg(args, kwargs, 0, "box", "box_01")
+                if hasattr(desk, "right_click_box"):
+                    return desk.right_click_box(b)
+                cx = (float(b["left"]) + float(b["right"])) * 0.5 * desk.width
+                cy = (float(b["top"]) + float(b["bottom"])) * 0.5 * desk.height
+                return desk.right_click(cx, cy) if hasattr(desk, "right_click") else desk.click(cx, cy, button=3)
+            if method == "hover":
+                x = float(_arg(args, kwargs, 0, "x"))
+                y = float(_arg(args, kwargs, 1, "y"))
+                if hasattr(desk, "hover"):
+                    return desk.hover(x, y)
+                fn_m = getattr(desk, "move_to", None) or getattr(desk, "move")
+                return fn_m(x, y)
+            if method == "hover_box":
+                b = _arg(args, kwargs, 0, "box", "box_01")
+                if hasattr(desk, "hover_box"):
+                    return desk.hover_box(b)
+                cx = (float(b["left"]) + float(b["right"])) * 0.5 * desk.width
+                cy = (float(b["top"]) + float(b["bottom"])) * 0.5 * desk.height
+                return desk.hover(cx, cy) if hasattr(desk, "hover") else desk.move_to(cx, cy)
+            if method == "drag":
+                x1 = float(_arg(args, kwargs, 0, "x1"))
+                y1 = float(_arg(args, kwargs, 1, "y1"))
+                x2 = float(_arg(args, kwargs, 2, "x2"))
+                y2 = float(_arg(args, kwargs, 3, "y2"))
+                dur = _arg(args, kwargs, 4, "duration", default=None)
+                dur_f = float(dur) if dur is not None else None
+                return desk.drag(x1, y1, x2, y2, duration=dur_f)
+            if method == "drag_box_to_box":
+                fb = _arg(args, kwargs, 0, "from_box")
+                tb = _arg(args, kwargs, 1, "to_box")
+                dur = _arg(args, kwargs, 2, "duration", default=None)
+                dur_f = float(dur) if dur is not None else None
+                return desk.drag_box_to_box(fb, tb, duration=dur_f)
+            if method == "click_box":
+                b = _arg(args, kwargs, 0, "box", "box_01")
+                raw_btn = _arg(args, kwargs, 1, "button", default=1)
+                btn = 3 if str(raw_btn).lower() == "right" else (2 if str(raw_btn).lower() == "middle" else int(raw_btn))
+                clicks = int(_arg(args, kwargs, 2, "clicks", default=1))
+                if hasattr(desk, "click_box"):
+                    try:
+                        return desk.click_box(b, button=btn, clicks=clicks)
+                    except TypeError:
+                        return desk.click_box(b)
+                cx = (float(b["left"]) + float(b["right"])) * 0.5 * desk.width
+                cy = (float(b["top"]) + float(b["bottom"])) * 0.5 * desk.height
+                return desk.click(cx, cy, button=btn)
             if method == "move":
                 x = float(_arg(args, kwargs, 0, "x"))
                 y = float(_arg(args, kwargs, 1, "y"))
                 fn = getattr(desk, "move_to", None) or getattr(desk, "move")
                 return fn(x, y)
+            if method == "clear_focused_input":
+                if hasattr(desk, "clear_focused_input"):
+                    return desk.clear_focused_input()
+                desk.press("ctrl+a")
+                return desk.press("BackSpace")
             if method == "type_text":
                 txt = _enforce_value_bounds(str(_arg(args, kwargs, 0, "text")))
+                clear_first = bool(_arg(args, kwargs, 1, "clear_first", default=False))
+                if clear_first:
+                    if hasattr(desk, "clear_focused_input"):
+                        desk.clear_focused_input()
+                    else:
+                        desk.press("ctrl+a")
+                        desk.press("BackSpace")
                 return desk.type_text(txt)
             if method == "press":
                 key = str(_arg(args, kwargs, 0, "key"))
                 return desk.press(key)
             if method == "scroll":
-                dy = float(_arg(args, kwargs, 0, "dy", "amount", default=400.0))
-                return desk.scroll(dy)
+                default_dy = 0.0 if ("dx" in kwargs) else 400.0
+                dy = float(_arg(args, kwargs, 0, "dy", "amount", default=default_dy))
+                dx = float(_arg(args, kwargs, 1, "dx", default=0.0))
+                sx_raw = _arg(args, kwargs, 2, "x", default=None)
+                sy_raw = _arg(args, kwargs, 3, "y", default=None)
+                sx = float(sx_raw) if sx_raw is not None else None
+                sy = float(sy_raw) if sy_raw is not None else None
+                try:
+                    return desk.scroll(dy, dx=dx, x=sx, y=sy)
+                except TypeError:
+                    return desk.scroll(dy)
             if method == "wait":
                 ms = max(0.0, min(5000.0, float(_arg(args, kwargs, 0, "ms", "milliseconds", default=250.0))))
                 end = time.time() + ms / 1000.0

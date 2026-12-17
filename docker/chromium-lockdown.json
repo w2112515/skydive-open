@@ -14,6 +14,12 @@
   "AllowFileSelectionDialogs": true,
   "DefaultDownloadDirectory": "/workspace/media",
   "PromptForDownloadLocation": false,
+  "DefaultNotificationsSetting": 2,
+  "DefaultGeolocationSetting": 2,
+  "DefaultMediaStreamSetting": 2,
+  "AutomaticDownloadsAllowedForUrls": [
+    "*"
+  ],
   "PasswordManagerEnabled": false,
   "CredentialsEnableService": false,
   "PasswordLeakDetectionEnabled": false,

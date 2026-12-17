@@ -26,7 +26,12 @@ from .desktop import (
     configure_camoufox_profile_dir,
     ensure_chromium_clean_prefs,
 )
-from .profiles import VOLATILE_CACHE_DIRS, Profile, ProfileStore
+from .profiles import (
+    VOLATILE_CACHE_DIRS,
+    Profile,
+    ProfileStore,
+    quarantine_dangerous_downloads,
+)
 from .proxy import LocalProxyBridge
 
 
@@ -53,11 +58,13 @@ class DesktopSlotLease:
     host_xsock_link: Path | None = None
     staged_workspace: Path | None = None
     persistent_browser_dir: Path | None = None
+    persistent_media_dir: Path | None = None
     warm_claimed: bool = False
     proxy_bridge: LocalProxyBridge | None = None
     socket_root: Path | None = None
     hibernated_profile: Profile | None = None
     hibernated_url: str | None = None
+    rescue_reason: str = ""
     created_at: float = field(default_factory=time.time)
     frozen_at: float | None = None
 
@@ -225,9 +232,26 @@ class DualTierSlotManager:
             self.release(lease)
             raise
 
-    def freeze_for_rescue(self, lease: DesktopSlotLease) -> None:
+    def freeze_for_rescue(
+        self,
+        lease: DesktopSlotLease,
+        *,
+        reason: str = "",
+        last_url: str | None = None,
+    ) -> None:
         """Freeze container/process (0% CPU) and move out of `active_slots` so queued tasks proceed immediately!"""
+        if last_url and str(last_url).startswith(("http://", "https://")):
+            lease.hibernated_url = str(last_url)
+        elif not lease.hibernated_url and lease.desk is not None and hasattr(lease.desk, "read_clipboard"):
+            try:
+                clip_u = str(lease.desk.read_clipboard() or "").strip()
+                if clip_u.startswith(("http://", "https://")):
+                    lease.hibernated_url = clip_u
+            except Exception:  # noqa: BLE001
+                pass
         with self._cond:
+            if reason:
+                lease.rescue_reason = str(reason)
             if lease.state in ("frozen_rescue", "hibernated_rescue"):
                 return
             tenant_frozen = sum(1 for s in self._frozen.values() if s.tenant_id == lease.tenant_id)
@@ -242,17 +266,46 @@ class DualTierSlotManager:
             # Wake queued healthy accounts waiting in `acquire()`!
             self._cond.notify_all()
 
-    def hibernate_idle_rescues(self, *, idle_seconds: float = 180.0) -> int:
-        """Flush Cookies to disk and destroy containers frozen >= `idle_seconds` (reclaiming 100% physical RAM!)."""
+    @staticmethod
+    def _is_dynamic_challenge_reason(reason: str) -> bool:
+        low = (reason or "").lower()
+        return any(k in low for k in ("captcha", "2fa", "slider", "challenge", "qr"))
+
+    def hibernate_idle_rescues(
+        self,
+        *,
+        idle_seconds: float = 180.0,
+        protect_live_challenges: bool = True,
+        challenge_idle_seconds: float | None = None,
+    ) -> int:
+        """Flush Cookies to disk and destroy containers frozen >= `idle_seconds` (reclaiming 100% physical RAM!).
+
+        When `protect_live_challenges=True` and the frozen pool is not full, dynamic CAPTCHA/2FA challenge
+        containers retain their live DOM nonce up to `challenge_idle_seconds` (default 720s) so human clicks
+        don't hit a dead challenge session.
+        """
         now = time.time()
+        eff_challenge_idle = (
+            float(challenge_idle_seconds)
+            if challenge_idle_seconds is not None
+            else max(float(idle_seconds), float(os.environ.get("SKY_CHALLENGE_HIBERNATE_SECONDS", "720.0")))
+        )
         targets: list[DesktopSlotLease] = []
         with self._cond:
+            pool_pressured = len(self._frozen) >= self.max_frozen_rescue_slots
             for lease in self._frozen.values():
-                if (
-                    lease.state == "frozen_rescue"
-                    and lease.frozen_at is not None
-                    and (now - lease.frozen_at) >= idle_seconds
-                ):
+                if lease.state != "frozen_rescue" or lease.frozen_at is None:
+                    continue
+                threshold = (
+                    eff_challenge_idle
+                    if (
+                        protect_live_challenges
+                        and not pool_pressured
+                        and self._is_dynamic_challenge_reason(lease.rescue_reason)
+                    )
+                    else float(idle_seconds)
+                )
+                if (now - lease.frozen_at) >= threshold:
                     lease.state = "hibernating"
                     targets.append(lease)
 
@@ -292,7 +345,12 @@ class DualTierSlotManager:
         if need_reboot:
             try:
                 prof = lease.hibernated_profile or self.profile_store.load(lease.profile_name, tenant_id=lease.tenant_id)
-                self._boot_sandbox(lease, prof, url=lease.hibernated_url or prof.start_url)
+                self._boot_sandbox(
+                    lease,
+                    prof,
+                    url=lease.hibernated_url or prof.start_url,
+                    restore_session=True,
+                )
             except BaseException:
                 with self._cond:
                     if lease.state == "thawing":
@@ -343,7 +401,12 @@ class DualTierSlotManager:
         if need_reboot:
             try:
                 prof = lease.hibernated_profile or self.profile_store.load(lease.profile_name, tenant_id=lease.tenant_id)
-                self._boot_sandbox(lease, prof, url=lease.hibernated_url or prof.start_url)
+                self._boot_sandbox(
+                    lease,
+                    prof,
+                    url=lease.hibernated_url or prof.start_url,
+                    restore_session=True,
+                )
             except BaseException:
                 with self._cond:
                     self._active.pop(lease.slot_id, None)
@@ -373,6 +436,9 @@ class DualTierSlotManager:
             # Must unfreeze briefly so Chromium can handle WM_DELETE_WINDOW & flush SQLite WAL cleanly!
             self._resume_compute(lease)
         self._teardown_sandbox(lease)
+        quarantine_dangerous_downloads(
+            self.profile_store.media_dir(lease.profile_name, tenant_id=lease.tenant_id)
+        )
         self.profile_store.prune_volatile_caches(lease.profile_name, tenant_id=lease.tenant_id)
         if self.backend == "docker" and self.warm_pool_size > 0 and not self._closed:
             threading.Thread(target=self.replenish_warm_pool, name="sky-warm-replenish", daemon=True).start()
@@ -384,8 +450,11 @@ class DualTierSlotManager:
             warm_list = list(self._warm_standby)
             self._warm_standby.clear()
         for item in warm_list:
-            subprocess.run(["docker", "rm", "-f", item["container_name"]],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            try:
+                subprocess.run(["docker", "rm", "-f", item["container_name"]],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            except OSError:
+                pass
             self._release_display_num(item.get("display_num"), item.get("host_xsock_link"))
             shutil.rmtree(item["slot_dir"], ignore_errors=True)
 
@@ -405,8 +474,11 @@ class DualTierSlotManager:
                 break
             with self._lock:
                 if self._closed or len(self._warm_standby) >= self.warm_pool_size:
-                    subprocess.run(["docker", "rm", "-f", item["container_name"]],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    try:
+                        subprocess.run(["docker", "rm", "-f", item["container_name"]],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    except OSError:
+                        pass
                     self._release_display_num(item["display_num"], item["host_xsock_link"])
                     shutil.rmtree(item["slot_dir"], ignore_errors=True)
                     break
@@ -431,8 +503,9 @@ class DualTierSlotManager:
         xsock = x11_dir / f"X{disp_num}"
         cname = f"sky-{warm_id}"
         uid_gid = f"{os.getuid()}:{os.getgid()}"
-        mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "768m")
-        swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "1024m")
+        mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "1536m")
+        swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "2048m")
+        tmpfs_size = os.environ.get("SKY_SLOT_TMPFS_SIZE", "384m")
         cmd = [
             "docker", "run", "-d", "--rm",
             "--name", cname,
@@ -445,13 +518,14 @@ class DualTierSlotManager:
             "--memory", mem_limit,
             "--memory-swap", swap_limit,
             "-e", "HOME=/tmp/skyhome",
+            "-e", "XDG_DOWNLOAD_DIR=/workspace/media",
             "-e", f"SKY_WIDTH={width}",
             "-e", f"SKY_HEIGHT={height}",
             "-e", f"SKY_DISPLAY_NUM={disp_num}",
             "-v", f"{x11_dir}:/tmp/.X11-unix:rw",
             "-v", f"{ws_dir}:/workspace:rw",
             "-v", f"{proxy_dir}:/run/sky-proxy:ro",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m",
+            "--tmpfs", f"/tmp:rw,nosuid,nodev,mode=1777,size={tmpfs_size}",
             self.docker_image,
             "standby",
         ]
@@ -539,11 +613,21 @@ class DualTierSlotManager:
         return flags
 
     # -- low-level sandbox boot / freeze / teardown -------------------------
-    def _boot_sandbox(self, lease: DesktopSlotLease, profile: Profile, *, url: str | None) -> None:
+    def _boot_sandbox(
+        self,
+        lease: DesktopSlotLease,
+        profile: Profile,
+        *,
+        url: str | None,
+        restore_session: bool = False,
+    ) -> None:
         lease.hibernated_profile = profile
-        lease.hibernated_url = url or profile.start_url
+        if url or profile.start_url:
+            lease.hibernated_url = url or profile.start_url
         bdir = self.profile_store.browser_data_dir(profile.name, tenant_id=profile.tenant_id).resolve()
         mdir = self.profile_store.media_dir(profile.name, tenant_id=profile.tenant_id).resolve()
+        lease.persistent_browser_dir = bdir
+        lease.persistent_media_dir = mdir
         clean_singleton_locks(bdir)
 
         if lease.backend == "mock":
@@ -587,9 +671,12 @@ class DualTierSlotManager:
                     ensure_chromium_clean_prefs(staged_bdir)
                 cam_cfg = self._prepare_camoufox_prefs(staged_bdir, profile, in_container_proxy)
 
-                browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
+                browser_cmd = self._container_browser_cmd(
+                    profile, in_container_proxy, url, restore_session=restore_session
+                )
                 exec_env = [
                     "-e", "HOME=/tmp/skyhome",
+                    "-e", "XDG_DOWNLOAD_DIR=/workspace/media",
                     "-e", f"DISPLAY=:{lease.display_num}",
                     "-e", f"TZ={profile.timezone_id or 'UTC'}",
                 ]
@@ -614,6 +701,8 @@ class DualTierSlotManager:
                     manage_xvfb=False,
                     persona_seed=f"{profile.tenant_id}:{profile.name}",
                 ).start()
+                desk.media_dir = staged_mdir
+                desk.container_media_dir = "/workspace/media"
                 desk.wait_until_ready(timeout=4.0)
                 desk.abrupt_overlay_detected(clear=True)
                 lease.desk = desk
@@ -644,9 +733,12 @@ class DualTierSlotManager:
             cam_cfg = self._prepare_camoufox_prefs(bdir, profile, in_container_proxy)
             cname = f"sky-{lease.slot_id}"
             lease.container_name = cname
-            browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
+            browser_cmd = self._container_browser_cmd(
+                profile, in_container_proxy, url, restore_session=restore_session
+            )
 
-            tmpfs_mounts = ["--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m"]
+            tmpfs_size = os.environ.get("SKY_SLOT_TMPFS_SIZE", "384m")
+            tmpfs_mounts = ["--tmpfs", f"/tmp:rw,nosuid,nodev,mode=1777,size={tmpfs_size}"]
             if is_chromium:
                 for rel in VOLATILE_CACHE_DIRS:
                     (bdir / rel).mkdir(parents=True, exist_ok=True)
@@ -654,6 +746,7 @@ class DualTierSlotManager:
 
             env_flags = [
                 "-e", "HOME=/tmp/skyhome",
+                "-e", "XDG_DOWNLOAD_DIR=/workspace/media",
                 "-e", f"SKY_WIDTH={lease.width}",
                 "-e", f"SKY_HEIGHT={lease.height}",
                 "-e", f"SKY_DISPLAY_NUM={disp_num}",
@@ -669,8 +762,8 @@ class DualTierSlotManager:
                 ]
 
             uid_gid = f"{os.getuid()}:{os.getgid()}"
-            mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "768m")
-            swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "1024m")
+            mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "1536m")
+            swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "2048m")
             cmd = [
                 "docker", "run", "-d", "--rm",
                 "--name", cname,
@@ -709,6 +802,8 @@ class DualTierSlotManager:
                 manage_xvfb=False,
                 persona_seed=f"{profile.tenant_id}:{profile.name}",
             ).start()
+            desk.media_dir = mdir
+            desk.container_media_dir = "/workspace/media"
             desk.wait_until_ready(timeout=4.0)
             desk.abrupt_overlay_detected(clear=True)
             lease.desk = desk
@@ -721,6 +816,10 @@ class DualTierSlotManager:
             allowed_apps=profile.allowed_apps,
             persona_seed=f"{profile.tenant_id}:{profile.name}",
         ).start()
+        extra_proc_args = list(profile.args or [])
+        if restore_session and not url and (profile.browser_engine or "chromium").lower() == "chromium":
+            if "--restore-last-session" not in extra_proc_args:
+                extra_proc_args.append("--restore-last-session")
         desk.launch_browser(
             str(bdir),
             url=url,
@@ -730,7 +829,7 @@ class DualTierSlotManager:
             locale=profile.locale,
             timezone_id=profile.timezone_id,
             download_dir=str(mdir),
-            extra_args=profile.args,
+            extra_args=extra_proc_args,
         )
         desk.wait_until_ready(timeout=4.0)
         desk.abrupt_overlay_detected(clear=True)
@@ -754,7 +853,13 @@ class DualTierSlotManager:
         return cfg_json
 
     @staticmethod
-    def _container_browser_cmd(profile: Profile, proxy_url: str | None, url: str | None) -> list[str]:
+    def _container_browser_cmd(
+        profile: Profile,
+        proxy_url: str | None,
+        url: str | None,
+        *,
+        restore_session: bool = False,
+    ) -> list[str]:
         extra = list(profile.args or [])
         for a in extra:
             if any(a.startswith(bad) for bad in _FORBIDDEN_BROWSER_FLAGS):
@@ -793,6 +898,8 @@ class DualTierSlotManager:
             "--media-cache-size=16777216",
             "--disable-features=SpareRendererForSitePerProcess,BackForwardCache,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion",
         ]
+        if restore_session and not url and "--restore-last-session" not in extra:
+            cmd.append("--restore-last-session")
         # Inside `--cap-drop ALL --security-opt no-new-privileges` container, disable nested userns zygote crash
         if os.environ.get("SKY_CONTAINER_CHROMIUM_SANDBOX") != "1":
             cmd.append("--no-sandbox")
@@ -841,17 +948,121 @@ class DualTierSlotManager:
             except Exception:  # noqa: BLE001
                 pass
 
+    @staticmethod
+    def _wait_downloads_settled(media_dir: Path | None, *, timeout_s: float = 2.5) -> None:
+        """Wait for browser `.crdownload` / `.part` partial downloads to finish renaming before teardown."""
+        if media_dir is None or not media_dir.exists():
+            return
+        deadline = time.time() + max(0.0, float(timeout_s))
+        while time.time() < deadline:
+            partials = [
+                f for f in media_dir.iterdir()
+                if f.is_file()
+                and not f.name.startswith(".stage_")
+                and f.name.endswith((".crdownload", ".part"))
+            ]
+            if not partials:
+                return
+            time.sleep(0.12)
+
+    @staticmethod
+    def _wait_sqlite_wal_settled(browser_dir: Path | None, *, timeout_s: float = 2.0) -> None:
+        """Wait until Chromium/Firefox Cookie SQLite `-wal` journals flush or stabilize after SIGTERM."""
+        if browser_dir is None or not browser_dir.exists():
+            return
+        wal_candidates = (
+            browser_dir / "Default" / "Network" / "Cookies-wal",
+            browser_dir / "Default" / "Cookies-wal",
+            browser_dir / "cookies.sqlite-wal",
+        )
+        deadline = time.time() + max(0.1, float(timeout_s))
+        prev_sig: tuple[tuple[str, int, int], ...] | None = None
+        stable_hits = 0
+        while time.time() < deadline:
+            cur_list: list[tuple[str, int, int]] = []
+            for wp in wal_candidates:
+                if wp.exists():
+                    try:
+                        st = wp.stat()
+                        if st.st_size > 0:
+                            cur_list.append((wp.name, st.st_size, st.st_mtime_ns))
+                    except OSError:
+                        pass
+            if not cur_list:
+                return
+            cur_sig = tuple(cur_list)
+            if cur_sig == prev_sig:
+                stable_hits += 1
+                if stable_hits >= 2:
+                    return
+            else:
+                prev_sig = cur_sig
+                stable_hits = 0
+            time.sleep(0.08)
+
+    def flush_media_downloads(self, lease: DesktopSlotLease) -> None:
+        """Settle partial downloads, enforce dangerous-extension firewall, and sync warm-standby `media/` back to host."""
+        active_mdir = (
+            (lease.staged_workspace / "media")
+            if (lease.warm_claimed and lease.staged_workspace)
+            else lease.persistent_media_dir
+        )
+        self._wait_downloads_settled(active_mdir, timeout_s=2.5)
+        if active_mdir is not None and active_mdir.exists():
+            shutil.rmtree(active_mdir / "_batch_pick", ignore_errors=True)
+            quarantine_dangerous_downloads(active_mdir)
+        if (
+            lease.warm_claimed
+            and lease.staged_workspace is not None
+            and lease.persistent_media_dir is not None
+        ):
+            staged_mdir = lease.staged_workspace / "media"
+            if staged_mdir.exists():
+                lease.persistent_media_dir.mkdir(parents=True, exist_ok=True)
+                for item in staged_mdir.iterdir():
+                    if not item.is_file():
+                        continue
+                    if item.name.startswith(".") or item.name.endswith((".crdownload", ".part")):
+                        continue
+                    dst = lease.persistent_media_dir / item.name
+                    if not dst.exists() or item.stat().st_mtime_ns > dst.stat().st_mtime_ns or item.stat().st_size != dst.stat().st_size:
+                        shutil.copy2(item, dst)
+                quarantine_dangerous_downloads(lease.persistent_media_dir)
+        elif lease.persistent_media_dir is not None and lease.persistent_media_dir.exists():
+            shutil.rmtree(lease.persistent_media_dir / "_batch_pick", ignore_errors=True)
+            quarantine_dangerous_downloads(lease.persistent_media_dir)
+
     def _teardown_sandbox(self, lease: DesktopSlotLease) -> None:
+        self.flush_media_downloads(lease)
         if lease.desk is not None:
             try:
                 lease.desk.stop()
             except Exception:  # noqa: BLE001
                 pass
             lease.desk = None
+        active_bdir = (
+            (lease.staged_workspace / "browser_data")
+            if (lease.warm_claimed and lease.staged_workspace)
+            else lease.persistent_browser_dir
+        )
         if lease.container_name:
-            # Give browser inside container up to 2s to flush SQLite Cookies cleanly before force-remove
-            subprocess.run(["docker", "stop", "-t", "2", lease.container_name],
+            if lease.warm_claimed:
+                # Explicitly SIGTERM detached `docker exec -d` browser inside standby container so SQLite WAL checkpoints!
+                subprocess.run(
+                    [
+                        "docker", "exec", lease.container_name,
+                        "sh", "-c",
+                        "pkill -TERM -f 'chromium|camou' 2>/dev/null || true",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+                self._wait_sqlite_wal_settled(active_bdir, timeout_s=2.0)
+            subprocess.run(["docker", "stop", "-t", "3", lease.container_name],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            self._wait_sqlite_wal_settled(active_bdir, timeout_s=1.2)
             subprocess.run(["docker", "rm", "-f", lease.container_name],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             lease.container_name = None
@@ -881,11 +1092,14 @@ class _MockDesktop:
         self.width = width
         self.height = height
         self.media_dir = media_dir
+        self.container_media_dir = "/workspace/media"
         self._clip = ""
         self._seq = 1
         self._actions: list[dict] = []
         self._titles = ["Sky Synthetic Browser"]
         self._cursor_shape = "arrow"
+        self.cursor_focus_verify = False
+        self._secret_type_count = 0
         self._img = Image.new("RGB", (width, height), (244, 246, 249))
         d = ImageDraw.Draw(self._img)
         d.rectangle((0, 0, width, 44), fill=(26, 31, 39))
@@ -944,6 +1158,17 @@ class _MockDesktop:
         self._actions.append({"op": "move", "x": round(x, 1), "y": round(y, 1)})
         self._seq += 1
 
+    def hover(self, x: float, y: float):
+        self.move_to(x, y)
+        self._actions.append({"op": "hover", "x": round(x, 1), "y": round(y, 1)})
+        self._seq += 1
+
+    def hover_box(self, box_01):
+        from .desktop import sample_box_point
+        px, py = sample_box_point(box_01, self.width, self.height)
+        self.hover(px, py)
+        return px, py
+
     def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1):
         from PIL import ImageDraw
         self._actions.append({"op": "click", "x": round(x, 1), "y": round(y, 1), "button": button, "clicks": clicks})
@@ -952,7 +1177,8 @@ class _MockDesktop:
         else:
             self._cursor_shape = "arrow"
         d = ImageDraw.Draw(self._img)
-        d.ellipse((x - 5, y - 5, x + 5, y + 5), outline=(37, 99, 235), width=2)
+        col = (220, 38, 38) if button == 3 else (37, 99, 235)
+        d.ellipse((x - 5, y - 5, x + 5, y + 5), outline=col, width=2)
         self._seq += 1
 
     def click_box(self, box, *, button: int = 1, clicks: int = 1):
@@ -964,24 +1190,81 @@ class _MockDesktop:
     def double_click(self, x: float, y: float, *, button: int = 1):
         self.click(x, y, button=button, clicks=2)
 
+    def double_click_box(self, box_01, *, button: int = 1):
+        from .desktop import sample_box_point
+        px, py = sample_box_point(box_01, self.width, self.height)
+        self.double_click(px, py, button=button)
+        return px, py
+
+    def right_click(self, x: float, y: float):
+        self.click(x, y, button=3, clicks=1)
+
+    def right_click_box(self, box_01):
+        from .desktop import sample_box_point
+        px, py = sample_box_point(box_01, self.width, self.height)
+        self.right_click(px, py)
+        return px, py
+
+    def drag(self, x1: float, y1: float, x2: float, y2: float, *, duration: float | None = None, button: int = 1):
+        from PIL import ImageDraw
+        del duration
+        self.move_to(x1, y1)
+        self.move_to(x2, y2)
+        self._actions.append({
+            "op": "drag",
+            "x1": round(x1, 1),
+            "y1": round(y1, 1),
+            "x2": round(x2, 1),
+            "y2": round(y2, 1),
+            "button": button,
+        })
+        d = ImageDraw.Draw(self._img)
+        d.line([(x1, y1), (x2, y2)], fill=(16, 185, 129), width=2)
+        self._seq += 1
+
+    def drag_box_to_box(self, from_box, to_box, *, duration: float | None = None):
+        from .desktop import sample_box_point
+        x1, y1 = sample_box_point(from_box, self.width, self.height)
+        x2, y2 = sample_box_point(to_box, self.width, self.height)
+        self.drag(x1, y1, x2, y2, duration=duration)
+        return (x1, y1), (x2, y2)
+
     def replay_pointer_trace(self, trace: list[dict], *, button: int = 1):
         self._actions.append({"op": "trace", "points": len(trace), "button": button})
         if trace:
             last = trace[-1]
             self.click(float(last.get("x", 100)), float(last.get("y", 100)))
 
-    def scroll(self, dy: float, x: float | None = None, y: float | None = None):
-        del x, y
-        self._actions.append({"op": "scroll", "dy": dy})
+    def scroll(self, dy: float = 0.0, *, dx: float = 0.0, x: float | None = None, y: float | None = None):
+        if x is not None and y is not None:
+            self.move_to(float(x), float(y))
+        self._actions.append({
+            "op": "scroll",
+            "dy": dy,
+            "dx": dx,
+            "x": round(float(x), 1) if x is not None else None,
+            "y": round(float(y), 1) if y is not None else None,
+        })
         self._seq += 1
 
     def press(self, key: str):
         self._actions.append({"op": "press", "key": key})
         self._seq += 1
 
-    def type_text(self, text: str):
+    def clear_focused_input(self):
+        from PIL import ImageDraw
+        self.press("ctrl+a")
+        self.press("BackSpace")
+        d = ImageDraw.Draw(self._img)
+        d.rectangle((140, 220, self.width - 140, 256), fill=(255, 255, 255))
+        self._seq += 1
+
+    def type_text(self, text: str, *, allow_typo: bool = True, clear_first: bool = False):
         from PIL import ImageDraw, ImageFont
-        self._actions.append({"op": "type", "text": text})
+        del allow_typo
+        if clear_first:
+            self.clear_focused_input()
+        self._actions.append({"op": "type", "text": text, "clear_first": clear_first})
         d = ImageDraw.Draw(self._img)
         d.rectangle((140, 220, self.width - 140, 256), fill=(248, 250, 252))
         font = None
@@ -998,6 +1281,22 @@ class _MockDesktop:
                     pass
         d.text((148, 228), text[:60], fill=(17, 24, 39), font=font)
         self._seq += 1
+
+    def type_secret_physical(self, secret: str, *, clear_first: bool = False) -> int:
+        from PIL import ImageDraw
+        if clear_first:
+            self.clear_focused_input()
+        if not secret:
+            return 0
+        self._secret_type_count += 1
+        # Record ONLY length metadata — never store raw secret in `_actions`, `_clip`, or pixels!
+        self._actions.append({"op": "type_secret", "length": len(secret), "clear_first": clear_first})
+        d = ImageDraw.Draw(self._img)
+        d.rectangle((140, 220, self.width - 140, 256), fill=(248, 250, 252))
+        masked = "*" * min(12, max(4, len(secret)))
+        d.text((148, 228), masked, fill=(17, 24, 39))
+        self._seq += 1
+        return len(secret)
 
     def write_clipboard(self, text: str) -> bool:
         self._clip = str(text)

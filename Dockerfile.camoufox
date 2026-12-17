@@ -51,14 +51,16 @@ RUN apt-get update \
  && apt-get purge -y --auto-remove python3-pip \
  && rm -rf /opt/cache /root/.cache /var/lib/apt/lists/* \
  && chmod -R a+rX /opt/camoufox \
- && mkdir -p /workspace/browser_data /workspace/media /run/sky-proxy /tmp/.X11-unix \
+ && mkdir -p /etc/xdg/openbox /workspace/browser_data /workspace/media /run/sky-proxy /tmp/.X11-unix \
  && useradd -m -u 10001 skyuser \
  && chown -R skyuser:skyuser /workspace /run/sky-proxy \
  && chmod 1777 /workspace /tmp/.X11-unix
 
+COPY docker/openbox-rc.xml /etc/xdg/openbox/rc.xml
 COPY docker/camoufox-launcher.py /usr/local/bin/camoufox-browser
 COPY docker/slot-entrypoint.sh /usr/local/bin/slot-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/camoufox-browser /usr/local/bin/slot-entrypoint.sh \
+RUN chmod 0644 /etc/xdg/openbox/rc.xml \
+ && chmod 0755 /usr/local/bin/camoufox-browser /usr/local/bin/slot-entrypoint.sh \
  && ln -sf /usr/local/bin/camoufox-browser /usr/local/bin/camoufox \
  && ln -sf /usr/local/bin/camoufox-browser /usr/bin/camoufox \
  && ln -sf /usr/local/bin/camoufox-browser /usr/local/bin/camoucat \

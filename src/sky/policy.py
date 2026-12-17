@@ -15,6 +15,7 @@ class Policy:
     max_tasks_per_site_per_day: int | None = None
     max_steps_per_profile_per_day: int | None = None
     max_steps_per_task: int = 15
+    max_task_tokens: int | None = None
     risk_threshold: float = 0.7
 
     @classmethod

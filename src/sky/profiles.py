@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +49,86 @@ VOLATILE_CACHE_DIRS = (
     "Crashpad",
 )
 
+BLOCKED_DOWNLOAD_EXTENSIONS = frozenset({
+    ".exe", ".msi", ".bat", ".cmd", ".ps1", ".scr", ".com", ".vbs",
+    ".jar", ".apk", ".dmg", ".pkg", ".AppImage", ".elf", ".dll",
+    ".so", ".dylib", ".wasm",
+    ".sh", ".bash", ".zsh", ".csh", ".ksh", ".run", ".bin", ".desktop",
+})
+_BLOCKED_DOWNLOAD_EXT_LOWER = frozenset(ext.lower() for ext in BLOCKED_DOWNLOAD_EXTENSIONS)
+
+
+def _is_within_root(target: Path, root_resolved: Path) -> bool:
+    return target == root_resolved or root_resolved in target.parents
+
+
+def quarantine_dangerous_downloads(media_dir: Path | str | None) -> list[str]:
+    """Scan `media_dir` for blocked executable extensions (case-insensitive) or escaping symlinks and unlink them."""
+    if not media_dir:
+        return []
+    root = Path(media_dir)
+    if not root.exists():
+        return []
+    root_resolved = root.resolve()
+    quarantined: list[str] = []
+
+    for cur_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur_path = Path(cur_dir)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dp = cur_path / dname
+            if dp.is_symlink():
+                try:
+                    raw_link = os.readlink(dp)
+                    lex_target = Path(os.path.abspath(os.path.join(str(cur_path.resolve()), raw_link)))
+                    real_target = dp.resolve()
+                    escapes = (
+                        not _is_within_root(lex_target, root_resolved)
+                        or not _is_within_root(real_target, root_resolved)
+                    )
+                except OSError:
+                    escapes = True
+                if escapes:
+                    try:
+                        dp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    quarantined.append(dp.relative_to(root).as_posix())
+                    continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            fp = cur_path / fname
+            should_remove = False
+            if fp.is_symlink():
+                try:
+                    raw_link = os.readlink(fp)
+                    lex_target = Path(os.path.abspath(os.path.join(str(cur_path.resolve()), raw_link)))
+                    real_target = fp.resolve()
+                    if (
+                        not _is_within_root(lex_target, root_resolved)
+                        or not _is_within_root(real_target, root_resolved)
+                    ):
+                        should_remove = True
+                except OSError:
+                    should_remove = True
+
+            if not should_remove:
+                clean_name = fname.rstrip(" .")
+                ext = Path(clean_name).suffix.lower()
+                if ext in _BLOCKED_DOWNLOAD_EXT_LOWER:
+                    should_remove = True
+
+            if should_remove:
+                try:
+                    fp.unlink(missing_ok=True)
+                    quarantined.append(fp.relative_to(root).as_posix())
+                except OSError:
+                    pass
+
+    return sorted(quarantined)
+
 
 def default_root() -> Path:
     env = os.environ.get("SKY_TENANTS_DIR") or os.environ.get("SKY_PROFILES_DIR")
@@ -78,6 +159,7 @@ class Profile:
     browser_engine: str = "chromium"  # "chromium" | "camoufox"
     os_fingerprint: str | None = None  # "macos" | "windows" | "linux"
     mailbox_ref: str | None = None     # Optional reference key in host-side tenant mailbox vault (0 secrets here!)
+    credential_ref: str | None = None  # Optional reference key in host-side CredentialVault (0 secrets here!)
     strict_egress: bool = True
     user_agent: str | None = None
     headless: bool = False
@@ -192,8 +274,10 @@ class ProfileStore:
         tenant_id: str | None = None,
     ) -> Path:
         clean_name = Path(filename).name.strip()
-        if not clean_name or ".." in clean_name or not _SAFE_FILE_RE.match(clean_name):
+        if not clean_name or clean_name.startswith(".") or ".." in clean_name or not _SAFE_FILE_RE.match(clean_name):
             raise ValueError(f"unsafe media filename: {filename!r}")
+        if Path(clean_name.rstrip(" .")).suffix.lower() in _BLOCKED_DOWNLOAD_EXT_LOWER:
+            raise PermissionError(f"blocked executable media extension: {clean_name!r}")
         mdir = self.media_dir(name, tenant_id=tenant_id)
         dest = (mdir / clean_name).resolve()
         if dest.parent != mdir.resolve():
@@ -201,11 +285,66 @@ class ProfileStore:
         dest.write_bytes(content)
         return dest
 
+    def stage_media_stream(
+        self,
+        name: str,
+        filename: str,
+        chunks: Any,
+        *,
+        max_bytes: int = 150 * 1024 * 1024,
+        tenant_id: str | None = None,
+    ) -> tuple[Path, int]:
+        """Stream arbitrarily large media (up to `max_bytes`, default 150MB) atomically to disk in O(1) RAM."""
+        clean_name = Path(filename).name.strip()
+        if not clean_name or clean_name.startswith(".") or ".." in clean_name or not _SAFE_FILE_RE.match(clean_name):
+            raise ValueError(f"unsafe media filename: {filename!r}")
+        if Path(clean_name.rstrip(" .")).suffix.lower() in _BLOCKED_DOWNLOAD_EXT_LOWER:
+            raise PermissionError(f"blocked executable media extension: {clean_name!r}")
+        mdir = self.media_dir(name, tenant_id=tenant_id)
+        dest = (mdir / clean_name).resolve()
+        if dest.parent != mdir.resolve():
+            raise PermissionError("media filename traversal blocked")
+        tmp_dest = mdir / f".stage_{os.getpid()}_{secrets.token_hex(4)}_{clean_name}.part"
+        total = 0
+        try:
+            with tmp_dest.open("wb") as fh:
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"staged media exceeds {max_bytes} byte limit")
+                    fh.write(chunk)
+            os.replace(tmp_dest, dest)
+        except BaseException:
+            tmp_dest.unlink(missing_ok=True)
+            raise
+        return dest, total
+
+    def verify_artifact_file_path(
+        self,
+        profile_name: str,
+        raw_host_path: str | Path,
+        *,
+        tenant_id: str | None = None,
+    ) -> Path:
+        """Strictly enforce that an artifact resides directly inside `<tenant>/profiles/<profile>/media/` (no symlinks)."""
+        raw_p = Path(str(raw_host_path))
+        if raw_p.is_symlink():
+            raise PermissionError("Artifact symlink access blocked")
+        hp = raw_p.resolve()
+        expected_mdir = self.media_dir(profile_name, tenant_id=tenant_id).resolve()
+        if hp.parent != expected_mdir:
+            raise PermissionError("Artifact path outside profile media directory blocked")
+        if hp.name.startswith(".") or Path(hp.name.rstrip(" .")).suffix.lower() in _BLOCKED_DOWNLOAD_EXT_LOWER:
+            raise PermissionError("Artifact filename blocked by security policy")
+        return hp
+
     def list_media(self, name: str, *, tenant_id: str | None = None) -> list[dict]:
         mdir = self.media_dir(name, tenant_id=tenant_id)
         out = []
         for f in sorted(mdir.iterdir()):
-            if f.is_file():
+            if f.is_file() and not f.name.startswith(".") and not f.name.endswith((".crdownload", ".part")):
                 st = f.stat()
                 out.append({"filename": f.name, "size_bytes": st.st_size, "mtime": round(st.st_mtime, 1)})
         return out

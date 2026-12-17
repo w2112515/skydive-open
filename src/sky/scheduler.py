@@ -21,17 +21,20 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .campaign import TenantMemoryStore, on_campaign_task_finished
+from .candidates import ocr_text_for_verification
+from .credentials import CredentialVault
 from .decision import create_decision_provider
 from .egress import preflight_egress_gate
 from .mailbox import MailboxVault, poll_verification
-from .notify import notify_rescue_card
+from .notify import notify, notify_rescue_card
 from .orchestrator import history_from_steps, run_task
 from .pixels import prepare_planner_jpeg
-from .planner_deepseek import DeepSeekPlanner
+from .planner_deepseek import DeepSeekPlanner, compact_step_line
 from .playbook import ReflexSurfer, feed_unchanged_fast_check
 from .policy import Policy
-from .profiles import ProfileStore
+from .profiles import ProfileStore, quarantine_dangerous_downloads
 from .rescue import RescueCoordinator
+from .skills import inspect_session_health
 from .slot_executor import DualTierSlotManager, SlotBusyError
 from .tasks import TaskStore
 
@@ -41,6 +44,91 @@ _SURF_GOAL_RE = re.compile(
     r"(\bsurf\b|\bwarm[- ]?up\b|冲浪|养号|随便刷|模拟真人上网|模拟真人浏览)",
     re.IGNORECASE,
 )
+
+
+def snapshot_safe_media_files(media_dir: Path | None) -> dict[str, tuple[int, int]]:
+    """Snapshot `(mtime_ns, size_bytes)` of completed non-hidden files in `media_dir`."""
+    if media_dir is None or not media_dir.exists():
+        return {}
+    snap: dict[str, tuple[int, int]] = {}
+    for f in media_dir.iterdir():
+        if not f.is_file():
+            continue
+        if f.name.startswith(".") or f.name.endswith((".crdownload", ".part")):
+            continue
+        try:
+            st = f.stat()
+            snap[f.name] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return snap
+
+
+def harvest_new_task_artifacts(
+    store: TaskStore,
+    *,
+    tenant_id: str,
+    task_id: int,
+    profile_name: str,
+    media_dir: Path | None,
+    pre_snapshot: dict[str, tuple[int, int]],
+) -> list[dict[str, Any]]:
+    """Register any newly downloaded or updated safe files in `media_dir` into `task_artifacts`."""
+    if media_dir is None or not media_dir.exists():
+        return []
+    quarantine_dangerous_downloads(media_dir)
+    post_snap = snapshot_safe_media_files(media_dir)
+    registered: list[dict[str, Any]] = []
+    for fname in sorted(post_snap.keys()):
+        if pre_snapshot.get(fname) == post_snap[fname]:
+            continue
+        fpath = media_dir / fname
+        if fpath.is_file():
+            try:
+                art = store.register_artifact(
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    profile=profile_name,
+                    file_path=fpath,
+                )
+                registered.append(art)
+            except Exception:  # noqa: BLE001
+                continue
+    return registered
+
+
+def hydrate_account_episodic_context(
+    store: TaskStore,
+    base_tenant_ctx: str,
+    *,
+    tenant_id: str,
+    profile_name: str,
+    site: str = "",
+    mission: dict[str, Any] | None = None,
+) -> str:
+    """Append byte-stable `ACCOUNT EPISODIC MEMORY` (`mission.cursor_summary` + recent account interactions) at `t=0`."""
+    episodic_lines: list[str] = []
+    if mission is not None and mission.get("cursor_summary"):
+        episodic_lines.append(
+            f"Previous Mission Pulse Summary: {str(mission['cursor_summary']).strip()[:240]}"
+        )
+    if hasattr(store, "list_recent_interactions"):
+        recent_acct = store.list_recent_interactions(
+            tenant_id, site=site, profile=profile_name, limit=8
+        )
+        if recent_acct:
+            episodic_lines.append("Recent Account Interactions (do NOT re-engage same thread or repeat copy):")
+            for it in recent_acct:
+                t_ref = str(it.get("target_key") or it.get("target_url") or "")[:90]
+                r_snip = re.sub(r"\s+", " ", str(it.get("reply_text") or "")).strip()[:64]
+                line_ep = f"  - [{it.get('action_kind', 'reply')}] target={t_ref}"
+                if r_snip:
+                    line_ep += f" text={json.dumps(r_snip, ensure_ascii=False)}"
+                episodic_lines.append(line_ep)
+    if not episodic_lines:
+        return base_tenant_ctx
+    ep_block = "ACCOUNT EPISODIC MEMORY:\n" + "\n".join(episodic_lines)
+    return f"{base_tenant_ctx}\n\n{ep_block}".strip() if base_tenant_ctx else ep_block
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WORKER = ROOT / "scripts" / "worker_runner.py"
@@ -94,6 +182,7 @@ class SkyServiceEngine:
         self.store = store
         self.profile_store = profile_store
         self.mailbox_vault = MailboxVault(profile_store.root)
+        self.credential_vault = CredentialVault(profile_store.root)
         self.memory_store = TenantMemoryStore(profile_store.root)
         self.rescue_hibernate_seconds = max(5.0, float(rescue_hibernate_seconds))
         self.slot_manager = DualTierSlotManager(
@@ -288,12 +377,112 @@ class SkyServiceEngine:
                     rescue_state["cancelled"] = True
                 return False
 
-            # ---- `pulse_24x7` Zero-Token Fast Paths (`ReflexSurfer`, `feed_unchanged`, & 123ms `watch_signals` Radar) ----
+            # ---- `pulse_24x7` Pre-Gate (`SessionHealthSentinel`) + Zero-Token Fast Paths ----
             if mission is not None and not init_hist:
                 mid = int(mission["id"])
                 watch_sigs = mission.get("watch_signals") or []
                 pil_init = lease.desk.get_pil_image() if hasattr(lease.desk, "get_pil_image") else None
-                if result_schema is None and not watch_sigs and _SURF_GOAL_RE.search(str(mission.get("goal") or "")):
+                init_titles = lease.desk.window_titles() if hasattr(lease.desk, "window_titles") else []
+                s_health = inspect_session_health(pil_init, init_titles)
+                skip_pulse_fast_paths = False
+
+                if s_health.get("state") == "suspended":
+                    sus_reason = str(s_health.get("reason") or "account_suspended")
+                    self.store.update_roster_stage(tenant_id, prof_name, "suspended")
+                    self.store.control_mission(mid, "pause", tenant_id=tenant_id)
+                    self.store.add_step(
+                        tid,
+                        0,
+                        {"type": "session_health_blocked", "state": "suspended"},
+                        assignment_id=aid,
+                        outcome={"changed": False, "state": "suspended", "reason": sus_reason},
+                    )
+                    alert_msg = f"[{tenant_id}] Profile {prof_name!r} suspended ({sus_reason}); mission #{mid} auto-paused."
+                    self.store.raise_attention(tid, "account_suspended", alert_msg)
+                    notify(alert_msg, webhook=self.memory_store.get_webhook_url(tenant_id))
+                    elapsed = round(time.time() - t_start, 2)
+                    self.store.record_usage(
+                        tenant_id=tenant_id,
+                        task_id=tid,
+                        profile=prof_name,
+                        steps=1,
+                        reflex_steps=0,
+                        desktop_seconds=elapsed,
+                    )
+                    rep = json.dumps({
+                        "status": "blocked",
+                        "pulse_fast_exit": "account_suspended",
+                        "failure_reason": f"account_suspended:{sus_reason}",
+                        "steps": 1,
+                        "desktop_seconds": elapsed,
+                    }, ensure_ascii=False)
+                    self.store.finish(
+                        tid,
+                        "blocked",
+                        rep,
+                        assignment_id=aid,
+                        result={"ok": False, "session_state": "suspended", "reason": sus_reason},
+                    )
+                    return
+
+                if s_health.get("state") == "logged_out":
+                    out_reason = str(s_health.get("reason") or "logged_out")
+                    self.store.update_roster_stage(tenant_id, prof_name, "logged_out")
+                    skip_pulse_fast_paths = True
+                    has_bound_cred = bool(
+                        profile.credential_ref
+                        and self.credential_vault.available_fields(tenant_id, str(profile.credential_ref))
+                    )
+                    if has_bound_cred:
+                        radar_hit_note = (
+                            f"SESSION HEALTH ALERT: Account session is logged out ({out_reason}). "
+                            "Re-authenticate first using BOUND CREDENTIAL VAULT (`type_secret` / `type_totp`), "
+                            "then complete the mission goal."
+                        )
+                    else:
+                        resumed_out = _on_rescue({
+                            "reason": f"session_logged_out:{out_reason}",
+                            "state": s_health,
+                            "goal": task["goal"],
+                        })
+                        if not resumed_out:
+                            elapsed = round(time.time() - t_start, 2)
+                            self.store.add_step(
+                                tid,
+                                0,
+                                {"type": "session_health_blocked", "state": "logged_out"},
+                                assignment_id=aid,
+                                outcome={"changed": False, "state": "logged_out", "reason": out_reason},
+                            )
+                            self.store.record_usage(
+                                tenant_id=tenant_id,
+                                task_id=tid,
+                                profile=prof_name,
+                                steps=1,
+                                reflex_steps=0,
+                                desktop_seconds=elapsed,
+                            )
+                            cur_row = self.store.get(tid)
+                            final_st = (
+                                "cancelled"
+                                if (rescue_state["cancelled"] or (cur_row and cur_row.get("status") == "cancelled"))
+                                else "blocked"
+                            )
+                            rep = json.dumps({
+                                "status": final_st,
+                                "pulse_fast_exit": "session_logged_out_unsolved",
+                                "failure_reason": f"session_logged_out:{out_reason}",
+                                "steps": 1,
+                                "desktop_seconds": elapsed,
+                            }, ensure_ascii=False)
+                            self.store.finish(tid, final_st, rep, assignment_id=aid)
+                            return
+                        rescue_act = {"type": "human_rescued", "reason": f"session_logged_out:{out_reason}"}
+                        rescue_out = {"changed": True, "resumed_from_rescue": True}
+                        self.store.add_step(tid, 0, rescue_act, assignment_id=aid, outcome=rescue_out)
+                        init_hist.append({"step": 0, "action": rescue_act, "outcome": rescue_out})
+
+                if not skip_pulse_fast_paths and result_schema is None and not watch_sigs and _SURF_GOAL_RE.search(str(mission.get("goal") or "")):
                     surf_status, surf_hist = ReflexSurfer().surf_pulse(
                         lease.desk, steps=min(8, max_steps_run)
                     )
@@ -317,7 +506,7 @@ class SkyServiceEngine:
                         self.store.finish(tid, "done", rep, assignment_id=aid,
                                           result={"ok": True, "pulse_mode": "reflex_surfer", "steps": len(surf_hist)})
                         return
-                elif pil_init is not None:
+                elif not skip_pulse_fast_paths and pil_init is not None:
                     unchanged, cur_dh = feed_unchanged_fast_check(pil_init, mission.get("cursor_dhash"))
                     if unchanged:
                         self.store.add_step(
@@ -531,17 +720,62 @@ class SkyServiceEngine:
 
                 mailbox_fetcher = _fetch_otp
 
+            secret_resolver = None
+            bound_credential_fields: list[str] = []
+            if profile.credential_ref:
+                c_ref = str(profile.credential_ref)
+                bound_credential_fields = self.credential_vault.available_fields(tenant_id, c_ref)
+
+                def _resolve_secret(
+                    field_name: str,
+                    ctx: dict[str, Any] | None = None,
+                ) -> tuple[str, dict[str, Any]]:
+                    obs_doms = (
+                        lease.proxy_bridge.get_observed_domains()
+                        if (lease.proxy_bridge is not None and hasattr(lease.proxy_bridge, "get_observed_domains"))
+                        else None
+                    )
+                    rec_doms = (
+                        lease.proxy_bridge.get_recent_domains()
+                        if (lease.proxy_bridge is not None and hasattr(lease.proxy_bridge, "get_recent_domains"))
+                        else None
+                    )
+                    c_map = ctx or {}
+                    return self.credential_vault.resolve_secret(
+                        tenant_id,
+                        c_ref,
+                        field_name,
+                        current_site=str(task.get("site") or ""),
+                        observed_domains=obs_doms,
+                        recent_domains=rec_doms,
+                        active_url=str(c_map.get("active_url") or ""),
+                        window_title=str(c_map.get("window_title") or ""),
+                    )
+
+                secret_resolver = _resolve_secret
+
             history_ref: list[dict] = list(init_hist)
             allowed_urls = [profile.start_url] if profile.start_url else []
-            hydrated_tenant_ctx = self.memory_store.format_planner_context(
-                tenant_id, site=str(task.get("site") or "")
+            site_val = str(task.get("site") or "")
+            hydrated_tenant_ctx = hydrate_account_episodic_context(
+                self.store,
+                self.memory_store.format_planner_context(tenant_id, site=site_val),
+                tenant_id=tenant_id,
+                profile_name=prof_name,
+                site=site_val,
+                mission=mission,
             )
+
             if radar_hit_note:
                 hydrated_tenant_ctx = (
                     f"{hydrated_tenant_ctx}\n\n{radar_hit_note}".strip()
                     if hydrated_tenant_ctx
                     else radar_hit_note
                 )
+
+            prof_media_dir = self.profile_store.media_dir(prof_name, tenant_id=tenant_id)
+            active_slot_media_dir = getattr(lease.desk, "media_dir", None) or prof_media_dir
+            pre_media_snap = snapshot_safe_media_files(prof_media_dir)
             history, status = run_task(
                 lease.desk,
                 planner,
@@ -552,7 +786,8 @@ class SkyServiceEngine:
                 task_id=tid,
                 assignment_id=aid,
                 tenant_id=tenant_id,
-                site=str(task.get("site") or ""),
+                profile_name=prof_name,
+                site=site_val,
                 proxy=profile.proxy,
                 allowed_urls=allowed_urls,
                 result_schema=result_schema,
@@ -561,11 +796,24 @@ class SkyServiceEngine:
                 intent_override=intent_override,
                 tenant_context=hydrated_tenant_ctx,
                 mailbox_fetcher=mailbox_fetcher,
+                secret_resolver=secret_resolver,
+                bound_credential_fields=bound_credential_fields,
                 on_rescue_needed=_on_rescue,
                 should_stop=self._stop.is_set,
                 initial_history=history_ref,
                 privacy=profile.privacy_mode,
                 verify=(planner_mode != "scripted"),
+                media_dir=active_slot_media_dir,
+                proxy_bridge=lease.proxy_bridge,
+            )
+            self.slot_manager.flush_media_downloads(lease)
+            harvested_artifacts = harvest_new_task_artifacts(
+                self.store,
+                tenant_id=tenant_id,
+                task_id=tid,
+                profile_name=prof_name,
+                media_dir=prof_media_dir,
+                pre_snapshot=pre_media_snap,
             )
 
             p_usage = getattr(planner, "usage", {}) or {}
@@ -630,7 +878,7 @@ class SkyServiceEngine:
                 final_status = "blocked"
             else:
                 final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
-            report = json.dumps({
+            report_obj: dict[str, Any] = {
                 "status": final_status,
                 "steps": len(history),
                 "reflex_steps": reflex_steps,
@@ -638,7 +886,31 @@ class SkyServiceEngine:
                 "playbook_reentry": bool(result_out.get("playbook_reentry")),
                 "desktop_seconds": elapsed,
                 "usage": p_usage,
-            }, ensure_ascii=False)
+                "host_facts": result_out.get("host_facts"),
+            }
+            if harvested_artifacts:
+                report_obj["artifacts_count"] = len(harvested_artifacts)
+            if final_status != "done":
+                last_out = (history[-1].get("outcome") or {}) if history else {}
+                fail_reason = (
+                    result_out.get("blocked_reason")
+                    or last_out.get("done_reason")
+                    or last_out.get("error")
+                    or last_out.get("reason")
+                    or ("human_rescue_cancelled" if final_status == "cancelled" else f"terminal_status:{status}")
+                )
+                report_obj["failure_reason"] = str(fail_reason)[:240]
+                report_obj["tail_steps"] = [compact_step_line(e) for e in history[-3:]]
+                last_ocr = ""
+                if lease.desk is not None and hasattr(lease.desk, "get_pil_image"):
+                    try:
+                        pil_tail = lease.desk.get_pil_image()
+                        if pil_tail is not None:
+                            last_ocr = re.sub(r"\s+", " ", ocr_text_for_verification(pil_tail) or "").strip()[:220]
+                    except Exception:  # noqa: BLE001
+                        last_ocr = ""
+                report_obj["last_screen_ocr"] = last_ocr
+            report = json.dumps(report_obj, ensure_ascii=False)
             self.store.finish(tid, final_status, report, assignment_id=aid, result=result_out.get("result"))
             on_campaign_task_finished(self.store, self.memory_store, tid, final_status)
         except SlotBusyError as exc:

@@ -293,7 +293,10 @@ def plan_and_enqueue_campaign(
 
         already_existed = profile_store.exists(pname, tenant_id=tenant_id)
         prof = profile_store.load(pname, tenant_id=tenant_id)
-        for opt_k in ("proxy", "browser_engine", "os_fingerprint", "mailbox_ref", "timezone_id", "locale", "start_url"):
+        for opt_k in (
+            "proxy", "browser_engine", "os_fingerprint", "mailbox_ref",
+            "credential_ref", "timezone_id", "locale", "start_url",
+        ):
             if opt_k in raw_t and raw_t[opt_k] is not None:
                 setattr(prof, opt_k, raw_t[opt_k])
         if not already_existed:
@@ -559,10 +562,7 @@ def on_campaign_task_finished(
                         "meta": {"campaign_id": cid, "done": done_cnt, "total": total_t},
                     }
 
-        store.conn.commit()
-
-    if alert_payload is not None:
-        if alert_payload["kind"] == "campaign_canary_halted":
+        if alert_payload is not None and alert_payload["kind"] == "campaign_canary_halted":
             try:
                 memory_store.upsert_memory(
                     alert_payload["tenant_id"],
@@ -571,6 +571,10 @@ def on_campaign_task_finished(
                 )
             except Exception:  # noqa: BLE001
                 pass
+
+        store.conn.commit()
+
+    if alert_payload is not None:
         notify(
             alert_payload["text"],
             kind=alert_payload["kind"],

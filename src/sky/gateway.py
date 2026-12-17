@@ -10,10 +10,11 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .mcp_server import SkyMcpDispatcher
 from .profiles import ProfileStore
+from .rescue import normalize_public_base_url
 from .scheduler import SkyServiceEngine
 from .tasks import TaskStore
 from .ui import render_console_html, render_rescue_html
@@ -45,7 +46,7 @@ def create_gateway_server(
         max_active_slots=max_active_slots,
         max_frozen_rescue_slots=max_frozen_rescue_slots,
         rescue_ttl_seconds=rescue_ttl_seconds,
-        base_url=f"http://{host}:{port}",
+        base_url=normalize_public_base_url(f"http://{host}:{port}", fallback_port=port),
         backend=backend,
         planner_factory=planner_factory,
         decision_factory=decision_factory,
@@ -128,6 +129,7 @@ def create_gateway_server(
                 "tasks": t_list,
                 "playbooks": store.list_playbooks(tenant_id=tenant_id),
                 "mailboxes": engine.mailbox_vault.list_mailboxes(tenant_id),
+                "credentials": engine.credential_vault.list_credentials(tenant_id),
             }
 
         # -- GET routes -----------------------------------------------------
@@ -218,6 +220,42 @@ def create_gateway_server(
             if u.path == "/api/v1/mailboxes":
                 return self._json(200, mcp.call_tool("sky_mailbox_upsert", {"action": "list"}, tenant_id=tid))
 
+            if u.path == "/api/v1/credentials":
+                return self._json(200, mcp.call_tool("sky_credential_upsert", {"action": "list"}, tenant_id=tid))
+
+            if u.path.startswith("/api/v1/artifacts/"):
+                aid = unquote(u.path.split("/api/v1/artifacts/", 1)[1].strip("/"))
+                art = store.get_artifact(aid, tenant_id=tid, include_host_path=True)
+                if art is None:
+                    return self._json(404, {"error": "artifact not found"})
+                try:
+                    hp = pstore.verify_artifact_file_path(
+                        str(art["profile"]), str(art["host_path"]), tenant_id=tid
+                    )
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                if not hp.is_file():
+                    return self._json(404, {"error": "artifact file unavailable"})
+                safe_disp_name = str(art["filename"]).replace('"', "_").replace("\r", "").replace("\n", "")
+                size_b = hp.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", str(art.get("mime_type") or "application/octet-stream"))
+                self.send_header("Content-Length", str(size_b))
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_disp_name}"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                try:
+                    with hp.open("rb") as fh:
+                        while True:
+                            blk = fh.read(65536)
+                            if not blk:
+                                break
+                            self.wfile.write(blk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+
             return self._json(404, {"error": "not found"})
 
         # -- POST routes ----------------------------------------------------
@@ -292,6 +330,8 @@ def create_gateway_server(
                     return self._json(200, mcp.call_tool("sky_memory_upsert", body, tenant_id=tid))
                 if u.path == "/api/v1/mailboxes":
                     return self._json(200, mcp.call_tool("sky_mailbox_upsert", body, tenant_id=tid))
+                if u.path == "/api/v1/credentials":
+                    return self._json(200, mcp.call_tool("sky_credential_upsert", body, tenant_id=tid))
                 if u.path == "/api/v1/missions":
                     return self._json(200, mcp.call_tool("sky_mission_control", body, tenant_id=tid))
             except PermissionError as exc:
@@ -301,9 +341,60 @@ def create_gateway_server(
 
             return self._json(404, {"error": "not found"})
 
+        # -- PUT routes (streaming O(1)-RAM large media upload) -------------
+        def do_PUT(self) -> None:
+            u = urlparse(self.path)
+            tid = self._resolve_tenant()
+            if tid is None:
+                return self._json(401, {"error": "Unauthorized"})
+            # `PUT /api/v1/profiles/<profile>/media/<filename>`
+            if u.path.startswith("/api/v1/profiles/"):
+                rest = u.path.split("/api/v1/profiles/", 1)[1]
+                parts = [unquote(p) for p in rest.split("/") if p]
+                if len(parts) == 3 and parts[1] == "media":
+                    prof_name, _, fname = parts
+                    max_b = int(os.environ.get("SKY_MAX_MEDIA_BYTES", str(150 * 1024 * 1024)))
+                    raw_clen = self.headers.get("Content-Length")
+                    try:
+                        clen = int(raw_clen) if raw_clen is not None else 0
+                    except ValueError:
+                        return self._json(400, {"error": f"Invalid Content-Length header: {raw_clen!r}"})
+                    if clen <= 0:
+                        return self._json(400, {"error": "Content-Length required for binary PUT"})
+                    if clen > max_b:
+                        return self._json(413, {"error": f"Media payload exceeds {max_b} byte limit"})
+
+                    def _body_chunks():
+                        rem = clen
+                        while rem > 0:
+                            blk = self.rfile.read(min(65536, rem))
+                            if not blk:
+                                break
+                            rem -= len(blk)
+                            yield blk
+
+                    try:
+                        dest, written = pstore.stage_media_stream(
+                            prof_name, fname, _body_chunks(), max_bytes=max_b, tenant_id=tid
+                        )
+                        return self._json(200, {
+                            "ok": True,
+                            "profile": prof_name,
+                            "filename": dest.name,
+                            "size_bytes": written,
+                            "container_path": f"/workspace/media/{dest.name}",
+                        })
+                    except PermissionError as exc:
+                        return self._json(403, {"error": str(exc)})
+                    except Exception as exc:  # noqa: BLE001
+                        return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
+            return self._json(404, {"error": "not found"})
+
     srv = ThreadingHTTPServer((host, port), GatewayHandler)
     actual_port = int(srv.server_address[1])
-    engine.rescue.base_url = f"http://{host}:{actual_port}"
+    engine.rescue.base_url = normalize_public_base_url(
+        f"http://{host}:{actual_port}", fallback_port=actual_port
+    )
     srv_holder.append(srv)
     return srv, engine, store
 

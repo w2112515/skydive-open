@@ -65,12 +65,28 @@ Every response may carry `screen_state` ("normal" | "login_form" | "captcha_or_2
 and `last_effect_ok` (boolean). Distinguish fillable `login_form` from blocking `captcha_or_2fa`!
 
 Allowed actions:
-{"type":"click","target":"<concise visual description>","approx_box":[left,top,right,bottom],"is_text_input":false,"screen_state":"normal"}
-  - `approx_box` uses normalized 0..1000 screen coordinates [x1,y1,x2,y2]. Set `"is_text_input":true` when clicking a text field/search bar.
-{"type":"type","text":"<UTF-8 text (Chinese/Emoji/English all supported) into focused field>","screen_state":"normal"}
+{"type":"click","target":"<concise visual description>","approx_box":[left,top,right,bottom],"button":"left","clicks":1,"clear_first":false,"is_text_input":false,"screen_state":"normal"}
+  - `approx_box` uses normalized 0..1000 screen coordinates [x1,y1,x2,y2]. Set `"is_text_input":true` when clicking a text field/search bar; optional `"button":"left"|"right"`, `"clicks":1|2|3`, `"clear_first":true`.
+{"type":"hover","target":"<element to hover>","approx_box":[left,top,right,bottom],"screen_state":"normal"}
+{"type":"double_click","target":"<element to double-click>","approx_box":[left,top,right,bottom],"screen_state":"normal"}
+{"type":"right_click","target":"<element to context-click>","approx_box":[left,top,right,bottom],"screen_state":"normal"}
+{"type":"drag","target":"<drag description>","from_box":[left,top,right,bottom],"to_box":[left,top,right,bottom],"screen_state":"normal"}
+{"type":"type","text":"<UTF-8 text (Chinese/Emoji/English all supported) into focused field>","clear_first":false,"screen_state":"normal"}
+  - Set `"clear_first":true` when replacing pre-filled input text so values never concatenate!
+{"type":"type_secret","field":"<username | password | custom_secret_key>","clear_first":false,"screen_state":"login_form"}
+  - Blindly type a host-vaulted credential into the currently focused input field (0 plaintext in prompt/clipboard). Click the input field with `"is_text_input":true` first!
+{"type":"type_totp","clear_first":false,"screen_state":"normal"}
+  - Generate and type a live 6-digit RFC 6238 Authenticator 2FA TOTP code from the host CredentialVault into the focused 2FA field.
+{"type":"file_dialog_pick","filenames":["<staged_filename_in_workspace_media>"],"screen_state":"normal"}
+  - When an OS/GTK file chooser dialog is open, select 1 or multiple staged files from `/workspace/media/` safely in one dialog pass.
+{"type":"await_ready","target":"<disabled/uploading button or progress area>","approx_box":[left,top,right,bottom],"timeout_s":60,"screen_state":"normal"}
+  - Wait locally in 0 Tokens while a video/image upload or processing spinner finishes until `target` becomes chromatically enabled or ready.
 {"type":"press","key":"<Enter | Tab | Esc | ctrl+l | ctrl+c | ctrl+v ...>","screen_state":"normal"}
-{"type":"scroll","dy":<pixels, positive=down, negative=up>,"screen_state":"normal"}
-{"type":"run_code","code":"<safe short python using desk.click/click_box/move/type_text/press/scroll/wait/wait_change/read_clipboard>"}
+{"type":"scroll","dy":<vertical pixels, positive=down, negative=up>,"dx":<optional horizontal pixels, positive=right, negative=left>,"approx_box":[left,top,right,bottom],"screen_state":"normal"}
+  - Pass `approx_box` of the target pane/modal to position cursor inside dual-pane scrollable containers before scrolling.
+{"type":"zoom","approx_box":[left,top,right,bottom],"screen_state":"normal"}
+  - Request a lossless native-resolution crop with a 0..1000 coordinate ruler on the next turn to inspect dense/tiny UI before clicking.
+{"type":"run_code","code":"<safe short python using desk.click/click_box/hover/double_click/right_click/drag/move/type_text/clear_focused_input/press/scroll/wait/wait_change/read_clipboard>"}
 {"type":"await_otp","sender_hint":"<optional sender domain/brand>","auto_type":true,"screen_state":"normal"}
   - Fetch email OTP / verification link from the host-side read-only mailbox vault and (when `auto_type`:true) type the OTP into the focused input field automatically.
 {"type":"call_skill","skill":"<verified_micro_skill_name>","args":{},"anchor_box":[left,top,right,bottom],"screen_state":"normal"}
@@ -83,7 +99,7 @@ Allowed actions:
 
 Rules:
 - Never emit a `wait` action; the local 120ms spindle automatically detects UI settle.
-- If `screen_state` is `"captcha_or_2fa"` (CAPTCHA, slider puzzle, QR login wall, SMS/2FA challenge), do NOT guess or click randomly; emit `{"type":"reset","screen_state":"captcha_or_2fa"}` so a human rescue link can solve it. (For email verification code inputs when an email mailbox is bound, focus the code field and use `await_otp` first.)
+- If `screen_state` is `"captcha_or_2fa"` (CAPTCHA, slider puzzle, QR login wall, SMS challenge), do NOT guess or click randomly; emit `{"type":"reset","screen_state":"captcha_or_2fa"}` so a human rescue link can solve it. (Exception: if `totp` is listed in BOUND CREDENTIAL VAULT for an Authenticator 6-digit code box, click the input and use `type_totp`; for email OTP codes when a mailbox is bound, focus the code field and use `await_otp` first.)
 - When extracting exact post/item URLs not fully visible in pixels, click Share -> Copy Link (or `ctrl+l` then `ctrl+c`); the runtime appends `[clipboard=...]` to your step log. Never invent URLs!
 - Never log out, delete accounts, or submit payments unless explicitly instructed.
 - When a TASK SHEET is active, focus strictly on the current milestone before advancing.
@@ -109,14 +125,45 @@ def compact_step_line(entry: dict) -> str:
     act = entry.get("action") or {}
     kind = act.get("type", "?")
     detail = ""
-    if kind == "click":
+    if kind in ("click", "hover", "double_click", "right_click"):
         detail = f" target={json.dumps(str(act.get('target') or '')[:64], ensure_ascii=False)}"
+        if kind == "click":
+            if str(act.get("button") or "left").lower() in ("right", "3"):
+                detail += " btn=right"
+            if int(act.get("clicks") or 1) > 1:
+                detail += f" clicks={int(act['clicks'])}"
+        if act.get("clear_first"):
+            detail += " clear=True"
+    elif kind == "drag":
+        detail = f" from={act.get('from_box')} to={act.get('to_box')}"
     elif kind == "type":
         detail = f" text={json.dumps(str(act.get('text') or '')[:48], ensure_ascii=False)}"
+        if act.get("clear_first"):
+            detail += " clear=True"
+    elif kind == "type_secret":
+        detail = f" field={json.dumps(str(act.get('field') or 'password')[:32], ensure_ascii=False)}"
+        if act.get("clear_first"):
+            detail += " clear=True"
+    elif kind == "type_totp":
+        if act.get("clear_first"):
+            detail += " clear=True"
+    elif kind == "file_dialog_pick":
+        f_list = act.get("filenames") or ([act.get("media_slot") or act.get("path")] if (act.get("media_slot") or act.get("path")) else [])
+        detail = f" files={json.dumps(list(f_list), ensure_ascii=False)[:80]}"
+    elif kind == "await_ready":
+        detail = f" target={json.dumps(str(act.get('target') or '')[:48], ensure_ascii=False)}"
+        if act.get("approx_box"):
+            detail += f" box={act.get('approx_box')}"
     elif kind == "press":
         detail = f" key={act.get('key')}"
     elif kind == "scroll":
-        detail = f" dy={act.get('dy')}"
+        detail = f" dy={act.get('dy', 0)}"
+        if act.get("dx"):
+            detail += f" dx={act.get('dx')}"
+        if act.get("approx_box"):
+            detail += f" box={act.get('approx_box')}"
+    elif kind == "zoom":
+        detail = f" box={act.get('approx_box') or act.get('box')}"
     elif kind in ("checkpoint", "done"):
         detail = f" id={act.get('id', '')}"
     elif kind in ("search", "fetch"):
@@ -132,12 +179,26 @@ def compact_step_line(entry: dict) -> str:
         flags.append(f"reflex_ops={int(out['reflex_ops'])}")
     if out.get("otp_filled"):
         flags.append("otp_filled=True")
+    if out.get("secret_filled"):
+        flags.append("secret_filled=True")
+    if out.get("totp_filled"):
+        flags.append("totp_filled=True")
+    if out.get("picked_files"):
+        flags.append(f"picked={len(out['picked_files'])}")
+    if out.get("ready") is not None:
+        flags.append(f"ready={bool(out['ready'])}")
     if out.get("otp_code"):
         flags.append(f"otp_code={json.dumps(str(out['otp_code'])[:12])}")
     if out.get("verify_url"):
         flags.append(f"verify_url={json.dumps(str(out['verify_url'])[:140])}")
     if out.get("clipboard"):
         flags.append(f"clipboard={json.dumps(str(out['clipboard'])[:140], ensure_ascii=False)}")
+    if out.get("win"):
+        flags.append(f"[win={json.dumps(str(out['win'])[:48], ensure_ascii=False)}]")
+    if out.get("zoom_box"):
+        flags.append(f"zoom_box={out['zoom_box']}")
+    if out.get("quarantined_downloads"):
+        flags.append(f"quarantined={json.dumps(out['quarantined_downloads'], ensure_ascii=False)[:80]}")
     if out.get("sheet_status"):
         flags.append(f"sheet={out['sheet_status']}")
     if out.get("done_reason"):
@@ -507,20 +568,32 @@ class DeepSeekPlanner:
                             "type": "object",
                             "properties": {
                                 "type": {"type": "string", "enum": [
-                                    "click", "type", "press", "scroll", "run_code", "call_skill",
+                                    "click", "hover", "double_click", "right_click", "drag",
+                                    "type", "type_secret", "type_totp", "file_dialog_pick", "await_ready",
+                                    "press", "scroll", "zoom", "run_code", "call_skill",
                                     "await_otp", "checkpoint", "reset", "done", "search", "fetch",
                                 ]},
                                 "target": {"type": "string"},
+                                "field": {"type": "string"},
+                                "filenames": {"type": "array", "items": {"type": "string"}},
+                                "timeout_s": {"type": "number"},
                                 "skill": {"type": "string"},
                                 "args": {"type": "object"},
                                 "anchor_box": {"type": "array", "items": {"type": "number"}},
                                 "approx_box": {"type": "array", "items": {"type": "number"}},
+                                "box": {"type": "array", "items": {"type": "number"}},
+                                "from_box": {"type": "array", "items": {"type": "number"}},
+                                "to_box": {"type": "array", "items": {"type": "number"}},
+                                "button": {"type": "string"},
+                                "clicks": {"type": "integer"},
+                                "clear_first": {"type": "boolean"},
                                 "is_text_input": {"type": "boolean"},
                                 "screen_state": {"type": "string"},
                                 "last_effect_ok": {"type": "boolean"},
                                 "text": {"type": "string"},
                                 "key": {"type": "string"},
                                 "dy": {"type": "number"},
+                                "dx": {"type": "number"},
                                 "code": {"type": "string"},
                                 "sender_hint": {"type": "string"},
                                 "auto_type": {"type": "boolean"},
@@ -652,13 +725,14 @@ class DeepSeekPlanner:
         result_schema: dict | None = None,
         tenant_context: str = "",
         site_atlas: str = "",
+        extra_frame: bytes | None = None,
     ):
         """Stream actions as NDJSON lines while accurately recording `cache_read_input_tokens`."""
         del recent_plans
         if self.protocol == "openai":
             for act in self.plan_batch(goal, frame, history, n=n, sheet=sheet, hint=hint,
                                        result_schema=result_schema, tenant_context=tenant_context,
-                                       site_atlas=site_atlas):
+                                       site_atlas=site_atlas, extra_frame=extra_frame):
                 yield act
             return
 
@@ -671,6 +745,7 @@ class DeepSeekPlanner:
             tenant_context=tenant_context,
             site_atlas=site_atlas,
             tail_instruction=tail,
+            extra_frame=extra_frame,
         )
         body: dict[str, Any] = {
             "model": self.model,
@@ -757,18 +832,44 @@ class DeepSeekPlanner:
         return {"checkpoints": cps[:5], "escape_hint": str(d.get("escape_hint") or "")[:240]}
 
     def locate(self, frame: bytes, target: str, *, screen_size: tuple[int, int] = (1366, 768)) -> dict | None:
-        """Fast off-thinking coarse coordinate regression (`effort='off'`, `max_tokens=256`)."""
-        w, h = screen_size
+        """Fast off-thinking coarse coordinate regression (`effort='off'`, `max_tokens=256`).
+
+        Requests resolution-invariant normalized `[0..1000]` coordinates (`nx`, `ny`) so downscaling
+        `1440x900` / `1920x1080` frames to `1024`-wide JPEG never induces High-DPI coordinate shrinkage,
+        while retaining backward-compatible support for legacy `{"x": ..., "y": ...}` responses/mocks.
+        """
+        w, h = max(1, int(screen_size[0])), max(1, int(screen_size[1]))
         text = (
             f"Locate the center of: {target}\n"
-            f"Screen dimensions: {w}x{h} pixels. Return ONLY JSON {{\"x\":<int>,\"y\":<int>}}."
+            "Use normalized 0..1000 full-screen coordinates (0,0 = top-left, 1000,1000 = bottom-right).\n"
+            'Return ONLY JSON {"nx":<number 0..1000>,"ny":<number 0..1000>}.'
         )
         raw = self._chat(frame, text, effort="off", max_tokens=256)
         d = _first_json(raw)
         if not isinstance(d, dict):
             return None
         try:
-            return {"x": float(d["x"]), "y": float(d["y"])}
+            if "nx" in d and "ny" in d:
+                nx = float(d["nx"])
+                ny = float(d["ny"])
+                px = max(0.0, min(float(w), (nx / 1000.0) * float(w)))
+                py = max(0.0, min(float(h), (ny / 1000.0) * float(h)))
+                return {"x": round(px, 2), "y": round(py, 2)}
+            if "x" in d and "y" in d:
+                rx = float(d["x"])
+                ry = float(d["y"])
+                if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+                    return {
+                        "x": round(max(0.0, min(float(w), rx * float(w))), 2),
+                        "y": round(max(0.0, min(float(h), ry * float(h))), 2),
+                    }
+                if bool(d.get("normalized")):
+                    return {
+                        "x": round(max(0.0, min(float(w), (rx / 1000.0) * float(w))), 2),
+                        "y": round(max(0.0, min(float(h), (ry / 1000.0) * float(h))), 2),
+                    }
+                return {"x": rx, "y": ry}
+            return None
         except Exception:  # noqa: BLE001
             return None
 
