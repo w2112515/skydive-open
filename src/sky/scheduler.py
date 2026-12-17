@@ -20,10 +20,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .campaign import TenantMemoryStore, on_campaign_task_finished
+from .decision import create_decision_provider
 from .egress import preflight_egress_gate
 from .mailbox import MailboxVault, poll_verification
 from .notify import notify_rescue_card
 from .orchestrator import history_from_steps, run_task
+from .pixels import prepare_planner_jpeg
 from .planner_deepseek import DeepSeekPlanner
 from .playbook import ReflexSurfer, feed_unchanged_fast_check
 from .policy import Policy
@@ -83,6 +85,7 @@ class SkyServiceEngine:
         base_url: str = "http://127.0.0.1:8770",
         backend: str | None = None,
         planner_factory: Callable[[], Any] | None = None,
+        decision_factory: Callable[[], Any] | None = None,
         egress_checker: Callable[[str | None], dict] | None = None,
         max_per_site: int | None = 2,
         site_cooldown: float = 0.0,
@@ -104,6 +107,7 @@ class SkyServiceEngine:
             base_url=base_url,
         )
         self.planner_factory = planner_factory
+        self.decision_factory = decision_factory
         self.egress_checker = egress_checker
         self.max_per_site = max_per_site
         self.site_cooldown = site_cooldown
@@ -183,6 +187,11 @@ class SkyServiceEngine:
             return self.planner_factory()
         return DeepSeekPlanner()
 
+    def _make_decision_provider(self) -> Any:
+        if self.decision_factory is not None:
+            return self.decision_factory()
+        return create_decision_provider()
+
     def _execute_claimed_task(self, task: dict[str, Any]) -> None:
         tid = int(task["id"])
         aid = int(task["assignment_id"])
@@ -231,11 +240,55 @@ class SkyServiceEngine:
                 if mission:
                     max_steps_run = max(3, int(mission.get("max_steps_per_pulse") or 15))
 
-            # ---- `pulse_24x7` Zero-Token Fast Paths (`ReflexSurfer` & `feed_unchanged_fast_check`) ----
+            decision_prov = (
+                None
+                if (planner_mode == "scripted" and self.decision_factory is None)
+                else self._make_decision_provider()
+            )
+            radar_hit_note = ""
+
+            def _on_rescue(info: dict[str, Any]) -> bool:
+                # Freeze slot (0% CPU; auto-hibernates to 0 MB RAM after 180s) -> release active slot -> push IM card!
+                reason_str = str(info.get("reason") or "human_verification_required")
+                r_meta = self.rescue.create_rescue(
+                    task_id=tid,
+                    tenant_id=tenant_id,
+                    profile_name=prof_name,
+                    reason=reason_str,
+                    lease=lease,
+                    slot_manager=self.slot_manager,
+                )
+                self.store.set_task_status(
+                    tid,
+                    "waiting_rescue",
+                    report=json.dumps({"rescue_url": r_meta["rescue_url"], "reason": reason_str}, ensure_ascii=False),
+                )
+                self.store.update_roster_stage(tenant_id, prof_name, "needs_rescue")
+                self.store.raise_attention(tid, "waiting_rescue", r_meta["rescue_url"])
+                notify_rescue_card(
+                    task_id=tid,
+                    tenant_id=tenant_id,
+                    profile=prof_name,
+                    reason=reason_str,
+                    rescue_url=r_meta["rescue_url"],
+                    ttl_seconds=int(self.rescue.default_ttl_seconds),
+                    webhook=self.memory_store.get_webhook_url(tenant_id),
+                )
+                outcome = self.rescue.wait_for_human(r_meta["token"])
+                if outcome == "resumed":
+                    self.store.set_task_status(tid, "running")
+                    self.store.update_roster_stage(tenant_id, prof_name, "initializing")
+                    return True
+                if outcome == "cancelled":
+                    rescue_state["cancelled"] = True
+                return False
+
+            # ---- `pulse_24x7` Zero-Token Fast Paths (`ReflexSurfer`, `feed_unchanged`, & 123ms `watch_signals` Radar) ----
             if mission is not None and not init_hist:
                 mid = int(mission["id"])
+                watch_sigs = mission.get("watch_signals") or []
                 pil_init = lease.desk.get_pil_image() if hasattr(lease.desk, "get_pil_image") else None
-                if result_schema is None and _SURF_GOAL_RE.search(str(mission.get("goal") or "")):
+                if result_schema is None and not watch_sigs and _SURF_GOAL_RE.search(str(mission.get("goal") or "")):
                     surf_status, surf_hist = ReflexSurfer().surf_pulse(
                         lease.desk, steps=min(8, max_steps_run)
                     )
@@ -282,50 +335,165 @@ class SkyServiceEngine:
                         )
                         return
 
-            planner = self._make_planner(planner_mode)
-            jev = None
-            if os.environ.get("SKY_USE_JEV") == "1" and os.environ.get("TYPESAFE_API_KEY"):
-                try:
-                    from .jev import Jev
-                    jev = Jev()
-                except Exception:  # noqa: BLE001
-                    jev = None
+                    if watch_sigs and decision_prov is not None and hasattr(decision_prov, "evaluate_watch_signals"):
+                        radar = None
+                        try:
+                            pulse_jpeg = prepare_planner_jpeg(pil_init, max_width=1024, quality=78)
+                            radar = decision_prov.evaluate_watch_signals(
+                                pulse_jpeg,
+                                list(watch_sigs),
+                                threshold=float(mission.get("signal_threshold") or 0.65),
+                                site=str(task.get("site") or ""),
+                            )
+                        except Exception:  # noqa: BLE001
+                            radar = None
 
-            def _on_rescue(info: dict[str, Any]) -> bool:
-                # Freeze slot (0% CPU; auto-hibernates to 0 MB RAM after 180s) -> release active slot -> push IM card!
-                reason_str = str(info.get("reason") or "human_verification_required")
-                r_meta = self.rescue.create_rescue(
-                    task_id=tid,
-                    tenant_id=tenant_id,
-                    profile_name=prof_name,
-                    reason=reason_str,
-                    lease=lease,
-                    slot_manager=self.slot_manager,
-                )
-                self.store.set_task_status(
-                    tid,
-                    "waiting_rescue",
-                    report=json.dumps({"rescue_url": r_meta["rescue_url"], "reason": reason_str}, ensure_ascii=False),
-                )
-                self.store.update_roster_stage(tenant_id, prof_name, "needs_rescue")
-                self.store.raise_attention(tid, "waiting_rescue", r_meta["rescue_url"])
-                notify_rescue_card(
-                    task_id=tid,
-                    tenant_id=tenant_id,
-                    profile=prof_name,
-                    reason=reason_str,
-                    rescue_url=r_meta["rescue_url"],
-                    ttl_seconds=int(self.rescue.default_ttl_seconds),
-                    webhook=self.memory_store.get_webhook_url(tenant_id),
-                )
-                outcome = self.rescue.wait_for_human(r_meta["token"])
-                if outcome == "resumed":
-                    self.store.set_task_status(tid, "running")
-                    self.store.update_roster_stage(tenant_id, prof_name, "initializing")
-                    return True
-                if outcome == "cancelled":
-                    rescue_state["cancelled"] = True
-                return False
+                        if isinstance(radar, dict):
+                            st_info = radar.get("screen_state") or {}
+                            st_choice = str(st_info.get("choice") or "normal")
+                            st_conf = float(st_info.get("confidence") or 0.0)
+
+                            # Zero-DeepSeek-Token direct host rescue when radar detects CAPTCHA / login wall!
+                            if st_choice == "captcha_or_login" and st_conf >= 0.85:
+                                resumed = _on_rescue({
+                                    "reason": "captcha_or_login",
+                                    "state": st_info,
+                                    "goal": task["goal"],
+                                })
+                                if not resumed:
+                                    d_usage = getattr(decision_prov, "usage", {}) or {}
+                                    elapsed = round(time.time() - t_start, 2)
+                                    self.store.add_step(
+                                        tid,
+                                        0,
+                                        {"type": "decision_radar_blocked", "state": st_info},
+                                        assignment_id=aid,
+                                        outcome={"changed": False, "state": st_info, "reason": "captcha_or_login"},
+                                    )
+                                    self.store.record_usage(
+                                        tenant_id=tenant_id,
+                                        task_id=tid,
+                                        profile=prof_name,
+                                        steps=1,
+                                        reflex_steps=0,
+                                        desktop_seconds=elapsed,
+                                        jev_calls=int(d_usage.get("calls", 0)),
+                                        decision_in_tok=int(d_usage.get("input_tokens", 0)),
+                                    )
+                                    cur_row = self.store.get(tid)
+                                    final_st = (
+                                        "cancelled"
+                                        if (rescue_state["cancelled"] or (cur_row and cur_row.get("status") == "cancelled"))
+                                        else "blocked"
+                                    )
+                                    rep = json.dumps(
+                                        {
+                                            "status": final_st,
+                                            "pulse_fast_exit": "decision_radar_rescue_unsolved",
+                                            "steps": 1,
+                                            "desktop_seconds": elapsed,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    self.store.finish(tid, final_st, rep, assignment_id=aid)
+                                    return
+
+                                # Human solved CAPTCHA -> record step 0 & re-scan fresh post-rescue feed!
+                                rescue_act = {"type": "human_rescued", "reason": "captcha_or_login"}
+                                rescue_out = {"changed": True, "resumed_from_rescue": True}
+                                self.store.add_step(tid, 0, rescue_act, assignment_id=aid, outcome=rescue_out)
+                                init_hist.append({"step": 0, "action": rescue_act, "outcome": rescue_out})
+                                pil_post = lease.desk.get_pil_image() if hasattr(lease.desk, "get_pil_image") else None
+                                if pil_post is not None:
+                                    _, cur_dh = feed_unchanged_fast_check(pil_post, None)
+                                    try:
+                                        post_jpeg = prepare_planner_jpeg(pil_post, max_width=1024, quality=78)
+                                        radar = decision_prov.evaluate_watch_signals(
+                                            post_jpeg,
+                                            list(watch_sigs),
+                                            threshold=float(mission.get("signal_threshold") or 0.65),
+                                            site=str(task.get("site") or ""),
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        radar = None
+                                if isinstance(radar, dict):
+                                    st_info = radar.get("screen_state") or {}
+                                    st_choice = str(st_info.get("choice") or "normal")
+                                    st_conf = float(st_info.get("confidence") or 0.0)
+
+                            screen_blocked = st_choice in ("captcha_or_login", "error") and st_conf >= 0.85
+
+                            if isinstance(radar, dict) and not screen_blocked and not radar.get("triggered"):
+                                d_usage = getattr(decision_prov, "usage", {}) or {}
+                                elapsed = round(time.time() - t_start, 2)
+                                max_p = float(radar.get("max_probability") or 0.0)
+                                eval_n = int(radar.get("evaluated_count") or len(watch_sigs))
+                                skip_step_no = len(init_hist)
+                                self.store.add_step(
+                                    tid,
+                                    skip_step_no,
+                                    {"type": "decision_radar_skip", "reflex": True, "evaluated_signals": eval_n},
+                                    assignment_id=aid,
+                                    outcome={
+                                        "changed": False,
+                                        "reflex": True,
+                                        "max_probability": max_p,
+                                        "dhash": cur_dh,
+                                    },
+                                )
+                                self.store.update_mission_cursor(
+                                    mid,
+                                    cursor_dhash=cur_dh,
+                                    cursor_summary=f"radar_clear(max={max_p:.2f},n={eval_n})",
+                                )
+                                self.store.record_usage(
+                                    tenant_id=tenant_id,
+                                    task_id=tid,
+                                    profile=prof_name,
+                                    steps=skip_step_no + 1,
+                                    reflex_steps=1,
+                                    desktop_seconds=elapsed,
+                                    jev_calls=int(d_usage.get("calls", 0)),
+                                    decision_in_tok=int(d_usage.get("input_tokens", 0)),
+                                )
+                                rep = json.dumps(
+                                    {
+                                        "status": "done",
+                                        "pulse_fast_exit": "decision_radar_clear",
+                                        "evaluated_signals": eval_n,
+                                        "max_probability": max_p,
+                                        "steps": skip_step_no + 1,
+                                        "reflex_steps": 1,
+                                        "desktop_seconds": elapsed,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                self.store.finish(
+                                    tid,
+                                    "done",
+                                    rep,
+                                    assignment_id=aid,
+                                    result={
+                                        "triggered": False,
+                                        "evaluated_signals": eval_n,
+                                        "max_probability": max_p,
+                                        "cursor_dhash": cur_dh,
+                                    },
+                                )
+                                return
+
+                            if isinstance(radar, dict) and radar.get("triggered") and radar.get("matched_signals"):
+                                top_lines = "\n".join(
+                                    f"- [{m['probability']:.2f}] {m['signal']}"
+                                    for m in list(radar["matched_signals"])[:10]
+                                )
+                                radar_hit_note = (
+                                    "DECISION RADAR MATCHED SIGNALS ON CURRENT SCREEN:\n"
+                                    f"{top_lines}"
+                                )
+
+            planner = self._make_planner(planner_mode)
+            jev = decision_prov
 
             task_params: dict[str, Any] | None = None
             if task.get("params_json"):
@@ -363,6 +531,12 @@ class SkyServiceEngine:
             hydrated_tenant_ctx = self.memory_store.format_planner_context(
                 tenant_id, site=str(task.get("site") or "")
             )
+            if radar_hit_note:
+                hydrated_tenant_ctx = (
+                    f"{hydrated_tenant_ctx}\n\n{radar_hit_note}".strip()
+                    if hydrated_tenant_ctx
+                    else radar_hit_note
+                )
             history, status = run_task(
                 lease.desk,
                 planner,
@@ -405,6 +579,7 @@ class SkyServiceEngine:
                 ds_cache_tok=int(p_usage.get("cache_read_input_tokens", 0)),
                 ds_out_tok=int(p_usage.get("output_tokens", 0)),
                 jev_calls=int(j_usage.get("calls", 0)),
+                decision_in_tok=int(j_usage.get("input_tokens", 0)),
             )
 
             if mission is not None and status == "done":

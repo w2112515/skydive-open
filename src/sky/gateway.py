@@ -32,6 +32,7 @@ def create_gateway_server(
     require_auth: bool = True,
     backend: str | None = None,
     planner_factory=None,
+    decision_factory=None,
     egress_checker=None,
 ) -> tuple[ThreadingHTTPServer, SkyServiceEngine, TaskStore]:
     store = TaskStore(db_path)
@@ -47,6 +48,7 @@ def create_gateway_server(
         base_url=f"http://{host}:{port}",
         backend=backend,
         planner_factory=planner_factory,
+        decision_factory=decision_factory,
         egress_checker=egress_checker,
     ).start()
     mcp = SkyMcpDispatcher(engine, allow_local_paths=False)

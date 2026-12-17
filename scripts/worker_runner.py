@@ -94,6 +94,7 @@ def main() -> int:
             proxy=profile.proxy,
             locale=profile.locale,
             timezone_id=profile.timezone_id,
+            os_fingerprint=profile.os_fingerprint,
             download_dir=str(pstore.media_dir(profile.name, tenant_id=tenant_id)),
         )
         desk.wait_until_ready(timeout=4.5)
@@ -123,21 +124,25 @@ def main() -> int:
         planner_mode = (task.get("planner") or "auto").lower()
         usage = None
         result_out: dict = {}
+        t_run_start = time.time()
 
         if planner_mode == "auto":
+            from sky.campaign import TenantMemoryStore
+            from sky.decision import create_decision_provider
             from sky.planner_deepseek import DeepSeekPlanner
             planner = DeepSeekPlanner(reasoning_effort=os.environ.get("SKY_DEEPSEEK_EFFORT", "low"))
-            jev = None
-            if os.environ.get("SKY_USE_JEV") == "1" and os.environ.get("TYPESAFE_API_KEY"):
-                from sky.jev import Jev
-                jev = Jev()
+            jev = create_decision_provider()
+            site_str = str(task.get("site") or "")
+            tenant_ctx = TenantMemoryStore(pstore.root).format_planner_context(tenant_id, site=site_str)
             history, status = run_task(
                 desk, planner, jev, task["goal"],
                 max_steps=min(18, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
-                site=str(task.get("site") or ""),
+                tenant_id=tenant_id,
+                site=site_str,
                 proxy=profile.proxy,
                 result_out=result_out,
+                tenant_context=tenant_ctx,
                 should_stop=should_stop,
                 plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
                 privacy=profile.privacy_mode,
@@ -146,14 +151,38 @@ def main() -> int:
                 review_all=(profile.mode == "review"),
                 use_sheet=os.environ.get("SKY_USE_SHEET", "0") == "1",
             )
-            usage = {"deepseek": dict(planner.usage), "jev": dict(jev.usage) if jev else None}
+            p_usage = dict(planner.usage)
+            j_usage = dict(jev.usage) if jev else {}
+            usage = {"deepseek": p_usage, "jev": j_usage if jev else None}
+            store.record_usage(
+                tenant_id=tenant_id,
+                task_id=int(task["id"]),
+                profile=profile.name,
+                steps=len(history),
+                reflex_steps=int(result_out.get("reflex_steps") or 0),
+                desktop_seconds=round(time.time() - t_run_start, 2),
+                ds_in_tok=int(p_usage.get("input_tokens", 0)),
+                ds_cache_tok=int(p_usage.get("cache_read_input_tokens", 0)),
+                ds_out_tok=int(p_usage.get("output_tokens", 0)),
+                jev_calls=int(j_usage.get("calls", 0)),
+                decision_in_tok=int(j_usage.get("input_tokens", 0)),
+            )
         else:
             history, status = run_task(
                 desk, ScriptedPlanner(profile.name), None, task["goal"],
                 max_steps=min(8, budget_steps),
                 shots=shots, store=store, task_id=task["id"], assignment_id=args.assignment_id,
+                tenant_id=tenant_id,
                 verify=False, should_stop=should_stop, privacy=profile.privacy_mode,
                 initial_history=initial_history, enable_playbooks=False,
+            )
+            store.record_usage(
+                tenant_id=tenant_id,
+                task_id=int(task["id"]),
+                profile=profile.name,
+                steps=len(history),
+                reflex_steps=int(result_out.get("reflex_steps") or 0),
+                desktop_seconds=round(time.time() - t_run_start, 2),
             )
 
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")

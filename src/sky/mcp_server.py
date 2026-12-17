@@ -26,6 +26,16 @@ from .tasks import TaskStore
 
 PROTOCOL_VERSION = "2025-03-26"
 
+
+def _opt_float(args: dict[str, Any], key: str, default: float) -> float:
+    v = args.get(key)
+    return default if v is None else float(v)
+
+
+def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
+    v = args.get(key)
+    return default if v is None else int(v)
+
 MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "sky_profile_upsert",
@@ -97,6 +107,19 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "interval_max_s": {"type": "integer", "default": 2700},
                 "active_hour_start": {"type": "integer", "default": 8},
                 "active_hour_end": {"type": "integer", "default": 23},
+                "watch_signals": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional `pulse_24x7` yes/no lead signals (up to 1,000+ Qs) evaluated in one ~123ms "
+                        "0-output-token pass via DecisionProvider; skips DeepSeek entirely when 0 signals match"
+                    ),
+                },
+                "signal_threshold": {
+                    "type": "number",
+                    "default": 0.65,
+                    "description": "Minimum calibrated probability (0.05..0.99) required to trigger DeepSeek on a pulse",
+                },
             },
             "required": ["goal"],
         },
@@ -323,11 +346,13 @@ class SkyMcpDispatcher:
                         profile=pname,
                         goal=goal,
                         site=site,
-                        interval_min_s=int(args.get("interval_min_s", 1500)),
-                        interval_max_s=int(args.get("interval_max_s", 2700)),
-                        active_hour_start=int(args.get("active_hour_start", 8)),
-                        active_hour_end=int(args.get("active_hour_end", 23)),
+                        interval_min_s=_opt_int(args, "interval_min_s", 1500),
+                        interval_max_s=_opt_int(args, "interval_max_s", 2700),
+                        active_hour_start=_opt_int(args, "active_hour_start", 8),
+                        active_hour_end=_opt_int(args, "active_hour_end", 23),
                         timezone_id=prof.timezone_id or "UTC",
+                        watch_signals=args.get("watch_signals"),
+                        signal_threshold=_opt_float(args, "signal_threshold", 0.65),
                     )
                     mission_ids.append(mid)
                 spawned = self.store.trigger_due_missions(tenant_id=tenant_id)
@@ -340,7 +365,7 @@ class SkyMcpDispatcher:
                 )
                 for pname in profiles
             ]
-            wait_s = max(0.0, min(50.0, float(args.get("wait_seconds", 25.0))))
+            wait_s = max(0.0, min(50.0, _opt_float(args, "wait_seconds", 25.0)))
             if wait_s > 0 and len(task_ids) == 1:
                 t = self.store.wait_for_task(task_ids[0], tenant_id=tenant_id, timeout=wait_s, wake_on_rescue=True)
                 return {"ok": True, "mode": "on_demand", "task": self.format_task_view(t) if t else None}
@@ -361,7 +386,7 @@ class SkyMcpDispatcher:
 
         if name == "sky_task_wait":
             tid = int(args["task_id"])
-            timeout_s = max(0.5, min(50.0, float(args.get("timeout_seconds", 45.0))))
+            timeout_s = max(0.5, min(50.0, _opt_float(args, "timeout_seconds", 45.0)))
             t = self.store.wait_for_task(tid, tenant_id=tenant_id, timeout=timeout_s, wake_on_rescue=True)
             if t is None:
                 raise PermissionError(f"Task {tid} not found under tenant {tenant_id!r}")
@@ -431,7 +456,7 @@ class SkyMcpDispatcher:
                 stagger_max_s=args.get("stagger_max_s"),
                 viewport=args.get("viewport") if isinstance(args.get("viewport"), list) else None,
             )
-            wait_s = max(0.0, min(50.0, float(args.get("wait_seconds", 0.0) or 0.0)))
+            wait_s = max(0.0, min(50.0, _opt_float(args, "wait_seconds", 0.0)))
             cid = int(res["campaign_id"])
             if wait_s > 0:
                 c_after = self.store.wait_for_campaign(cid, tenant_id=tenant_id, timeout=wait_s, wake_on_rescue=True)

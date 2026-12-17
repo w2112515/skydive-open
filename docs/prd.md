@@ -31,7 +31,7 @@
 ### 3. 双层槽位池、零内存休眠与双模式脉搏调度（调度中心）
 - **双层槽位池（`max_active_slots` 活跃计算槽 + `max_frozen_rescue_slots` `cgroup.freeze` 零 CPU 冰封待救急槽 + 解封后 `_resuming_waiters` 最高优先级抢占回槽）**：已完成（v1.0）
 - **预热 `--network=none` 纯图形哑沙箱槽位池（`standby` 预启动 + `:110..:899` 隔离 X11 软链 + 退房 Cookie 持久化回写）**：已完成（v1.0）
-- **按需冷启即毁（`on_demand`）与 7×24 脉搏作息巡航（`pulse_24x7`，跨午夜作息窗 + `feed_unchanged_fast_check` 无新帖 2s 零 Token 快退 + `ReflexSurfer` 零 Token 拟人养号）**：已完成（v1.0）
+- **按需冷启即毁（`on_demand`）与 7×24 脉搏作息巡航（`pulse_24x7`，跨午夜作息窗 + `feed_unchanged_fast_check` 无新帖 2s 零 Token 快退 + 可选 `DecisionProvider` `watch_signals` 123ms 一眼百题筛线索雷达 + `ReflexSurfer` 零 Token 拟人养号）**：本版增强（v1.0 底座 + v1.1 百题雷达）
 - **超时未激活冰封槽位自动刷盘零内存休眠（冻结满 180 秒无人点开则保存登录态销毁容器释放 100% 物理内存转 `hibernated_rescue`，点开短链 `<1.5s` 热挂载恢复）**：本版在做（v1.1）
 
 ### 4. 单一极简 Linux X11 云桌面与硬件动力学手眼（执行房间）
@@ -45,7 +45,7 @@
 - **VSCR 纯视觉剧本引擎（首通事后自动提炼最长优先单趟参数化 `VisualPlaybook`，本地 ROI OCR + 无边框伪影 Sobel Edge-ZNCC 零 Token 回放，带 `result_schema` 自动衔接终点结构化提取）**：已完成（v1.0）
 - **双层攻略固化（`SemanticSOP` 语义秘籍 + 分辨率分桶 `numpy` 向量化 `VisualPlaybook` `<3ms`）与局部失配补刀重入（Partial-Step Re-entry：快脑 1 步拍掉偶发 A/B 弹窗后自动重回 0 Token 反射轨道）**：本版在做（v1.1）
 - **三环伪全双工流水线（`120ms` 零 PNG BGRA 方差掩码脊髓 + Append-Only >95% 缓存纯 JSON 单尾图快脑与 AST 安全白名单 `ptc.py` + 连续受阻才唤醒的 `effort=high` 慢脑任务单修复）**：已完成（v1.0）
-- **纯 DeepSeek 两段式定位（粗框本地 OCR 吸附 + ≤28px 无字小图标 3 倍微网格 `Crop-and-Zoom` `effort=off`；默认 `SKY_USE_JEV=0` 零第三方视觉税）**：已完成（v1.0）
+- **纯 DeepSeek 两段式定位与可插拔 `DecisionProvider` 极速拍板槽（默认 `SKY_DECISION_PROVIDER=none` 纯 DeepSeek 粗框 + 本地 OCR 吸附 + ≤28px 3× `Crop-and-Zoom` 零第三方税；可选开启 `Gemini Decision 2` / `TypeSafe JEV` 实现 ~123ms 零输出词元一图千题安检验资、巡航百题雷达与双轴 `choice` 概率质心微网格定位）**：本版增强（v1.0 底座 + v1.1 `DecisionProvider` 插件层）
 
 ### 6. 按需人工救急与隐私合规护栏（兜底机制）
 - **“付款码式”一次性远程可点击救急页（防 IM 预览爬虫确认壳、秒级解冻推流、滑块轨迹 `(x,y,dt)` 平滑回放、回车文本注入、逃逸快捷键防火墙、取消状态严格保留）**：已完成（v1.0）
@@ -93,7 +93,7 @@ flowchart TD
 2. **常驻 WAL 账本与错峰脉搏调度器（`tasks.py` + `scheduler.py`）**：SQLite WAL 统一管理租户公平队列（WFQ）、单账号互斥锁、Canary 先遣门禁、`Tenant×Site×ASN` 错峰节律、跨午夜 `pulse_24x7` 巡航与 `usage_ledger` 计量。
 3. **预热哑沙箱池、异步代理桥与只读收码桥（`slot_executor.py` + `proxy.py` + `egress.py` + `mailbox.py` + `notify.py`）**：宿主机跑 `asyncio` HTTP/SOCKS5 代理网关、防注入邮箱 OTP 收码桥与企微/飞书/TG 通知器；容器 `--network=none` 只跑图形与 Chromium/Camoufox（含 `Dockerfile.camoufox` Mac/Win 指纹伪装）。
 4. **物理动力学与硬件光标感知桌面层（`desktop.py` + `pixels.py`）**：120ms 零 PNG BGRA 抓帧脊髓、Minimum-Jerk 动力学弧线鼠标、双模中文输入、剪贴板桥与 X11 `XFixes` 光标形态硬件信号。
-5. **双层攻略局部重入反射器与纯血 DeepSeek 三环大脑（`playbook.py` + `orchestrator.py` + `planner_deepseek.py` + `grounding.py` + `ptc.py`）**：Tier-0 零 Token 向量化反射回放 → Tier-1 `DS Low + SemanticSOP` 弹窗补刀后局部重入 → Tier-2 `DS Low/Off` Append-Only >95% 缓存探路与 3× 放大定位 → Tier-3 `DS High` 卡顿任务单重修。
+5. **双层攻略局部重入反射器、纯血 DeepSeek 三环大脑与可插拔 `DecisionProvider`（`playbook.py` + `orchestrator.py` + `planner_deepseek.py` + `grounding.py` + `decision.py` + `ptc.py`）**：Tier-0 零 Token 向量化反射回放 → Tier-1 `DS Low + SemanticSOP` 弹窗补刀后局部重入 → Tier-2 `DS Low/Off` Append-Only >95% 缓存探路与 3× 放大定位（可选 `Gemini Decision 2` 123ms 零输出词元多题拍板与双轴微网格定位）→ Tier-3 `DS High` 卡顿任务单重修。
 
 ## 版本地图
 
@@ -111,3 +111,4 @@ flowchart TD
 | 2026-12-15 | 首次建立完整 PRD | 基于两轮访谈、回放确认及 A+B 融合方案拍板 | nate |
 | 2026-12-15 | 并入三路红队审计百倍优化方案并转入进行中 | 消除 8 项致命隐患并将稳态推理成本与单机托管吞吐提升 >100x | nate |
 | 2026-12-16 | 砍除无需求的本地客户端 RPA 与 Win/Mac 原生驱动，聚焦「单一 Linux 容器底座 + Camoufox 伪装 Mac/Win 指纹」，并将 v1.1 战役总管与双层攻略全套优化转入 `进行中` | 主人明确确认“对的，开始优化” | nate |
+| 2026-12-16 | 将可选 JEV 槽位泛化升级为可插拔 `DecisionProvider`（支持 `Gemini Decision 2` 零输出词元一图多题安检/验资、巡航百题筛线索雷达与双轴 `choice` 微网格定位，默认仍保持 `none` 纯 DeepSeek 零必选第三方依赖） | 主人提出决策模型通用替换洞察并确认“同意，先开issue，然后开始优化”（#13） | nate |

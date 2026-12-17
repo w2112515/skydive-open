@@ -193,6 +193,8 @@ CREATE TABLE IF NOT EXISTS missions (
   active_hour_end INTEGER NOT NULL DEFAULT 23,
   timezone_id TEXT NOT NULL DEFAULT 'UTC',
   max_steps_per_pulse INTEGER NOT NULL DEFAULT 15,
+  watch_signals_json TEXT,
+  signal_threshold REAL NOT NULL DEFAULT 0.65,
   cursor_dhash TEXT,
   cursor_summary TEXT,
   pulses_run INTEGER NOT NULL DEFAULT 0,
@@ -224,6 +226,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   ds_cache_tok INTEGER NOT NULL DEFAULT 0,
   ds_out_tok INTEGER NOT NULL DEFAULT 0,
   jev_calls INTEGER NOT NULL DEFAULT 0,
+  decision_in_tok INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 
@@ -325,6 +328,20 @@ class TaskStore:
                 ecols = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
                 if "tenant_id" not in ecols:
                     self.conn.execute("ALTER TABLE events ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+            if "missions" in existing_tables:
+                mcols = {r[1] for r in self.conn.execute("PRAGMA table_info(missions)")}
+                if "watch_signals_json" not in mcols:
+                    self.conn.execute("ALTER TABLE missions ADD COLUMN watch_signals_json TEXT")
+                if "signal_threshold" not in mcols:
+                    self.conn.execute(
+                        "ALTER TABLE missions ADD COLUMN signal_threshold REAL NOT NULL DEFAULT 0.65"
+                    )
+            if "usage_ledger" in existing_tables:
+                ucols = {r[1] for r in self.conn.execute("PRAGMA table_info(usage_ledger)")}
+                if "decision_in_tok" not in ucols:
+                    self.conn.execute(
+                        "ALTER TABLE usage_ledger ADD COLUMN decision_in_tok INTEGER NOT NULL DEFAULT 0"
+                    )
             if "visual_playbooks" in existing_tables:
                 vp_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(visual_playbooks)")}
                 if "tenant_id" not in vp_cols or "viewport_bucket" not in vp_cols or "semantic_sop" not in vp_cols:
@@ -853,6 +870,22 @@ class TaskStore:
                 return wake_dt.timestamp()
         return cand_ts
 
+    @staticmethod
+    def _hydrate_mission_row(row: Any) -> dict[str, Any] | None:
+        if not row:
+            return None
+        d = dict(row)
+        raw_sig = d.get("watch_signals_json")
+        if raw_sig:
+            try:
+                parsed = json.loads(raw_sig)
+                d["watch_signals"] = [str(s) for s in parsed if str(s).strip()] if isinstance(parsed, list) else []
+            except (TypeError, ValueError):
+                d["watch_signals"] = []
+        else:
+            d["watch_signals"] = []
+        return d
+
     def create_mission(
         self,
         *,
@@ -866,8 +899,23 @@ class TaskStore:
         active_hour_end: int = 23,
         timezone_id: str = "UTC",
         max_steps_per_pulse: int = 15,
+        watch_signals: list[str] | None = None,
+        signal_threshold: float = 0.65,
         wake_immediately: bool = True,
     ) -> int:
+        clean_signals: list[str] = []
+        if watch_signals is not None:
+            if not isinstance(watch_signals, (list, tuple)):
+                raise ValueError("watch_signals must be a list of non-empty strings")
+            for item in watch_signals:
+                s = str(item or "").strip()
+                if s:
+                    clean_signals.append(s[:500])
+            if len(clean_signals) > 2000:
+                raise ValueError("watch_signals supports at most 2000 signal questions per mission")
+        thresh = max(0.05, min(0.99, float(0.65 if signal_threshold is None else signal_threshold)))
+        signals_json = json.dumps(clean_signals, ensure_ascii=False) if clean_signals else None
+
         now = _now()
         now_ts = time.time()
         next_wake = now_ts if wake_immediately else self._compute_next_wake(
@@ -876,13 +924,15 @@ class TaskStore:
         with self._lock:
             cur = self.conn.execute(
                 "INSERT INTO missions(tenant_id, profile, site, goal, status, interval_min_s, interval_max_s, "
-                "active_hour_start, active_hour_end, timezone_id, max_steps_per_pulse, next_wake_at, created_at, updated_at) "
-                "VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?)",
+                "active_hour_start, active_hour_end, timezone_id, max_steps_per_pulse, watch_signals_json, "
+                "signal_threshold, next_wake_at, created_at, updated_at) "
+                "VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     tenant_id, profile, site, goal,
                     int(interval_min_s), int(interval_max_s),
                     int(active_hour_start), int(active_hour_end),
                     timezone_id or "UTC", int(max_steps_per_pulse),
+                    signals_json, round(thresh, 4),
                     next_wake, now, now,
                 ),
             )
@@ -908,7 +958,7 @@ class TaskStore:
                 )
                 self.conn.commit()
                 row = self.conn.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
-            return dict(row) if row else None
+            return self._hydrate_mission_row(row)
 
     def get_mission(self, mission_id: int, *, tenant_id: str | None = None) -> dict | None:
         with self._lock:
@@ -918,7 +968,7 @@ class TaskStore:
                 ).fetchone()
             else:
                 row = self.conn.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
-            return dict(row) if row else None
+            return self._hydrate_mission_row(row)
 
     def list_missions(self, *, tenant_id: str | None = None) -> list[dict]:
         with self._lock:
@@ -928,7 +978,7 @@ class TaskStore:
                 ).fetchall()
             else:
                 rows = self.conn.execute("SELECT * FROM missions ORDER BY id DESC").fetchall()
-            return [dict(r) for r in rows]
+            return [m for m in (self._hydrate_mission_row(r) for r in rows) if m is not None]
 
     def update_mission_cursor(self, mission_id: int, *, cursor_dhash: str | None = None,
                               cursor_summary: str | None = None) -> None:
@@ -1010,15 +1060,18 @@ class TaskStore:
         ds_cache_tok: int = 0,
         ds_out_tok: int = 0,
         jev_calls: int = 0,
+        decision_in_tok: int = 0,
     ) -> int:
         with self._lock:
             cur = self.conn.execute(
                 "INSERT INTO usage_ledger(tenant_id, task_id, profile, steps, reflex_steps, desktop_seconds, "
-                "ds_in_tok, ds_cache_tok, ds_out_tok, jev_calls, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "ds_in_tok, ds_cache_tok, ds_out_tok, jev_calls, decision_in_tok, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     tenant_id, task_id, profile, int(steps), int(reflex_steps),
                     round(float(desktop_seconds), 2),
-                    int(ds_in_tok), int(ds_cache_tok), int(ds_out_tok), int(jev_calls), _now(),
+                    int(ds_in_tok), int(ds_cache_tok), int(ds_out_tok),
+                    int(jev_calls), int(decision_in_tok), _now(),
                 ),
             )
             self.conn.commit()
@@ -1033,7 +1086,8 @@ class TaskStore:
                 "COALESCE(SUM(ds_in_tok),0) AS ds_in_tok, "
                 "COALESCE(SUM(ds_cache_tok),0) AS ds_cache_tok, "
                 "COALESCE(SUM(ds_out_tok),0) AS ds_out_tok, "
-                "COALESCE(SUM(jev_calls),0) AS jev_calls "
+                "COALESCE(SUM(jev_calls),0) AS jev_calls, "
+                "COALESCE(SUM(decision_in_tok),0) AS decision_in_tok "
                 "FROM usage_ledger WHERE tenant_id=?",
                 (tenant_id,),
             ).fetchone()

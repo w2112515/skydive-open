@@ -660,29 +660,89 @@ def run_task(
             return history, "blocked"
 
         if merged_state == "risk_action" and risk_gate:
-            approved = False
             if risk_review is not None:
                 approved = bool(risk_review({"type": kind, "target": act.get("target"), "risk": 0.9}))
+                if not approved:
+                    outcome = {"risk": 0.9, "reason": "high-risk action blocked awaiting human approval"}
+                    history.append({"step": step, "action": act, "outcome": outcome})
+                    record(step, act, outcome=outcome, before_path=before_path)
+                    return history, "blocked"
             elif on_rescue_needed is not None:
-                approved = _handle_human_rescue("risk_action", {"action": act})
-            if not approved:
+                if _handle_human_rescue("risk_action", {"action": act}, step_no=step):
+                    continue
+                outcome = {"risk": 0.9, "reason": "high-risk action blocked awaiting human approval"}
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                return history, "blocked"
+            else:
                 outcome = {"risk": 0.9, "reason": "high-risk action blocked awaiting human approval"}
                 history.append({"step": step, "action": act, "outcome": outcome})
                 record(step, act, outcome=outcome, before_path=before_path)
                 return history, "blocked"
 
-        # Optional JEV gate when JEV instance is explicitly supplied
+        # Optional DecisionProvider / JEV gate when an instance is explicitly supplied
         if verify and jev is not None and kind not in ("search", "fetch", "await_otp", "checkpoint", "reset", "done", "wait"):
             try:
-                st_ans = _screen_state(jev, shrink_png(frame_jpeg, jev_scale))
-                if (st_ans and st_ans.get("choice") not in ("normal", "login_form")
-                        and float(st_ans.get("confidence", 0)) >= blocked_confidence):
-                    if _handle_human_rescue(st_ans.get("choice", "blocked"), st_ans):
-                        continue
-                    outcome = {"state": st_ans, "reason": "screen requires a human"}
-                    history.append({"step": step, "action": act, "outcome": outcome})
-                    record(step, act, outcome=outcome, before_path=before_path)
-                    return history, "blocked"
+                if hasattr(jev, "inspect_screen"):
+                    risk_desc = ""
+                    if risk_gate and kind in ("click", "press", "run_code") and merged_state != "risk_action":
+                        detail = act.get("target") or act.get("key") or str(act.get("code") or "")[:80]
+                        risk_desc = f"{kind} {detail}".strip()
+                    triage = jev.inspect_screen(frame_jpeg, risk_action_desc=risk_desc)
+                    st_ans = triage.get("state") or {}
+                    if (
+                        st_ans
+                        and st_ans.get("choice") not in ("normal", "login_form")
+                        and float(st_ans.get("confidence", 0)) >= blocked_confidence
+                    ):
+                        if _handle_human_rescue(st_ans.get("choice", "blocked"), st_ans, step_no=step):
+                            continue
+                        outcome = {"state": st_ans, "reason": "screen requires a human"}
+                        history.append({"step": step, "action": act, "outcome": outcome})
+                        record(step, act, outcome=outcome, before_path=before_path)
+                        return history, "blocked"
+
+                    risk_prob = float(triage.get("risk_prob", 0.0))
+                    if risk_desc and risk_prob >= risk_threshold:
+                        if risk_review is not None:
+                            approved = bool(
+                                risk_review({
+                                    "type": kind,
+                                    "target": act.get("target") or act.get("key"),
+                                    "risk": risk_prob,
+                                })
+                            )
+                            if not approved:
+                                outcome = {"risk": round(risk_prob, 4), "reason": "high-risk action blocked by decision gate"}
+                                history.append({"step": step, "action": act, "outcome": outcome})
+                                record(step, act, outcome=outcome, before_path=before_path)
+                                return history, "blocked"
+                        elif on_rescue_needed is not None:
+                            if _handle_human_rescue(
+                                "risk_action",
+                                {"action": act, "risk": risk_prob, "source": "decision_inspect"},
+                                step_no=step,
+                            ):
+                                continue
+                            outcome = {"risk": round(risk_prob, 4), "reason": "high-risk action blocked by decision gate"}
+                            history.append({"step": step, "action": act, "outcome": outcome})
+                            record(step, act, outcome=outcome, before_path=before_path)
+                            return history, "blocked"
+                        else:
+                            outcome = {"risk": round(risk_prob, 4), "reason": "high-risk action blocked by decision gate"}
+                            history.append({"step": step, "action": act, "outcome": outcome})
+                            record(step, act, outcome=outcome, before_path=before_path)
+                            return history, "blocked"
+                else:
+                    st_ans = _screen_state(jev, shrink_png(frame_jpeg, jev_scale))
+                    if (st_ans and st_ans.get("choice") not in ("normal", "login_form")
+                            and float(st_ans.get("confidence", 0)) >= blocked_confidence):
+                        if _handle_human_rescue(st_ans.get("choice", "blocked"), st_ans, step_no=step):
+                            continue
+                        outcome = {"state": st_ans, "reason": "screen requires a human"}
+                        history.append({"step": step, "action": act, "outcome": outcome})
+                        record(step, act, outcome=outcome, before_path=before_path)
+                        return history, "blocked"
             except Exception:  # noqa: BLE001
                 pass
 
@@ -800,16 +860,46 @@ def run_task(
         if kind == "done":
             proposed_result = act.get("result")
             if verify:
-                ok_done, conf_score, done_reason = grounder.verify_done(
-                    pil_img,
-                    goal,
-                    result=proposed_result,
-                    clipboard_history=clipboard_history,
-                    allowed_urls=known_urls,
-                    ocr_runner=ocr_text_for_verification,
-                )
+                try:
+                    ok_done, conf_score, done_reason = grounder.verify_done(
+                        pil_img,
+                        goal,
+                        result=proposed_result,
+                        clipboard_history=clipboard_history,
+                        allowed_urls=known_urls,
+                        ocr_runner=ocr_text_for_verification,
+                        min_confidence=done_confidence,
+                    )
+                except TypeError:
+                    ok_done, conf_score, done_reason = grounder.verify_done(
+                        pil_img,
+                        goal,
+                        result=proposed_result,
+                        clipboard_history=clipboard_history,
+                        allowed_urls=known_urls,
+                        ocr_runner=ocr_text_for_verification,
+                    )
             else:
                 ok_done, conf_score, done_reason = True, 1.0, "unverified_fast_done"
+
+            if not ok_done and str(done_reason).startswith("decision_blocked:captcha"):
+                pending.clear()
+                _drain_stream()
+                if _handle_human_rescue(
+                    "captcha_or_2fa",
+                    {"choice": "captcha_or_login", "source": "decision_verify"},
+                    step_no=step,
+                ):
+                    continue
+                outcome = {
+                    "done_check": round(conf_score, 3),
+                    "done_reason": done_reason,
+                    "state": {"choice": "captcha_or_login", "source": "decision_verify"},
+                    "reason": "screen requires human verification",
+                }
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                return history, "blocked"
 
             outcome = {"done_check": round(conf_score, 3), "done_reason": done_reason}
             history.append({"step": step, "action": act, "outcome": outcome})

@@ -318,6 +318,7 @@ class DeepSeekGrounder:
         clipboard_history: list[str] | None = None,
         allowed_urls: list[str] | None = None,
         ocr_runner: Callable[[bytes], str] | None = None,
+        min_confidence: float = 0.78,
     ) -> tuple[bool, float, str]:
         ocr_text = ""
         if result is not None and _URL_RE.findall(str(result)) and ocr_runner is not None:
@@ -339,22 +340,23 @@ class DeepSeekGrounder:
             jpeg = prepare_planner_jpeg(img, max_width=1024, quality=78)
             verdict = self.planner.verify_goal(goal, jpeg, result=result)
             score = float(verdict.get("confidence", 0.85 if verdict.get("done") else 0.2))
-            return bool(verdict.get("done")), score, str(verdict.get("reason", ""))
-        return True, 0.85, "verified"
+            return bool(verdict.get("done")) and score >= float(min_confidence), score, str(verdict.get("reason", ""))
+        return True, max(0.85, float(min_confidence)), "verified"
 
 
-class JevGrounder:
-    """Optional TypeSafe JEV plugin adapter (only instantiated when TYPESAFE_API_KEY is present & enabled)."""
+class DecisionGrounder:
+    """Optional pluggable DecisionProvider adapter (`Gemini Decision 2` or `TypeSafe JEV`) with zero-crash fallback."""
 
-    name = "jev"
-
-    def __init__(self, jev: Any, fallback: DeepSeekGrounder):
-        self.jev = jev
+    def __init__(self, decision: Any, fallback: DeepSeekGrounder, *, small_icon_px: int = 28):
+        self.jev = decision  # Backward-compatible attribute alias
+        self.decision = decision
         self.fallback = fallback
+        self.small_icon_px = small_icon_px
+        self.name = getattr(decision, "provider_name", "jev")
 
     @property
     def usage(self) -> dict:
-        return dict(getattr(self.jev, "usage", {}))
+        return dict(getattr(self.decision, "usage", {}))
 
     def locate_target(
         self,
@@ -364,13 +366,61 @@ class JevGrounder:
         approx_box: dict | list | None = None,
         retry_mode: bool = False,
     ) -> dict[str, Any]:
+        w, h = img.size
+        norm_approx = normalize_box_01(approx_box)
+
+        # Path A: `Gemini Decision 2` dual-axis `choice` reticle grounding (~123ms, 0 output tokens!)
+        if hasattr(self.decision, "locate_in_reticle_crop"):
+            snapped = local_ocr_snap(img, norm_approx, target)
+            if snapped and not retry_mode:
+                self.fallback.usage["local_ocr_hits"] += 1
+                return {"box": snapped, "confidence": 0.92, "source": "local_ocr_snap"}
+
+            if norm_approx is not None and not retry_mode:
+                bw_px = (norm_approx["right"] - norm_approx["left"]) * w
+                bh_px = (norm_approx["bottom"] - norm_approx["top"]) * h
+                if min(bw_px, bh_px) > self.small_icon_px:
+                    self.fallback.usage["approx_direct_hits"] += 1
+                    return {"box": norm_approx, "confidence": 0.85, "source": "planner_approx_box"}
+
+            try:
+                if norm_approx is not None:
+                    crop_jpeg, bounds = render_crop_zoom_grid(img, norm_approx, zoom=3)
+                    grid_pt = self.decision.locate_in_reticle_crop(crop_jpeg, target)
+                    if grid_pt and float(grid_pt.get("confidence", 0.0)) >= 0.55:
+                        px, py = map_crop_point_to_screen(grid_pt["gx"], grid_pt["gy"], bounds, w, h)
+                        half_x = min(22.0, max(6.0, (norm_approx["right"] - norm_approx["left"]) * w * 0.35))
+                        half_y = min(22.0, max(6.0, (norm_approx["bottom"] - norm_approx["top"]) * h * 0.35))
+                        refined = normalize_box_01({
+                            "left": (px - half_x) / w, "right": (px + half_x) / w,
+                            "top": (py - half_y) / h, "bottom": (py + half_y) / h,
+                        })
+                        return {
+                            "box": refined,
+                            "confidence": float(grid_pt["confidence"]),
+                            "source": "decision_crop_zoom",
+                            "x": round(px, 1),
+                            "y": round(py, 1),
+                        }
+                elif hasattr(self.decision, "box"):
+                    jpeg = prepare_planner_jpeg(img, max_width=1024, quality=80)
+                    ans = self.decision.box(jpeg, target)
+                    b = normalize_box_01(ans.get("box"))
+                    conf = float(ans.get("confidence", 0.0))
+                    if b and conf >= 0.60:
+                        return {"box": b, "confidence": conf, "source": "decision_reticle_box"}
+            except Exception:  # noqa: BLE001
+                pass
+            return self.fallback.locate_target(img, target, approx_box=approx_box, retry_mode=retry_mode)
+
+        # Path B: Legacy `TypeSafe JEV` native `.box()` grounding
         buf = io.BytesIO()
-        w = min(1024, img.width)
-        sc = w / float(img.width)
-        scaled = img.resize((w, max(1, int(img.height * sc))), Image.Resampling.BILINEAR)
+        sw = min(1024, img.width)
+        sc = sw / float(img.width)
+        scaled = img.resize((sw, max(1, int(img.height * sc))), Image.Resampling.BILINEAR)
         scaled.save(buf, format="PNG", compress_level=1)
         try:
-            ans = self.jev.box(buf.getvalue(), target)
+            ans = self.decision.box(buf.getvalue(), target)
             b = normalize_box_01(ans.get("box"))
             conf = float(ans.get("confidence", 0.0))
             if b and conf >= 0.65:
@@ -388,33 +438,66 @@ class JevGrounder:
         clipboard_history: list[str] | None = None,
         allowed_urls: list[str] | None = None,
         ocr_runner: Callable[[bytes], str] | None = None,
+        min_confidence: float = 0.78,
     ) -> tuple[bool, float, str]:
+        ocr_text = ""
+        if result is not None and _URL_RE.findall(str(result)) and ocr_runner is not None:
+            buf_ocr = io.BytesIO()
+            img.save(buf_ocr, format="JPEG", quality=80)
+            ocr_text = ocr_runner(buf_ocr.getvalue()) or ""
+
         ev_ok, ev_reason = verify_result_evidence(
-            result, clipboard_history=clipboard_history, allowed_urls=allowed_urls,
+            result,
+            clipboard_history=clipboard_history,
+            allowed_urls=allowed_urls,
+            ocr_text=ocr_text,
         )
         if not ev_ok:
             return False, 0.0, ev_reason
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", compress_level=1)
+
+        cutoff = float(min_confidence)
         try:
-            p = float(self.jev.noul(buf.getvalue(), f"The screenshot shows the task is complete: {goal}"))
-            return p >= 0.78, p, "jev_noul"
+            if hasattr(self.decision, "inspect_screen"):
+                jpeg = prepare_planner_jpeg(img, max_width=1024, quality=80)
+                triage = self.decision.inspect_screen(
+                    jpeg, goal=goal, check_done=True, proposed_result=result
+                )
+                st_choice = str((triage.get("state") or {}).get("choice") or "normal")
+                st_conf = float((triage.get("state") or {}).get("confidence") or 0.0)
+                if st_choice in ("captcha_or_login", "error") and st_conf >= 0.72:
+                    return False, round(1.0 - st_conf, 4), f"decision_blocked:{st_choice}"
+                p_done = float(triage.get("goal_done_prob", 0.0))
+                return p_done >= cutoff, p_done, f"decision_inspect:{p_done:.3f}"
+
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", compress_level=1)
+            p = float(self.decision.noul(buf.getvalue(), f"The screenshot shows the task is complete: {goal}"))
+            return p >= cutoff, p, "jev_noul"
         except Exception:  # noqa: BLE001
             return self.fallback.verify_done(
                 img, goal, result=result, clipboard_history=clipboard_history,
-                allowed_urls=allowed_urls, ocr_runner=ocr_runner,
+                allowed_urls=allowed_urls, ocr_runner=ocr_runner, min_confidence=cutoff,
             )
 
 
+# Backward-compatible class alias
+JevGrounder = DecisionGrounder
+
+
 def create_grounder(planner: Any, jev: Any = None, *, prefer_jev: bool = False):
-    """Factory: defaults to standalone `DeepSeekGrounder`; wraps `JevGrounder` only if explicitly available."""
+    """Factory: defaults to standalone `DeepSeekGrounder`; wraps `DecisionGrounder` when an optional provider is active."""
     ds_grounder = DeepSeekGrounder(planner)
     if jev is not None:
-        return JevGrounder(jev, ds_grounder)
-    if prefer_jev and os.environ.get("TYPESAFE_API_KEY"):
-        try:
-            from .jev import Jev
-            return JevGrounder(Jev(), ds_grounder)
-        except Exception:  # noqa: BLE001
-            pass
+        return DecisionGrounder(jev, ds_grounder)
+    if prefer_jev:
+        from .decision import create_decision_provider
+        prov = create_decision_provider()
+        if prov is not None:
+            return DecisionGrounder(prov, ds_grounder)
+        if os.environ.get("TYPESAFE_API_KEY"):
+            try:
+                from .jev import Jev
+                return DecisionGrounder(Jev(), ds_grounder)
+            except Exception:  # noqa: BLE001
+                pass
     return ds_grounder
