@@ -6,6 +6,7 @@
 - PRD [docs/prd.md](docs/prd.md)；版本计划在 `docs/plans/`（当前主计划：[docs/plans/v1.3-digital-employee-envelope.md](docs/plans/v1.3-digital-employee-envelope.md)，下一版草案：[docs/plans/v1.4-digital-legion-superagent.md](docs/plans/v1.4-digital-legion-superagent.md)，前序计划：[docs/plans/v1.2-trcsa-and-linux-hardening.md](docs/plans/v1.2-trcsa-and-linux-hardening.md)、[docs/plans/v1.1-campaign-superagent.md](docs/plans/v1.1-campaign-superagent.md)、[docs/plans/v1.0-saas-foundation.md](docs/plans/v1.0-saas-foundation.md)），状态为“进行中”的是当前版本。
 - 改“做什么”先征得主人同意；进度和证据随做随记。
 - 多方协作约定 [docs/collaboration.md](docs/collaboration.md)：跨端/跨会话（如 Mac 架构方与 Linux/DSH 实测方）开 issue、发评论和回执之前必须先读，严格遵守首行署名与 `等某方` 标签流转。
+- 全景架构推演与 13 大系统拆解总卷 [docs/research/2026-12-architecture-teardown-and-xhigh-synthesis.md](docs/research/2026-12-architecture-teardown-and-xhigh-synthesis.md)：完整收录 7 大前沿 Agent、5 大开源矩阵/数据仓与商业全链路标杆（微盟星系列 `星创/星枢/星联`）拆解、11 项 `xHigh` 逆向压力测试及内置可插拔 `CommanderBackend` + `CampaignFlowDAG` 无限画布终局方案，其他评审 Agent 必读。
 
 ## 项目规则（已实测与红队审计踩过的坑，勿重踩）
 

@@ -105,8 +105,8 @@ flowchart TD
 | v1.1 | 客户专属按需水合 Super-Agent 战役编排、1 号先遣双层攻略固化（SOP+分桶向量化剧本局部重入）、宿主机安全邮箱 OTP 收码桥、X11 光标硬件感知、Camoufox Mac/Win 指纹伪装、冰封槽 180s 零内存休眠、IM 救急卡片推送与可插拔 `DecisionProvider` | 进行中（已完成首轮 Linux 真机实测，遗留 5 项环境/回放阻断并入 v1.2 清零） | [plans/v1.1-campaign-superagent.md](plans/v1.1-campaign-superagent.md) |
 | v1.2 | `TR-CSA` 三层脑微技能引擎（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill` / `call_skill` + `CSSV` 三模态防误点 + `CooldownSentinel` 限流退避 + 强制终点验资 + 单号生物力学行为熵）与 Linux 真机五大阻断清零 | 进行中（架构方代码与三轮红队终审已收口，待 Linux 真机复跑验收） | [plans/v1.2-trcsa-and-linux-hardening.md](plans/v1.2-trcsa-and-linux-hardening.md) |
 | v1.3 | 数字员工完整闭环与全频谱操控加固（全频谱手势/High-DPI 定位/原生 `zoom`/`HOST_FACTS`、宿主机 `CredentialVault` 零知识凭据与 TOTP 2FA 盲填 + 巡航封号/掉线哨兵、多图安全上传 + `await_ready` 视频会合 + `sky_artifact_get` 下载回传、`InteractionLedger` 跨天记忆与防同帖扎堆、Cookie WAL 优雅排空 + 无边框 Openbox + `stdio` MCP 内置救急） | 进行中（架构方代码与四轮红队终审已收口，待 Linux 真机验收） | [plans/v1.3-digital-employee-envelope.md](plans/v1.3-digital-employee-envelope.md) |
-| v1.4 | 专属数字军团总管（对接外部个人助手的 Agent-First 蜂群兵器）与长程矩阵闭环（`DS High` 军团司令长程 OODA 战役与结构化战报、四阶士兵养号梯队、单号正交 `VoiceGenome` + 双层全局/子网错峰、单素材零拷贝跨平台多态裂变、污点隔离分层记忆 + `FTS5` 全文检索 + `48MB` 分层静态缓存、`T+90s` 异源匿名验活防暗删与 `MUSE` 统计自进化） | 草案（待主人确认首页后转入进行中） | [plans/v1.4-digital-legion-superagent.md](plans/v1.4-digital-legion-superagent.md) |
-| v1.5 | SaaS 三端可视化闭环（对外官网 + 客户自助工作台 + 平台总后台）与 Stripe 双阶自助计费 | 以后 | — |
+| v1.4 | 专属数字军团总管（内置可插拔 `CommanderBackend` [默认 `native_deepseek` + 可选 `DSH/Claude Code`] + 对外 MCP / `CampaignFlowDAG`）与精益全链路闭环（现行 3 大潜伏漏洞清零 + SQLite 读写分离 + 弹性 `leads` 表、`4:1` 代理池编组与统一 `credits_ledger` 算力点账本、可插拔生图/生视频薄路由与私信沙盒演练、跨平台无损分发 + 平台原生双轨验活 + 可证伪 `site_packs`、早间按物理手机分组连扫签到台） | 草案（13 大系统拆解与两轮 11 项 `xHigh` 逆向压测总卷见 [research/2026-12-architecture-teardown-and-xhigh-synthesis.md](research/2026-12-architecture-teardown-and-xhigh-synthesis.md)） | [plans/v1.4-digital-legion-superagent.md](plans/v1.4-digital-legion-superagent.md) |
+| v1.5 | SaaS 三端可视化闭环（基于 `CampaignFlowDAG` 的「战役与分镜无限画布」客户工作台 + 对外官网 + 平台总后台）与 Stripe / 算力点储值双阶自助计费 | 以后 | — |
 
 ## 修改记录
 
