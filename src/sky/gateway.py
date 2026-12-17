@@ -67,7 +67,10 @@ def create_gateway_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             if raw:
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def _json(self, code: int, payload: Any) -> None:
             self._send(code, "" if payload is None else json.dumps(payload, ensure_ascii=False))
@@ -118,9 +121,11 @@ def create_gateway_server(
                 "tenant_id": tenant_id,
                 "slots": engine.slot_manager.snapshot_stats(tenant_id=tenant_id, include_profiles=True),
                 "usage": store.summarize_usage(tenant_id),
+                "campaigns": store.list_campaigns(tenant_id=tenant_id, limit=12),
                 "profiles": profs,
                 "tasks": t_list,
                 "playbooks": store.list_playbooks(tenant_id=tenant_id),
+                "mailboxes": engine.mailbox_vault.list_mailboxes(tenant_id),
             }
 
         # -- GET routes -----------------------------------------------------
@@ -189,6 +194,28 @@ def create_gateway_server(
             if u.path == "/api/v1/usage":
                 return self._json(200, {"ok": True, "tenant_id": tid, "usage": store.summarize_usage(tid)})
 
+            if u.path == "/api/v1/campaigns":
+                return self._json(200, {"ok": True, "campaigns": store.list_campaigns(tenant_id=tid, limit=25)})
+
+            if u.path.startswith("/api/v1/campaigns/"):
+                cid_s = u.path.split("/api/v1/campaigns/", 1)[1].strip("/")
+                if not cid_s.isdigit():
+                    return self._json(400, {"error": "invalid campaign id"})
+                try:
+                    wait_s = float((q.get("wait") or ["0"])[0])
+                    if wait_s > 0:
+                        store.wait_for_campaign(int(cid_s), tenant_id=tid, timeout=wait_s, wake_on_rescue=True)
+                    res = mcp.call_tool("sky_task_status", {"campaign_id": int(cid_s)}, tenant_id=tid)
+                    return self._json(200, res)
+                except PermissionError as exc:
+                    return self._json(404, {"error": str(exc)})
+
+            if u.path == "/api/v1/memory":
+                return self._json(200, mcp.call_tool("sky_memory_upsert", {"action": "read"}, tenant_id=tid))
+
+            if u.path == "/api/v1/mailboxes":
+                return self._json(200, mcp.call_tool("sky_mailbox_upsert", {"action": "list"}, tenant_id=tid))
+
             return self._json(404, {"error": "not found"})
 
         # -- POST routes ----------------------------------------------------
@@ -225,12 +252,12 @@ def create_gateway_server(
                     return self._json(403, {"error": "Admin token required"})
                 try:
                     body = self._read_json()
+                    created = store.create_tenant(
+                        str(body.get("name") or "tenant"),
+                        tenant_id=body.get("tenant_id"),
+                    )
                 except Exception as exc:  # noqa: BLE001
                     return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
-                created = store.create_tenant(
-                    str(body.get("name") or "tenant"),
-                    tenant_id=body.get("tenant_id"),
-                )
                 return self._json(201, created)
 
             tid = self._resolve_tenant()
@@ -257,6 +284,12 @@ def create_gateway_server(
                     return self._json(200, mcp.call_tool("sky_media_stage", body, tenant_id=tid))
                 if u.path == "/api/v1/dispatch":
                     return self._json(200, mcp.call_tool("sky_dispatch", body, tenant_id=tid))
+                if u.path == "/api/v1/campaigns":
+                    return self._json(200, mcp.call_tool("sky_campaign_dispatch", body, tenant_id=tid))
+                if u.path == "/api/v1/memory":
+                    return self._json(200, mcp.call_tool("sky_memory_upsert", body, tenant_id=tid))
+                if u.path == "/api/v1/mailboxes":
+                    return self._json(200, mcp.call_tool("sky_mailbox_upsert", body, tenant_id=tid))
                 if u.path == "/api/v1/missions":
                     return self._json(200, mcp.call_tool("sky_mission_control", body, tenant_id=tid))
             except PermissionError as exc:

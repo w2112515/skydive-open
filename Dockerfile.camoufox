@@ -1,0 +1,67 @@
+# skydive-open Camoufox Anti-Fingerprint Sandbox Image (`skydive-slot:camoufox`)
+#   - Runs inside high-density Linux containers while spoofing genuine macOS / Windows 11
+#     navigator, OSCPU, font, and Apple M2 / ANGLE Direct3D11 WebGL fingerprints at C++ engine level!
+#   - Build-time Python installer packages (including transitive `playwright` helper from PyPI `camoufox`)
+#     are completely purged after extracting the native `/opt/camoufox` engine binary (zero CDP/Playwright!).
+#   - Zero platform secrets, `--network=none` + Unix-socket proxy bridge, `tini + Xvfb + openbox + xclip`.
+FROM debian:bookworm-slim
+
+ENV XDG_CACHE_HOME=/opt/cache
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      tini \
+      xvfb \
+      openbox \
+      xclip \
+      socat \
+      ca-certificates \
+      python3 \
+      python3-pip \
+      libgtk-3-0 \
+      libdbus-glib-1-2 \
+      libxt6 \
+      libx11-xcb1 \
+      libasound2 \
+      fonts-noto-cjk \
+      fonts-noto-color-emoji \
+      fonts-liberation2 \
+      fonts-dejavu-core \
+ && mkdir -p /opt/cache /opt/camoufox \
+ && pip3 install --no-cache-dir --break-system-packages "camoufox[geoip]>=0.4" \
+ && python3 -m camoufox fetch \
+ && CAM_DIR="$(python3 -m camoufox path)" \
+ && cp -a "${CAM_DIR}/." /opt/camoufox/ \
+ && pip3 uninstall -y --break-system-packages camoufox playwright \
+ && apt-get purge -y --auto-remove python3-pip \
+ && rm -rf /opt/cache /root/.cache /var/lib/apt/lists/* \
+ && chmod -R a+rX /opt/camoufox \
+ && printf '%s\n' \
+      '#!/usr/bin/env python3' \
+      'import os, sys' \
+      'cfg = os.environ.get("CAMOUFOX_CONFIG", "")' \
+      'if cfg and "CAMOUFOX_CONFIG_1" not in os.environ:' \
+      '    step = 2048' \
+      '    for idx, off in enumerate(range(0, len(cfg), step), 1):' \
+      '        os.environ[f"CAMOUFOX_CONFIG_{idx}"] = cfg[off:off + step]' \
+      'for cand in ("/opt/camoufox/camoufox-bin", "/opt/camoufox/camoufox"):' \
+      '    if os.path.exists(cand):' \
+      '        os.execv(cand, [cand, *sys.argv[1:]])' \
+      'raise SystemExit("camoufox binary missing in /opt/camoufox")' \
+      > /usr/local/bin/camoufox-browser \
+ && chmod +x /usr/local/bin/camoufox-browser \
+ && ln -sf /usr/local/bin/camoufox-browser /usr/local/bin/camoufox \
+ && ln -sf /usr/local/bin/camoufox-browser /usr/bin/camoufox \
+ && mkdir -p /workspace/browser_data /workspace/media /run/sky-proxy /tmp/.X11-unix \
+ && useradd -m -u 10001 skyuser \
+ && chown -R skyuser:skyuser /workspace /run/sky-proxy \
+ && chmod 1777 /workspace /tmp/.X11-unix
+
+COPY docker/slot-entrypoint.sh /usr/local/bin/slot-entrypoint.sh
+RUN chmod +x /usr/local/bin/slot-entrypoint.sh
+
+USER skyuser
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/slot-entrypoint.sh"]
+CMD ["standby"]

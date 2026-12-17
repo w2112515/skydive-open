@@ -276,6 +276,12 @@ def _render_status_badge(status: str) -> str:
             '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 4.8v3.4l2.3 1.4"/></svg>'
             "排队中</span>"
         )
+    if st == "awaiting_canary":
+        return (
+            '<span class="badge">'
+            '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M8 2.2 13.4 4.5v3.6c0 3.1-2.2 5.2-5.4 6.1-3.2-.9-5.4-3-5.4-6.1V4.5L8 2.2Z"/></svg>'
+            "待先遣跑通</span>"
+        )
     if st == "cancelled":
         return (
             '<span class="badge">'
@@ -293,6 +299,39 @@ def _render_status_badge(status: str) -> str:
         '<span class="badge badge-err">'
         '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m4.2 4.2 7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>'
         "已失败</span>"
+    )
+
+
+def _render_campaign_badge(status: str) -> str:
+    st = (status or "canary_exploring").lower()
+    if st == "completed":
+        return (
+            '<span class="badge badge-ok">'
+            '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 4.8"/></svg>'
+            "全波次完成</span>"
+        )
+    if st == "canary_exploring":
+        return (
+            '<span class="badge badge-warn">'
+            '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="M8 5v3l2 1.5"/></svg>'
+            "1 号先遣探路</span>"
+        )
+    if st == "wave_running":
+        return (
+            '<span class="badge badge-warn">'
+            '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2.5 8h3l2-4.2 2.4 8.4 1.8-4.2h1.8"/></svg>'
+            "错峰波次执行</span>"
+        )
+    if st == "partial":
+        return (
+            '<span class="badge badge-warn">'
+            '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="5.4"/><path d="M8 5.2v3.6M8 11.2h.01"/></svg>'
+            "部分完成</span>"
+        )
+    return (
+        '<span class="badge badge-err">'
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M8 2.2 14.3 13H1.7L8 2.2Z"/><path d="M8 6.4v3.4M8 11.6h.01"/></svg>'
+        "先遣熔断止损</span>"
     )
 
 
@@ -633,12 +672,46 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
     usage = snapshot.get("usage") or {}
     profiles = snapshot.get("profiles") or []
     tasks = snapshot.get("tasks") or []
+    campaigns = snapshot.get("campaigns") or []
     playbooks = snapshot.get("playbooks") or []
+    mailboxes = snapshot.get("mailboxes") or []
     tenant_id = html.escape(str(snapshot.get("tenant_id") or "default"))
 
     in_tok = int(usage.get("ds_in_tok") or 0)
     cache_tok = int(usage.get("ds_cache_tok") or 0)
     cache_pct = f"{(cache_tok / in_tok * 100.0):.1f}%" if in_tok > 0 else "—"
+    hib_slots = int(slots.get("hibernated_rescue_slots") or 0)
+
+    camp_rows = []
+    for c in campaigns[:12]:
+        cnts = c.get("counts") or {}
+        total_t = int(c.get("total_targets") or 0)
+        done_t = int(cnts.get("done") or 0)
+        wait_c = int(cnts.get("awaiting_canary") or 0)
+        run_t = int(cnts.get("running") or 0) + int(cnts.get("queued") or 0)
+        canc_t = int(cnts.get("cancelled") or 0)
+        pb_tag = "SOP + 视觉剧本已固化" if c.get("playbook_compiled") else "等 1 号真跑后提炼"
+        stagger_txt = f'{int(round(float(c.get("stagger_min_s") or 0)))}–{int(round(float(c.get("stagger_max_s") or 0)))} s'
+        suffix = (
+            f" (待放行 {wait_c})" if wait_c > 0
+            else (f" (在途 {run_t})" if run_t > 0 else (f" (已止损 {canc_t})" if canc_t > 0 else ""))
+        )
+        prog_note = f"{done_t} / {total_t}{suffix}"
+        camp_rows.append(
+            f"<tr>"
+            f'<th scope="row" class="mono">C#{int(c["id"])} · {html.escape(str(c.get("name") or "")[:36])}</th>'
+            f'<td>{_render_campaign_badge(str(c.get("status") or ""))}</td>'
+            f'<td class="mono">{html.escape(str(c.get("site") or "generic"))} · {html.escape(str(c.get("viewport_bucket") or "any"))}</td>'
+            f'<td>{html.escape(pb_tag)}</td>'
+            f'<td class="num mono">{html.escape(stagger_txt)}</td>'
+            f'<td class="num mono">{html.escape(prog_note)}</td>'
+            f"</tr>"
+        )
+    if not camp_rows:
+        camp_rows.append(
+            '<tr><th scope="row">暂无战役</th>'
+            '<td colspan="5" class="reason">通过 MCP 工具 <code class="mono">sky_campaign_dispatch</code> 下发多账号异构参数表后，自动走“1 号先遣探路固化 → 泊松错峰零算力量产”。</td></tr>'
+        )
 
     task_rows = []
     for t in tasks[:25]:
@@ -649,7 +722,9 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
         elif st == "running":
             act_cell = '<span class="reason">后台自动执行中</span>'
         elif st == "queued":
-            act_cell = '<span class="reason">等待空闲槽位</span>'
+            act_cell = '<span class="reason">等待空闲槽位 / 错峰发车点</span>'
+        elif st == "awaiting_canary":
+            act_cell = '<span class="reason">零槽位待命 · 等 1 号固化攻略</span>'
         elif st == "done":
             act_cell = '<span class="reason">已核验归档</span>'
         elif st == "cancelled":
@@ -661,7 +736,7 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
             f'<th scope="row" class="mono">#{int(t["id"])} · {html.escape(str(t.get("profile") or ""))}</th>'
             f"<td>{_render_status_badge(st)}</td>"
             f'<td>{html.escape(str(t.get("site") or "—"))}</td>'
-            f'<td class="goal-cell">{html.escape(str(t.get("goal") or ""))}</td>'
+            f'<td class="goal-cell" title="{html.escape(str(t.get("goal") or ""))}">{html.escape(str(t.get("goal") or ""))}</td>'
             f'<td class="num mono">{int(t.get("steps_count") or 0)}</td>'
             f"<td>{act_cell}</td>"
             f"</tr>"
@@ -672,13 +747,15 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
     prof_rows = []
     for p in profiles[:30]:
         win = p.get("window") or [1366, 768]
+        eng_str = f'{p.get("browser_engine") or "chromium"} ({p.get("os_fingerprint") or "macos"})'
+        net_str = ("已绑独立代理" if p.get("proxy") else "直连") + (f' · 收码:{p.get("mailbox_ref")}' if p.get("mailbox_ref") else "")
         prof_rows.append(
             f"<tr>"
             f'<th scope="row" class="mono">{html.escape(str(p.get("name") or ""))}</th>'
-            f'<td class="mono">{html.escape(str(p.get("browser_engine") or "chromium"))}</td>'
+            f'<td class="mono">{html.escape(eng_str)}</td>'
             f'<td class="mono">{int(win[0])}×{int(win[1])}</td>'
             f'<td class="mono">{html.escape(str(p.get("timezone_id") or "UTC"))}</td>'
-            f'<td>{html.escape("已绑独立代理" if p.get("proxy") else "直连")}</td>'
+            f'<td>{html.escape(net_str)}</td>'
             f'<td class="num mono">{int(p.get("media_files") or 0)} 个文件</td>'
             f"</tr>"
         )
@@ -775,6 +852,12 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
         white-space: normal;
         overflow-wrap: anywhere;
       }}
+      .camp-tbl {{ --c2: "战役阶段"; --c3: "站点与分桶"; --c4: "双层攻略"; --c5: "错峰间隔"; --c6: "核验进度"; }}
+      .camp-tbl td:nth-child(2)::before {{ content: var(--c2) "："; color: var(--text-muted); }}
+      .camp-tbl td:nth-child(3)::before {{ content: var(--c3) "："; color: var(--text-muted); }}
+      .camp-tbl td:nth-child(4)::before {{ content: var(--c4) "："; color: var(--text-muted); }}
+      .camp-tbl td:nth-child(5)::before {{ content: var(--c5) "："; color: var(--text-muted); }}
+      .camp-tbl td:nth-child(6)::before {{ content: var(--c6) "："; color: var(--text-muted); }}
       .tasks-tbl {{ --l2: "状态"; --l3: "目标站"; --l4: "任务目标"; --l5: "已走步数"; --l6: "接管动作"; }}
       .tasks-tbl td:nth-child(2)::before {{ content: var(--l2) "："; color: var(--text-muted); }}
       .tasks-tbl td:nth-child(3)::before {{ content: var(--l3) "："; color: var(--text-muted); }}
@@ -794,7 +877,7 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
   <div class="shell">
     <header class="hdr">
       <h1>skydive-open 纯视觉云桌面工作台 <span class="badge mono">租户 {tenant_id}</span></h1>
-      <span class="reason">零 CDP 物理键鼠 · 执行后端 <code class="mono">{html.escape(str(slots.get("backend") or "auto"))}</code> · VSCR 视觉剧本数 <span class="mono">{len(playbooks)}</span></span>
+      <span class="reason">零 CDP 物理键鼠 · 后端 <code class="mono">{html.escape(str(slots.get("backend") or "auto"))}</code> · 双层攻略数 <span class="mono">{len(playbooks)}</span> · 收码源 <span class="mono">{len(mailboxes)}</span></span>
     </header>
 
     <div class="strip" role="region" aria-label="关键运行与成本读数">
@@ -803,8 +886,8 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
         <span class="metric-val mono">{int(slots.get("active_slots") or 0)} / {int(slots.get("max_active_slots") or 2)}</span>
       </div>
       <div class="metric">
-        <span class="metric-label">冰封待解封槽 (0% CPU)</span>
-        <span class="metric-val mono">{int(slots.get("frozen_rescue_slots") or 0)} / {int(slots.get("max_frozen_rescue_slots") or 8)}</span>
+        <span class="metric-label">冰封/零内存待解封槽</span>
+        <span class="metric-val mono">{int(slots.get("frozen_rescue_slots") or 0)} / {int(slots.get("max_frozen_rescue_slots") or 8)}{f" (休眠 {hib_slots})" if hib_slots else ""}</span>
       </div>
       <div class="metric">
         <span class="metric-label">休眠保权身份 (0 MB RAM)</span>
@@ -823,6 +906,26 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
         <span class="metric-val mono">{float(usage.get("desktop_seconds") or 0.0):.1f} s</span>
       </div>
     </div>
+
+    <section>
+      <h2>批量战役与先遣双层攻略编排（1 号探路固化 · 2..N 号泊松错峰零算力量产）</h2>
+      <div tabindex="0" role="region" aria-labelledby="cap-camps" class="table-wrapper">
+        <table class="camp-tbl">
+          <caption id="cap-camps">客户专属总管战役波次与先遣双层攻略进度</caption>
+          <thead>
+            <tr>
+              <th scope="col">战役编号与名称</th>
+              <th scope="col">阶段</th>
+              <th scope="col">目标站与视口桶</th>
+              <th scope="col">双层攻略状态</th>
+              <th scope="col" class="num">错峰间隔</th>
+              <th scope="col" class="num">工位完成度</th>
+            </tr>
+          </thead>
+          <tbody>{"".join(camp_rows)}</tbody>
+        </table>
+      </div>
+    </section>
 
     <section>
       <h2>队列与运行任务（需要人工解封时右侧直接生成一次性链接）</h2>

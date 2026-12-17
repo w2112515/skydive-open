@@ -19,7 +19,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .campaign import TenantMemoryStore, on_campaign_task_finished
 from .egress import preflight_egress_gate
+from .mailbox import MailboxVault, poll_verification
+from .notify import notify_rescue_card
 from .orchestrator import history_from_steps, run_task
 from .planner_deepseek import DeepSeekPlanner
 from .playbook import ReflexSurfer, feed_unchanged_fast_check
@@ -76,6 +79,7 @@ class SkyServiceEngine:
         max_active_slots: int = 2,
         max_frozen_rescue_slots: int = 8,
         rescue_ttl_seconds: float = 900.0,
+        rescue_hibernate_seconds: float = 180.0,
         base_url: str = "http://127.0.0.1:8770",
         backend: str | None = None,
         planner_factory: Callable[[], Any] | None = None,
@@ -85,6 +89,9 @@ class SkyServiceEngine:
     ):
         self.store = store
         self.profile_store = profile_store
+        self.mailbox_vault = MailboxVault(profile_store.root)
+        self.memory_store = TenantMemoryStore(profile_store.root)
+        self.rescue_hibernate_seconds = max(5.0, float(rescue_hibernate_seconds))
         self.slot_manager = DualTierSlotManager(
             profile_store,
             max_active_slots=max_active_slots,
@@ -121,6 +128,12 @@ class SkyServiceEngine:
         if self._disp_thread is not None:
             self._disp_thread.join(timeout=3.0)
             self._disp_thread = None
+        with self._inflight_lock:
+            workers = list(self._inflight_threads)
+        deadline = time.time() + 3.0
+        for w in workers:
+            rem = max(0.05, deadline - time.time())
+            w.join(timeout=rem)
         self.slot_manager.shutdown()
 
     def _dispatch_loop(self) -> None:
@@ -132,6 +145,7 @@ class SkyServiceEngine:
                 try:
                     self.store.trigger_due_missions(now)
                     self.rescue.sweep_expired()
+                    self.slot_manager.hibernate_idle_rescues(idle_seconds=self.rescue_hibernate_seconds)
                     self.store.requeue_stale(300.0)
                 except Exception:  # noqa: BLE001
                     pass
@@ -278,31 +292,77 @@ class SkyServiceEngine:
                     jev = None
 
             def _on_rescue(info: dict[str, Any]) -> bool:
-                # Freeze slot (0% CPU) -> release active slot for other queued tasks -> issue 1-time link!
+                # Freeze slot (0% CPU; auto-hibernates to 0 MB RAM after 180s) -> release active slot -> push IM card!
+                reason_str = str(info.get("reason") or "human_verification_required")
                 r_meta = self.rescue.create_rescue(
                     task_id=tid,
                     tenant_id=tenant_id,
                     profile_name=prof_name,
-                    reason=str(info.get("reason") or "human_verification_required"),
+                    reason=reason_str,
                     lease=lease,
                     slot_manager=self.slot_manager,
                 )
                 self.store.set_task_status(
                     tid,
                     "waiting_rescue",
-                    report=json.dumps({"rescue_url": r_meta["rescue_url"], "reason": info.get("reason")}, ensure_ascii=False),
+                    report=json.dumps({"rescue_url": r_meta["rescue_url"], "reason": reason_str}, ensure_ascii=False),
                 )
+                self.store.update_roster_stage(tenant_id, prof_name, "needs_rescue")
                 self.store.raise_attention(tid, "waiting_rescue", r_meta["rescue_url"])
+                notify_rescue_card(
+                    task_id=tid,
+                    tenant_id=tenant_id,
+                    profile=prof_name,
+                    reason=reason_str,
+                    rescue_url=r_meta["rescue_url"],
+                    ttl_seconds=int(self.rescue.default_ttl_seconds),
+                    webhook=self.memory_store.get_webhook_url(tenant_id),
+                )
                 outcome = self.rescue.wait_for_human(r_meta["token"])
                 if outcome == "resumed":
                     self.store.set_task_status(tid, "running")
+                    self.store.update_roster_stage(tenant_id, prof_name, "initializing")
                     return True
                 if outcome == "cancelled":
                     rescue_state["cancelled"] = True
                 return False
 
+            task_params: dict[str, Any] | None = None
+            if task.get("params_json"):
+                try:
+                    parsed_p = json.loads(task["params_json"])
+                    if isinstance(parsed_p, dict):
+                        task_params = parsed_p
+                except ValueError:
+                    task_params = None
+            intent_override = str(task.get("intent_key") or "").strip() or None
+
+            mailbox_fetcher = None
+            if profile.mailbox_ref:
+                m_ref = str(profile.mailbox_ref)
+
+                def _fetch_otp(req: dict[str, Any]) -> dict[str, Any]:
+                    p_map = req.get("params") or task_params or {}
+                    rcpt = str(p_map.get("email") or p_map.get("recipient") or "")
+                    return poll_verification(
+                        self.mailbox_vault,
+                        tenant_id,
+                        m_ref,
+                        allowed_site=str(task.get("site") or ""),
+                        sender_hint=str(req.get("sender_hint") or ""),
+                        recipient_hint=rcpt,
+                        since_ts=t_start,
+                        timeout=float(os.environ.get("SKY_OTP_POLL_TIMEOUT", "10.0")),
+                        poll_interval=float(os.environ.get("SKY_OTP_POLL_INTERVAL", "0.35")),
+                    )
+
+                mailbox_fetcher = _fetch_otp
+
             history_ref: list[dict] = list(init_hist)
             allowed_urls = [profile.start_url] if profile.start_url else []
+            hydrated_tenant_ctx = self.memory_store.format_planner_context(
+                tenant_id, site=str(task.get("site") or "")
+            )
             history, status = run_task(
                 lease.desk,
                 planner,
@@ -318,7 +378,12 @@ class SkyServiceEngine:
                 allowed_urls=allowed_urls,
                 result_schema=result_schema,
                 result_out=result_out,
+                task_params=task_params,
+                intent_override=intent_override,
+                tenant_context=hydrated_tenant_ctx,
+                mailbox_fetcher=mailbox_fetcher,
                 on_rescue_needed=_on_rescue,
+                should_stop=self._stop.is_set,
                 initial_history=history_ref,
                 privacy=profile.privacy_mode,
                 verify=(planner_mode != "scripted"),
@@ -365,15 +430,18 @@ class SkyServiceEngine:
                 "steps": len(history),
                 "reflex_steps": reflex_steps,
                 "playbook_hit": bool(result_out.get("playbook_hit")),
+                "playbook_reentry": bool(result_out.get("playbook_reentry")),
                 "desktop_seconds": elapsed,
                 "usage": p_usage,
             }, ensure_ascii=False)
             self.store.finish(tid, final_status, report, assignment_id=aid, result=result_out.get("result"))
+            on_campaign_task_finished(self.store, self.memory_store, tid, final_status)
         except SlotBusyError as exc:
             # Put back to queue cleanly if same profile was momentarily finishing previous pulse
             self.store.set_task_status(tid, "queued", report=str(exc))
         except Exception as exc:  # noqa: BLE001
             self.store.finish(tid, "failed", f"{type(exc).__name__}: {exc}", assignment_id=aid)
+            on_campaign_task_finished(self.store, self.memory_store, tid, "failed")
         finally:
             hb_stop.set()
             if lease is not None:

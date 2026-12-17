@@ -7,6 +7,7 @@ active compute quota so queued healthy accounts keep running without stalling!
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import shutil
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .desktop import _FORBIDDEN_BROWSER_FLAGS, Desktop, clean_singleton_locks
+from .desktop import _FORBIDDEN_BROWSER_FLAGS, Desktop, clean_singleton_locks, configure_camoufox_profile_dir
 from .profiles import VOLATILE_CACHE_DIRS, Profile, ProfileStore
 from .proxy import LocalProxyBridge
 
@@ -39,7 +40,7 @@ class DesktopSlotLease:
     backend: str  # "docker" | "process" | "mock"
     width: int = 1366
     height: int = 768
-    state: str = "active"  # "active" | "frozen_rescue" | "live_rescue" | "closed"
+    state: str = "active"  # "active" | "frozen_rescue" | "hibernated_rescue" | "live_rescue" | "closed"
     desk: Any = None
     container_name: str | None = None
     display_num: int | None = None
@@ -49,6 +50,8 @@ class DesktopSlotLease:
     warm_claimed: bool = False
     proxy_bridge: LocalProxyBridge | None = None
     socket_root: Path | None = None
+    hibernated_profile: Profile | None = None
+    hibernated_url: str | None = None
     created_at: float = field(default_factory=time.time)
     frozen_at: float | None = None
 
@@ -74,6 +77,7 @@ class DualTierSlotManager:
         warm_pool_size: int | None = None,
         backend: str | None = None,
         docker_image: str = "skydive-slot:latest",
+        camoufox_docker_image: str | None = None,
         runtime_dir: str | Path | None = None,
         host_x11_dir: str | Path = "/tmp/.X11-unix",
     ):
@@ -83,6 +87,11 @@ class DualTierSlotManager:
         self.max_rescue_per_tenant = max(1, int(max_rescue_per_tenant))
         self.backend = (backend or os.environ.get("SKY_EXECUTOR") or self._auto_backend()).lower()
         self.docker_image = docker_image
+        self.camoufox_docker_image = (
+            camoufox_docker_image
+            or os.environ.get("SKY_CAMOUFOX_DOCKER_IMAGE")
+            or ("skydive-slot:camoufox" if docker_image == "skydive-slot:latest" else docker_image)
+        )
         self.runtime_dir = Path(runtime_dir or (profile_store.root / ".runtime_slots"))
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.host_x11_dir = Path(host_x11_dir)
@@ -112,11 +121,13 @@ class DualTierSlotManager:
 
     def snapshot_stats(self, *, tenant_id: str | None = None, include_profiles: bool = False) -> dict[str, Any]:
         with self._lock:
+            hib_cnt = sum(1 for s in self._frozen.values() if s.state == "hibernated_rescue")
             stats: dict[str, Any] = {
                 "backend": self.backend,
                 "active_slots": len(self._active),
                 "max_active_slots": self.max_active_slots,
                 "frozen_rescue_slots": len(self._frozen),
+                "hibernated_rescue_slots": hib_cnt,
                 "max_frozen_rescue_slots": self.max_frozen_rescue_slots,
                 "warm_standby_slots": len(self._warm_standby),
                 "resuming_waiters": self._resuming_waiters,
@@ -211,7 +222,7 @@ class DualTierSlotManager:
     def freeze_for_rescue(self, lease: DesktopSlotLease) -> None:
         """Freeze container/process (0% CPU) and move out of `active_slots` so queued tasks proceed immediately!"""
         with self._cond:
-            if lease.state == "frozen_rescue":
+            if lease.state in ("frozen_rescue", "hibernated_rescue"):
                 return
             tenant_frozen = sum(1 for s in self._frozen.values() if s.tenant_id == lease.tenant_id)
             if len(self._frozen) >= self.max_frozen_rescue_slots or tenant_frozen >= self.max_rescue_per_tenant:
@@ -225,41 +236,123 @@ class DualTierSlotManager:
             # Wake queued healthy accounts waiting in `acquire()`!
             self._cond.notify_all()
 
-    def thaw_for_live_rescue(self, lease: DesktopSlotLease) -> None:
-        """Unfreeze `<5ms` when human clicks 'Activate Rescue Stream' in `/rescue/<token>`."""
+    def hibernate_idle_rescues(self, *, idle_seconds: float = 180.0) -> int:
+        """Flush Cookies to disk and destroy containers frozen >= `idle_seconds` (reclaiming 100% physical RAM!)."""
+        now = time.time()
+        targets: list[DesktopSlotLease] = []
         with self._cond:
+            for lease in self._frozen.values():
+                if (
+                    lease.state == "frozen_rescue"
+                    and lease.frozen_at is not None
+                    and (now - lease.frozen_at) >= idle_seconds
+                ):
+                    lease.state = "hibernating"
+                    targets.append(lease)
+
+        hibernated = 0
+        for lease in targets:
+            try:
+                self._resume_compute(lease)
+                self._teardown_sandbox(lease)
+                self.profile_store.prune_volatile_caches(lease.profile_name, tenant_id=lease.tenant_id)
+            finally:
+                with self._cond:
+                    if lease.state == "hibernating" and lease.slot_id in self._frozen:
+                        lease.state = "hibernated_rescue"
+                        hibernated += 1
+                    self._cond.notify_all()
+        return hibernated
+
+    def thaw_for_live_rescue(self, lease: DesktopSlotLease) -> None:
+        """Unfreeze `<5ms` (or hot-remount hibernated profile `<1.2s`) when human activates `/rescue/<token>`."""
+        need_reboot = False
+        with self._cond:
+            while lease.state in ("hibernating", "thawing"):
+                self._cond.wait(0.2)
             if lease.state == "closed":
                 raise RuntimeError("Slot has already been closed")
-            self._resume_compute(lease)
-            lease.state = "live_rescue"
+            if lease.state == "live_rescue" and lease.desk is not None:
+                return
+            if lease.state == "hibernated_rescue" or lease.desk is None:
+                need_reboot = True
+                lease.state = "thawing"
+            else:
+                self._resume_compute(lease)
+                lease.state = "live_rescue"
+                self._cond.notify_all()
+                return
+
+        if need_reboot:
+            try:
+                prof = lease.hibernated_profile or self.profile_store.load(lease.profile_name, tenant_id=lease.tenant_id)
+                self._boot_sandbox(lease, prof, url=lease.hibernated_url or prof.start_url)
+            except BaseException:
+                with self._cond:
+                    if lease.state == "thawing":
+                        lease.state = "hibernated_rescue"
+                    self._cond.notify_all()
+                raise
+            with self._cond:
+                if lease.state == "closed":
+                    self._cond.notify_all()
+                    self._teardown_sandbox(lease)
+                    raise RuntimeError("Slot closed during thaw")
+                lease.state = "live_rescue"
+                self._cond.notify_all()
 
     def resume_to_active(self, lease: DesktopSlotLease, *, timeout: float = 900.0) -> None:
         """Re-claim an `active_slot` with strict priority over queued tasks after human clicks 'Hand back to AI'."""
         deadline = time.time() + max(0.1, timeout)
+        need_reboot = False
         with self._cond:
+            while lease.state in ("hibernating", "thawing"):
+                rem = deadline - time.time()
+                if rem <= 0:
+                    raise TimeoutError("Timed out waiting for slot transition before resume")
+                self._cond.wait(min(rem, 0.2))
             if lease.slot_id in self._active:
                 self._resume_compute(lease)
                 lease.state = "active"
                 return
             self._resuming_waiters += 1
             try:
-                while len(self._active) >= self.max_active_slots:
+                while len(self._active) >= self.max_active_slots or lease.state in ("hibernating", "thawing"):
                     rem = deadline - time.time()
                     if rem <= 0:
                         raise TimeoutError("Timed out reclaiming active compute slot after rescue")
                     self._cond.wait(min(rem, 0.4))
                 self._frozen.pop(lease.slot_id, None)
-                self._resume_compute(lease)
-                lease.state = "active"
+                if lease.state == "hibernated_rescue" or lease.desk is None:
+                    need_reboot = True
+                    lease.state = "thawing"
+                else:
+                    self._resume_compute(lease)
+                    lease.state = "active"
                 lease.frozen_at = None
                 self._active[lease.slot_id] = lease
             finally:
                 self._resuming_waiters = max(0, self._resuming_waiters - 1)
                 self._cond.notify_all()
+        if need_reboot:
+            try:
+                prof = lease.hibernated_profile or self.profile_store.load(lease.profile_name, tenant_id=lease.tenant_id)
+                self._boot_sandbox(lease, prof, url=lease.hibernated_url or prof.start_url)
+            except BaseException:
+                with self._cond:
+                    self._active.pop(lease.slot_id, None)
+                    lease.state = "closed"
+                    self._cond.notify_all()
+                raise
+            with self._cond:
+                lease.state = "active"
+                self._cond.notify_all()
 
     def release(self, lease: DesktopSlotLease) -> None:
         """Gracefully flush browser cookies, destroy sandbox, prune caches, and wake next queued task."""
         with self._cond:
+            while lease.state in ("hibernating", "thawing"):
+                self._cond.wait(0.2)
             if lease.state == "closed":
                 return
             was_frozen = lease.state == "frozen_rescue"
@@ -332,6 +425,8 @@ class DualTierSlotManager:
         xsock = x11_dir / f"X{disp_num}"
         cname = f"sky-{warm_id}"
         uid_gid = f"{os.getuid()}:{os.getgid()}"
+        mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "768m")
+        swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "1024m")
         cmd = [
             "docker", "run", "-d", "--rm",
             "--name", cname,
@@ -341,8 +436,8 @@ class DualTierSlotManager:
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
             "--shm-size", "256m",
-            "--memory", "512m",
-            "--memory-swap", "768m",
+            "--memory", mem_limit,
+            "--memory-swap", swap_limit,
             "-e", "HOME=/tmp",
             "-e", f"SKY_WIDTH={width}",
             "-e", f"SKY_HEIGHT={height}",
@@ -364,6 +459,7 @@ class DualTierSlotManager:
             host_link.symlink_to(xsock)
             return {
                 "warm_id": warm_id,
+                "image": self.docker_image,
                 "container_name": cname,
                 "display_num": disp_num,
                 "slot_dir": slot_dir,
@@ -412,8 +508,25 @@ class DualTierSlotManager:
             elif item.is_file():
                 shutil.copy2(item, target)
 
+    def _image_for_profile(self, profile: Profile) -> str:
+        if (profile.browser_engine or "chromium").lower() == "camoufox":
+            return self.camoufox_docker_image
+        return self.docker_image
+
+    @staticmethod
+    def _camoufox_env_flags(cam_cfg: str | None, os_fp: str | None) -> list[str]:
+        if not cam_cfg:
+            return []
+        flags = ["-e", f"CAMOUFOX_CONFIG={cam_cfg}", "-e", f"SKY_OS_FINGERPRINT={os_fp or 'macos'}"]
+        step = 2048
+        for idx, off in enumerate(range(0, len(cam_cfg), step), 1):
+            flags += ["-e", f"CAMOUFOX_CONFIG_{idx}={cam_cfg[off:off + step]}"]
+        return flags
+
     # -- low-level sandbox boot / freeze / teardown -------------------------
     def _boot_sandbox(self, lease: DesktopSlotLease, profile: Profile, *, url: str | None) -> None:
+        lease.hibernated_profile = profile
+        lease.hibernated_url = url or profile.start_url
         bdir = self.profile_store.browser_data_dir(profile.name, tenant_id=profile.tenant_id).resolve()
         mdir = self.profile_store.media_dir(profile.name, tenant_id=profile.tenant_id).resolve()
         clean_singleton_locks(bdir)
@@ -423,11 +536,16 @@ class DualTierSlotManager:
             return
 
         if lease.backend == "docker":
-            # Fast path 1: claim a pre-warmed standby container if resolution matches!
+            target_image = self._image_for_profile(profile)
+            # Fast path 1: claim a pre-warmed standby container ONLY if resolution AND engine image match!
             warm_item = None
             with self._lock:
                 for idx, cand in enumerate(self._warm_standby):
-                    if cand["width"] == lease.width and cand["height"] == lease.height:
+                    if (
+                        cand["width"] == lease.width
+                        and cand["height"] == lease.height
+                        and cand.get("image", self.docker_image) == target_image
+                    ):
                         warm_item = self._warm_standby.pop(idx)
                         break
 
@@ -450,10 +568,11 @@ class DualTierSlotManager:
                 staged_mdir = warm_item["ws_dir"] / "media"
                 self._sync_tree(bdir, staged_bdir, exclude_top=VOLATILE_CACHE_DIRS)
                 self._sync_tree(mdir, staged_mdir)
-                self._prepare_camoufox_prefs(staged_bdir, profile, in_container_proxy)
+                cam_cfg = self._prepare_camoufox_prefs(staged_bdir, profile, in_container_proxy)
 
                 browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
                 exec_env = ["-e", f"DISPLAY=:{lease.display_num}", "-e", f"TZ={profile.timezone_id or 'UTC'}"]
+                exec_env += self._camoufox_env_flags(cam_cfg, profile.os_fingerprint)
                 if in_container_proxy:
                     exec_env += [
                         "-e", f"HTTP_PROXY={in_container_proxy}",
@@ -496,7 +615,7 @@ class DualTierSlotManager:
                 lease.proxy_bridge = LocalProxyBridge(profile.proxy, unix_socket_path=proxy_sock).start()
                 in_container_proxy = "http://127.0.0.1:31280"
 
-            self._prepare_camoufox_prefs(bdir, profile, in_container_proxy)
+            cam_cfg = self._prepare_camoufox_prefs(bdir, profile, in_container_proxy)
             cname = f"sky-{lease.slot_id}"
             lease.container_name = cname
             browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
@@ -513,6 +632,7 @@ class DualTierSlotManager:
                 "-e", f"SKY_DISPLAY_NUM={disp_num}",
                 "-e", f"TZ={profile.timezone_id or 'UTC'}",
             ]
+            env_flags += self._camoufox_env_flags(cam_cfg, profile.os_fingerprint)
             if in_container_proxy:
                 env_flags += [
                     "-e", f"HTTP_PROXY={in_container_proxy}",
@@ -522,6 +642,8 @@ class DualTierSlotManager:
                 ]
 
             uid_gid = f"{os.getuid()}:{os.getgid()}"
+            mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "768m")
+            swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "1024m")
             cmd = [
                 "docker", "run", "-d", "--rm",
                 "--name", cname,
@@ -531,15 +653,15 @@ class DualTierSlotManager:
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges",
                 "--shm-size", "256m",
-                "--memory", "512m",
-                "--memory-swap", "768m",
+                "--memory", mem_limit,
+                "--memory-swap", swap_limit,
                 *env_flags,
                 "-v", f"{x11_dir}:/tmp/.X11-unix:rw",
                 "-v", f"{bdir}:/workspace/browser_data:rw",
                 "-v", f"{mdir}:/workspace/media:rw",
                 "-v", f"{proxy_dir}:/run/sky-proxy:ro",
                 *tmpfs_mounts,
-                self.docker_image,
+                target_image,
                 *browser_cmd,
             ]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15.0)
@@ -563,7 +685,7 @@ class DualTierSlotManager:
             lease.desk = desk
             return
 
-        # `process` backend (Linux host with Xvfb, no Docker)
+        # `process` backend (Linux host with Xvfb, no Docker) — includes full Camoufox fingerprint & user.js parity!
         desk = Desktop(
             lease.width, lease.height,
             speed=profile.speed,
@@ -573,6 +695,7 @@ class DualTierSlotManager:
             str(bdir),
             url=url,
             engine=profile.browser_engine,
+            os_fingerprint=profile.os_fingerprint,
             proxy=profile.proxy,
             locale=profile.locale,
             timezone_id=profile.timezone_id,
@@ -583,36 +706,21 @@ class DualTierSlotManager:
         lease.desk = desk
 
     @staticmethod
-    def _prepare_camoufox_prefs(bdir: Path, profile: Profile, proxy_url: str | None) -> None:
+    def _prepare_camoufox_prefs(bdir: Path, profile: Profile, proxy_url: str | None) -> str | None:
+        """Configure Camoufox engine-level OS/WebGL fingerprint (`macos` | `windows`) & proxy inside Linux slot."""
         if (profile.browser_engine or "chromium").lower() != "camoufox":
-            return
-        bdir.mkdir(parents=True, exist_ok=True)
-        user_js = bdir / "user.js"
-        marker = "// skydive-open-managed-proxy"
-        existing_lines: list[str] = []
-        if user_js.exists():
-            existing_lines = [
-                ln for ln in user_js.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if marker not in ln
-            ]
-        if proxy_url:
-            from urllib.parse import urlparse
-            u = urlparse(proxy_url)
-            host = u.hostname or "127.0.0.1"
-            port = int(u.port or 31280)
-            existing_lines.extend([
-                f'user_pref("network.proxy.type", 1); {marker}',
-                f'user_pref("network.proxy.http", "{host}"); {marker}',
-                f'user_pref("network.proxy.http_port", {port}); {marker}',
-                f'user_pref("network.proxy.ssl", "{host}"); {marker}',
-                f'user_pref("network.proxy.ssl_port", {port}); {marker}',
-                f'user_pref("network.proxy.no_proxies_on", ""); {marker}',
-                f'user_pref("media.peerconnection.ice.proxy_only", true); {marker}',
-            ])
-        if existing_lines:
-            user_js.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
-        elif user_js.exists():
-            user_js.unlink(missing_ok=True)
+            return None
+        w, h = profile.window or (1440, 900)
+        cfg_json, _ = configure_camoufox_profile_dir(
+            bdir,
+            width=int(w),
+            height=int(h),
+            os_fingerprint=profile.os_fingerprint,
+            locale=profile.locale,
+            timezone_id=profile.timezone_id,
+            proxy_url=proxy_url,
+        )
+        return cfg_json
 
     @staticmethod
     def _container_browser_cmd(profile: Profile, proxy_url: str | None, url: str | None) -> list[str]:
@@ -745,6 +853,7 @@ class _MockDesktop:
         self._seq = 1
         self._actions: list[dict] = []
         self._titles = ["Sky Synthetic Browser"]
+        self._cursor_shape = "arrow"
         self._img = Image.new("RGB", (width, height), (244, 246, 249))
         d = ImageDraw.Draw(self._img)
         d.rectangle((0, 0, width, 44), fill=(26, 31, 39))
@@ -777,6 +886,9 @@ class _MockDesktop:
     def window_titles(self) -> list[str]:
         return list(self._titles)
 
+    def cursor_shape(self) -> str:
+        return self._cursor_shape
+
     def get_pil_image(self):
         return self._img.copy()
 
@@ -803,6 +915,10 @@ class _MockDesktop:
     def click(self, x: float, y: float, *, button: int = 1, clicks: int = 1):
         from PIL import ImageDraw
         self._actions.append({"op": "click", "x": round(x, 1), "y": round(y, 1), "button": button, "clicks": clicks})
+        if 120 <= x <= self.width - 120 and 180 <= y <= 340:
+            self._cursor_shape = "ibeam"
+        else:
+            self._cursor_shape = "arrow"
         d = ImageDraw.Draw(self._img)
         d.ellipse((x - 5, y - 5, x + 5, y + 5), outline=(37, 99, 235), width=2)
         self._seq += 1

@@ -71,6 +71,8 @@ Allowed actions:
 {"type":"press","key":"<Enter | Tab | Esc | ctrl+l | ctrl+c | ctrl+v ...>","screen_state":"normal"}
 {"type":"scroll","dy":<pixels, positive=down, negative=up>,"screen_state":"normal"}
 {"type":"run_code","code":"<safe short python using desk.click/click_box/move/type_text/press/scroll/wait/wait_change/read_clipboard>"}
+{"type":"await_otp","sender_hint":"<optional sender domain/brand>","auto_type":true,"screen_state":"normal"}
+  - Fetch email OTP / verification link from the host-side read-only mailbox vault and (when `auto_type`:true) type the OTP into the focused input field automatically.
 {"type":"checkpoint","id":<N>,"screen_state":"normal"}
 {"type":"search","query":"<web query>"}
 {"type":"fetch","url":"https://..."}
@@ -79,7 +81,7 @@ Allowed actions:
 
 Rules:
 - Never emit a `wait` action; the local 120ms spindle automatically detects UI settle.
-- If `screen_state` is `"captcha_or_2fa"` (CAPTCHA, slider puzzle, QR login wall, SMS/2FA challenge), do NOT guess or click randomly; emit `{"type":"reset","screen_state":"captcha_or_2fa"}` so a human rescue link can solve it.
+- If `screen_state` is `"captcha_or_2fa"` (CAPTCHA, slider puzzle, QR login wall, SMS/2FA challenge), do NOT guess or click randomly; emit `{"type":"reset","screen_state":"captcha_or_2fa"}` so a human rescue link can solve it. (For email verification code inputs when an email mailbox is bound, focus the code field and use `await_otp` first.)
 - When extracting exact post/item URLs not fully visible in pixels, click Share -> Copy Link (or `ctrl+l` then `ctrl+c`); the runtime appends `[clipboard=...]` to your step log. Never invent URLs!
 - Never log out, delete accounts, or submit payments unless explicitly instructed.
 - When a TASK SHEET is active, focus strictly on the current milestone before advancing.
@@ -117,9 +119,17 @@ def compact_step_line(entry: dict) -> str:
         detail = f" id={act.get('id', '')}"
     elif kind in ("search", "fetch"):
         detail = f" q={str(act.get('query') or act.get('url') or '')[:60]}"
+    elif kind == "await_otp":
+        detail = f" hint={json.dumps(str(act.get('sender_hint') or '')[:40], ensure_ascii=False)}"
 
     out = entry.get("outcome") or {}
     flags = [f"changed={bool(out.get('changed', False))}"]
+    if out.get("otp_filled"):
+        flags.append("otp_filled=True")
+    if out.get("otp_code"):
+        flags.append(f"otp_code={json.dumps(str(out['otp_code'])[:12])}")
+    if out.get("verify_url"):
+        flags.append(f"verify_url={json.dumps(str(out['verify_url'])[:140])}")
     if out.get("clipboard"):
         flags.append(f"clipboard={json.dumps(str(out['clipboard'])[:140], ensure_ascii=False)}")
     if out.get("sheet_status"):
@@ -143,13 +153,14 @@ def build_append_only_blocks(
     current_sheet: dict | None = None,
     hint: str = "",
     result_schema: dict | None = None,
+    tenant_context: str = "",
     tail_instruction: str = "Return the next JSON action only.",
     fold_boundary: int = 40,
 ) -> tuple[str, list[str], str]:
     """Produce byte-stable prefix chunks so step `k` shares 100% of step `k-1`'s leading tokens.
 
     Returns `(anchor_block, step_chunks, dynamic_tail_before_image)`:
-      - `anchor_block`: immutable goal + schema + initial sheet (never changes across steps!)
+      - `anchor_block`: immutable goal + tenant memory + schema + initial sheet (never changes across steps!)
       - `step_chunks`: append-only list of completed step lines (grouped in fixed blocks of 4 steps
         so Anthropic/DeepSeek multi-block prefix cache locks onto every completed 4-step boundary;
         only folds once if history exceeds `fold_boundary=40` steps).
@@ -157,6 +168,8 @@ def build_append_only_blocks(
         the final screenshot block.
     """
     anchor_parts = [f"TASK: {goal}"]
+    if tenant_context and tenant_context.strip():
+        anchor_parts.append("TENANT MEMORY & GUARDRAILS:\n" + tenant_context.strip())
     if result_schema:
         anchor_parts.append("REQUIRED RESULT JSON SCHEMA ON DONE: "
                             + json.dumps(result_schema, ensure_ascii=False, sort_keys=True))
@@ -322,6 +335,7 @@ class DeepSeekPlanner:
         sheet: dict | None = None,
         hint: str = "",
         result_schema: dict | None = None,
+        tenant_context: str = "",
         tail_instruction: str = "Return the next JSON action only.",
         extra_frame: bytes | None = None,
         task_key: str | None = None,
@@ -343,6 +357,7 @@ class DeepSeekPlanner:
             current_sheet=sheet,
             hint=hint,
             result_schema=result_schema,
+            tenant_context=tenant_context,
             tail_instruction=tail_instruction,
         )
 
@@ -465,7 +480,7 @@ class DeepSeekPlanner:
                             "properties": {
                                 "type": {"type": "string", "enum": [
                                     "click", "type", "press", "scroll", "run_code",
-                                    "checkpoint", "reset", "done", "search", "fetch",
+                                    "await_otp", "checkpoint", "reset", "done", "search", "fetch",
                                 ]},
                                 "target": {"type": "string"},
                                 "approx_box": {"type": "array", "items": {"type": "number"}},
@@ -476,6 +491,8 @@ class DeepSeekPlanner:
                                 "key": {"type": "string"},
                                 "dy": {"type": "number"},
                                 "code": {"type": "string"},
+                                "sender_hint": {"type": "string"},
+                                "auto_type": {"type": "boolean"},
                                 "id": {"type": "integer"},
                                 "query": {"type": "string"},
                                 "url": {"type": "string"},
@@ -528,11 +545,13 @@ class DeepSeekPlanner:
         hint: str = "",
         *,
         result_schema: dict | None = None,
+        tenant_context: str = "",
         extra_frame: bytes | None = None,
     ) -> dict:
         del recent_plans  # Eliminated redundant recent_plans duplication to keep prefix byte-clean
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
+            tenant_context=tenant_context,
             tail_instruction="Return the next JSON action only.",
             extra_frame=extra_frame,
         )
@@ -557,6 +576,7 @@ class DeepSeekPlanner:
         hint: str = "",
         *,
         result_schema: dict | None = None,
+        tenant_context: str = "",
         extra_frame: bytes | None = None,
     ) -> list[dict]:
         del recent_plans
@@ -568,6 +588,7 @@ class DeepSeekPlanner:
         )
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
+            tenant_context=tenant_context,
             tail_instruction=tail, extra_frame=extra_frame,
         )
         if self.use_tools:
@@ -594,12 +615,13 @@ class DeepSeekPlanner:
         hint: str = "",
         *,
         result_schema: dict | None = None,
+        tenant_context: str = "",
     ):
         """Stream actions as NDJSON lines while accurately recording `cache_read_input_tokens`."""
         del recent_plans
         if self.protocol == "openai":
             for act in self.plan_batch(goal, frame, history, n=n, sheet=sheet, hint=hint,
-                                       result_schema=result_schema):
+                                       result_schema=result_schema, tenant_context=tenant_context):
                 yield act
             return
 
@@ -609,6 +631,7 @@ class DeepSeekPlanner:
         )
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
+            tenant_context=tenant_context,
             tail_instruction=tail,
         )
         body: dict[str, Any] = {
@@ -673,11 +696,13 @@ class DeepSeekPlanner:
         done_context: str = "",
         high_effort: bool = True,
         stuck_reason: str = "",
+        tenant_context: str = "",
     ) -> dict | None:
         """Slow-brain strategist: invoked ONLY on genuine stuck/loop streaks (or explicit complex sheet build)."""
         prompt = (
             "You are the high-reasoning strategist rescuing or structuring a pure-vision desktop mission.\n"
             f"FINAL GOAL: {goal}\n"
+            + (f"TENANT MEMORY & GUARDRAILS:\n{tenant_context.strip()}\n" if tenant_context and tenant_context.strip() else "")
             + (f"ALREADY COMPLETED (do NOT repeat): {done_context}\n" if done_context else "")
             + (f"CURRENT STUCK DIAGNOSIS: {stuck_reason}\n" if stuck_reason else "")
             + "Inspect the screen and output 2..5 COARSE verifiable milestones plus a 1-sentence `escape_hint` "

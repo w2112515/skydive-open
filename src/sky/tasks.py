@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import secrets
 import sqlite3
 import threading
@@ -47,6 +48,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   result_schema TEXT,
   result_json TEXT,
   mission_id INTEGER,
+  campaign_id INTEGER,
+  role TEXT NOT NULL DEFAULT 'single',     -- single | canary | follower
+  intent_key TEXT,
+  params_json TEXT,
+  not_before_ts REAL NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -54,6 +60,48 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS site_state (
   site TEXT PRIMARY KEY,
   last_finished REAL
+);
+
+CREATE TABLE IF NOT EXISTS tenant_site_state (
+  tenant_id TEXT NOT NULL,
+  site TEXT NOT NULL,
+  last_started REAL,
+  last_finished REAL,
+  PRIMARY KEY(tenant_id, site)
+);
+
+CREATE TABLE IF NOT EXISTS campaigns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  name TEXT NOT NULL DEFAULT '',
+  site TEXT NOT NULL DEFAULT '',
+  goal_template TEXT NOT NULL,
+  intent_sig TEXT NOT NULL,
+  viewport_bucket TEXT NOT NULL DEFAULT '1366x768',
+  status TEXT NOT NULL DEFAULT 'canary_exploring', -- canary_exploring | wave_running | completed | partial | canary_halted
+  total_targets INTEGER NOT NULL DEFAULT 0,
+  canary_task_id INTEGER,
+  stagger_min_s REAL NOT NULL DEFAULT 45.0,
+  stagger_max_s REAL NOT NULL DEFAULT 110.0,
+  webhook_url TEXT,
+  summary_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_roster (
+  tenant_id TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  site TEXT NOT NULL DEFAULT '',
+  handle TEXT NOT NULL DEFAULT '',
+  mailbox_ref TEXT NOT NULL DEFAULT '',
+  proxy_group TEXT NOT NULL DEFAULT 'direct',
+  os_fingerprint TEXT NOT NULL DEFAULT 'macos',
+  viewport_bucket TEXT NOT NULL DEFAULT '1366x768',
+  stage TEXT NOT NULL DEFAULT 'provisioned',       -- provisioned | initializing | active | paused | needs_rescue
+  notes TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(tenant_id, profile)
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -184,16 +232,19 @@ CREATE TABLE IF NOT EXISTS visual_playbooks (
   tenant_id TEXT NOT NULL DEFAULT 'default',
   site TEXT NOT NULL,
   intent_sig TEXT NOT NULL,
+  viewport_bucket TEXT NOT NULL DEFAULT 'any',
+  semantic_sop TEXT NOT NULL DEFAULT '',
   version INTEGER NOT NULL DEFAULT 1,
   playbook_json TEXT NOT NULL,
   runs INTEGER NOT NULL DEFAULT 0,
   hits INTEGER NOT NULL DEFAULT 0,
   fallbacks INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
-  UNIQUE(tenant_id, site, intent_sig)
+  UNIQUE(tenant_id, site, intent_sig, viewport_bucket)
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status_site ON tasks(status, site, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_campaign ON tasks(campaign_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_profile ON tasks(tenant_id, profile, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, profile, site);
 CREATE INDEX IF NOT EXISTS idx_steps_task_created ON steps(task_id, created_at);
@@ -261,6 +312,11 @@ class TaskStore:
                     ("result_schema", "TEXT"),
                     ("result_json", "TEXT"),
                     ("mission_id", "INTEGER"),
+                    ("campaign_id", "INTEGER"),
+                    ("role", "TEXT NOT NULL DEFAULT 'single'"),
+                    ("intent_key", "TEXT"),
+                    ("params_json", "TEXT"),
+                    ("not_before_ts", "REAL NOT NULL DEFAULT 0"),
                 ]
                 for col_name, col_def in migrations:
                     if col_name not in cols:
@@ -271,28 +327,33 @@ class TaskStore:
                     self.conn.execute("ALTER TABLE events ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
             if "visual_playbooks" in existing_tables:
                 vp_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(visual_playbooks)")}
-                if "tenant_id" not in vp_cols:
+                if "tenant_id" not in vp_cols or "viewport_bucket" not in vp_cols or "semantic_sop" not in vp_cols:
+                    tid_expr = "tenant_id" if "tenant_id" in vp_cols else "'default'"
+                    vb_expr = "viewport_bucket" if "viewport_bucket" in vp_cols else "'any'"
+                    sop_expr = "semantic_sop" if "semantic_sop" in vp_cols else "''"
                     self.conn.executescript(
-                        """
-                        CREATE TABLE visual_playbooks_v2 (
+                        f"""
+                        CREATE TABLE visual_playbooks_v3 (
                           playbook_id TEXT PRIMARY KEY,
                           tenant_id TEXT NOT NULL DEFAULT 'default',
                           site TEXT NOT NULL,
                           intent_sig TEXT NOT NULL,
+                          viewport_bucket TEXT NOT NULL DEFAULT 'any',
+                          semantic_sop TEXT NOT NULL DEFAULT '',
                           version INTEGER NOT NULL DEFAULT 1,
                           playbook_json TEXT NOT NULL,
                           runs INTEGER NOT NULL DEFAULT 0,
                           hits INTEGER NOT NULL DEFAULT 0,
                           fallbacks INTEGER NOT NULL DEFAULT 0,
                           updated_at TEXT NOT NULL,
-                          UNIQUE(tenant_id, site, intent_sig)
+                          UNIQUE(tenant_id, site, intent_sig, viewport_bucket)
                         );
-                        INSERT OR IGNORE INTO visual_playbooks_v2
-                          (playbook_id, tenant_id, site, intent_sig, version, playbook_json, runs, hits, fallbacks, updated_at)
-                          SELECT playbook_id, 'default', site, intent_sig, version, playbook_json, runs, hits, fallbacks, updated_at
+                        INSERT OR IGNORE INTO visual_playbooks_v3
+                          (playbook_id, tenant_id, site, intent_sig, viewport_bucket, semantic_sop, version, playbook_json, runs, hits, fallbacks, updated_at)
+                          SELECT playbook_id, {tid_expr}, site, intent_sig, {vb_expr}, {sop_expr}, version, playbook_json, runs, hits, fallbacks, updated_at
                           FROM visual_playbooks;
                         DROP TABLE visual_playbooks;
-                        ALTER TABLE visual_playbooks_v2 RENAME TO visual_playbooks;
+                        ALTER TABLE visual_playbooks_v3 RENAME TO visual_playbooks;
                         """
                     )
 
@@ -302,7 +363,9 @@ class TaskStore:
     # -- multi-tenant auth --------------------------------------------------
     def create_tenant(self, name: str, *, tenant_id: str | None = None,
                       raw_api_key: str | None = None) -> dict[str, str]:
-        tid = tenant_id or f"t_{secrets.token_hex(4)}"
+        tid = (tenant_id or f"t_{secrets.token_hex(4)}").strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", tid):
+            raise ValueError(f"invalid tenant_id: {tenant_id!r} (expected [A-Za-z0-9_.-], 1..64 chars)")
         key = raw_api_key or f"sk_sky_{secrets.token_urlsafe(24)}"
         kh = hash_api_key(key)
         now = _now()
@@ -335,14 +398,25 @@ class TaskStore:
         tenant_id: str = "default",
         result_schema: dict | None = None,
         mission_id: int | None = None,
+        campaign_id: int | None = None,
+        role: str = "single",
+        status: str = "queued",
+        intent_key: str | None = None,
+        task_params: dict[str, Any] | None = None,
+        not_before_ts: float = 0.0,
     ) -> int:
         now = _now()
         schema_str = json.dumps(result_schema, ensure_ascii=False) if result_schema else None
+        params_str = json.dumps(task_params, ensure_ascii=False) if task_params else None
         with self._lock:
             cur = self.conn.execute(
-                "INSERT INTO tasks(tenant_id, goal, profile, planner, status, site, result_schema, mission_id, created_at, updated_at)"
-                " VALUES (?,?,?,?,'queued',?,?,?,?,?)",
-                (tenant_id, goal, profile, planner, site, schema_str, mission_id, now, now),
+                "INSERT INTO tasks(tenant_id, goal, profile, planner, status, site, result_schema, mission_id, "
+                "campaign_id, role, intent_key, params_json, not_before_ts, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    tenant_id, goal, profile, planner, status, site, schema_str, mission_id,
+                    campaign_id, role, intent_key, params_str, float(not_before_ts or 0.0), now, now,
+                ),
             )
             self.conn.commit()
             tid = int(cur.lastrowid)
@@ -373,23 +447,26 @@ class TaskStore:
                     self.conn.execute("ROLLBACK")
                     return None
 
-                # Pre-fetch currently active/frozen profiles & running site counts in single indexed queries
+                # Pre-fetch currently active/frozen profiles & per-tenant running site counts in single indexed queries
                 busy_profiles = {
                     (r[0], r[1])
                     for r in self.conn.execute(
                         "SELECT tenant_id, profile FROM tasks WHERE status IN ('running', 'waiting_rescue')"
                     ).fetchall()
                 }
-                site_running: dict[str, int] = {}
+                site_running: dict[tuple[str, str], int] = {}
                 if max_per_site is not None:
-                    for s_name, cnt in self.conn.execute(
-                        "SELECT site, COUNT(*) FROM tasks WHERE status='running' AND site!='' GROUP BY site"
+                    for t_name, s_name, cnt in self.conn.execute(
+                        "SELECT tenant_id, site, COUNT(*) FROM tasks WHERE status='running' AND site!='' GROUP BY tenant_id, site"
                     ).fetchall():
-                        site_running[s_name] = int(cnt)
+                        site_running[(t_name or "default", s_name)] = int(cnt)
 
                 row = None
                 now_ts = time.time()
                 for cand in rows:
+                    nb_ts = float(cand["not_before_ts"] or 0.0)
+                    if nb_ts > now_ts:
+                        continue
                     t_id = cand["tenant_id"] or "default"
                     prof = cand["profile"]
                     # Hard per-profile exclusivity: never open two sandboxes on the same profile!
@@ -397,13 +474,21 @@ class TaskStore:
                         continue
                     site = cand["site"] or ""
                     if site:
-                        if max_per_site is not None and site_running.get(site, 0) >= max_per_site:
+                        if max_per_site is not None and site_running.get((t_id, site), 0) >= max_per_site:
                             continue
                         if site_cooldown > 0:
                             st = self.conn.execute(
-                                "SELECT last_finished FROM site_state WHERE site=?", (site,)
+                                "SELECT last_finished FROM tenant_site_state WHERE tenant_id=? AND site=?",
+                                (t_id, site),
                             ).fetchone()
-                            if st is not None and st[0] and now_ts - float(st[0]) < site_cooldown:
+                            last_fin = float(st[0]) if (st is not None and st[0]) else None
+                            if t_id == "default" and last_fin is not None:
+                                leg = self.conn.execute(
+                                    "SELECT last_finished FROM site_state WHERE site=?", (site,)
+                                ).fetchone()
+                                if leg is not None and leg[0] is not None:
+                                    last_fin = min(last_fin, float(leg[0]))
+                            if last_fin is not None and now_ts - last_fin < site_cooldown:
                                 continue
                     if accept is not None and not accept(dict(cand)):
                         continue
@@ -493,12 +578,19 @@ class TaskStore:
                     "UPDATE assignments SET status='ended', ended_at=?, report=? WHERE task_id=? AND status='running'",
                     (now, report, task_id),
                 )
-            row = self.conn.execute("SELECT site FROM tasks WHERE id=?", (task_id,)).fetchone()
+            row = self.conn.execute("SELECT tenant_id, site FROM tasks WHERE id=?", (task_id,)).fetchone()
             if row and row["site"]:
+                fin_ts = time.time()
+                t_id = row["tenant_id"] or "default"
                 self.conn.execute(
                     "INSERT INTO site_state(site, last_finished) VALUES(?, ?)"
                     " ON CONFLICT(site) DO UPDATE SET last_finished=excluded.last_finished",
-                    (row["site"], time.time()),
+                    (row["site"], fin_ts),
+                )
+                self.conn.execute(
+                    "INSERT INTO tenant_site_state(tenant_id, site, last_finished) VALUES(?, ?, ?)"
+                    " ON CONFLICT(tenant_id, site) DO UPDATE SET last_finished=excluded.last_finished",
+                    (t_id, row["site"], fin_ts),
                 )
             self.conn.commit()
         notify_task_state_change()
@@ -640,9 +732,39 @@ class TaskStore:
                     "report='rescue session expired after service restart' WHERE id=? AND status='waiting_rescue'",
                     (now, tid),
                 )
+                self._cascade_canary_halt_locked(tid, now)
             self.conn.commit()
         notify_task_state_change()
         return len(rows)
+
+    def _cascade_canary_halt_locked(self, task_id: int, now_iso: str) -> None:
+        """Cascade expired/orphaned Canary failure to waiting followers so no campaign ever deadlocks."""
+        c_row = self.conn.execute(
+            "SELECT tenant_id, profile, campaign_id, role FROM tasks WHERE id=?", (int(task_id),)
+        ).fetchone()
+        if not c_row:
+            return
+        self.conn.execute(
+            "UPDATE account_roster SET stage='paused', updated_at=? WHERE tenant_id=? AND profile=?",
+            (now_iso, c_row["tenant_id"] or "default", c_row["profile"]),
+        )
+        if c_row["campaign_id"] and c_row["role"] == "canary":
+            cid = int(c_row["campaign_id"])
+            cur = self.conn.execute(
+                "UPDATE tasks SET status='cancelled', report='halted_by_canary_failure', updated_at=? "
+                "WHERE campaign_id=? AND status='awaiting_canary'",
+                (now_iso, cid),
+            )
+            summary = json.dumps({
+                "canary_task_id": int(task_id),
+                "canary_status": "blocked",
+                "halted_followers": int(cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0),
+            }, ensure_ascii=False)
+            self.conn.execute(
+                "UPDATE campaigns SET status='canary_halted', summary_json=?, updated_at=? "
+                "WHERE id=? AND status='canary_exploring'",
+                (summary, now_iso, cid),
+            )
 
     def requeue_stale(self, max_age_seconds: float = 600.0) -> int:
         now_ts = time.time()
@@ -691,6 +813,7 @@ class TaskStore:
                     "WHERE id=? AND status='waiting_rescue'",
                     (now, tid),
                 )
+                self._cascade_canary_halt_locked(tid, now)
             self.conn.commit()
         notify_task_state_change()
         return len(rows) + len(stale_rescues)
@@ -937,22 +1060,27 @@ class TaskStore:
 
     def save_playbook(self, pb: dict[str, Any], *, tenant_id: str | None = None) -> None:
         tid = str(tenant_id or pb.get("tenant_id") or "default")
-        t_suffix = hashlib.sha1(tid.encode("utf-8")).hexdigest()[:8]
+        vb = str(pb.get("viewport_bucket") or "any").strip().lower()
+        sop = str(pb.get("semantic_sop") or "")
+        t_suffix = hashlib.sha1(f"{tid}:{vb}".encode("utf-8")).hexdigest()[:8]
         raw_pb_id = str(pb["playbook_id"])
         scoped_id = raw_pb_id if raw_pb_id.endswith(f"_{t_suffix}") else f"{raw_pb_id}_{t_suffix}"
-        stored_pb = {**pb, "playbook_id": scoped_id, "tenant_id": tid}
+        stored_pb = {**pb, "playbook_id": scoped_id, "tenant_id": tid, "viewport_bucket": vb, "semantic_sop": sop}
         with self._lock:
             self.conn.execute(
-                "INSERT INTO visual_playbooks(playbook_id, tenant_id, site, intent_sig, version, playbook_json, updated_at) "
-                "VALUES (?,?,?,?,?,?,?) "
-                "ON CONFLICT(tenant_id, site, intent_sig) DO UPDATE SET "
-                "playbook_id=excluded.playbook_id, version=excluded.version, "
+                "INSERT INTO visual_playbooks(playbook_id, tenant_id, site, intent_sig, viewport_bucket, semantic_sop, "
+                "version, playbook_json, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(tenant_id, site, intent_sig, viewport_bucket) DO UPDATE SET "
+                "playbook_id=excluded.playbook_id, semantic_sop=excluded.semantic_sop, version=excluded.version, "
                 "playbook_json=excluded.playbook_json, updated_at=excluded.updated_at",
                 (
                     scoped_id,
                     tid,
                     stored_pb["site"],
                     stored_pb["intent_sig"],
+                    vb,
+                    sop,
                     int(stored_pb.get("version", 1)),
                     json.dumps(stored_pb, ensure_ascii=False),
                     _now(),
@@ -960,13 +1088,31 @@ class TaskStore:
             )
             self.conn.commit()
 
-    def get_playbook(self, site: str, intent_sig: str, *, tenant_id: str = "default") -> dict[str, Any] | None:
+    def get_playbook(
+        self,
+        site: str,
+        intent_sig: str,
+        *,
+        tenant_id: str = "default",
+        viewport_bucket: str | None = None,
+    ) -> dict[str, Any] | None:
         norm_site = (site or "generic").strip().lower()
+        vb = (viewport_bucket or "").strip().lower()
         with self._lock:
-            row = self.conn.execute(
-                "SELECT playbook_json FROM visual_playbooks WHERE tenant_id=? AND site=? AND intent_sig=?",
-                (tenant_id, norm_site, intent_sig),
-            ).fetchone()
+            if vb and vb != "any":
+                row = self.conn.execute(
+                    "SELECT playbook_json FROM visual_playbooks "
+                    "WHERE tenant_id=? AND site=? AND intent_sig=? AND viewport_bucket IN (?, 'any') "
+                    "ORDER BY (viewport_bucket = ?) DESC, hits DESC, updated_at DESC LIMIT 1",
+                    (tenant_id, norm_site, intent_sig, vb, vb),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT playbook_json FROM visual_playbooks "
+                    "WHERE tenant_id=? AND site=? AND intent_sig=? "
+                    "ORDER BY (viewport_bucket = 'any') DESC, hits DESC, updated_at DESC LIMIT 1",
+                    (tenant_id, norm_site, intent_sig),
+                ).fetchone()
             if not row:
                 return None
             try:
@@ -993,8 +1139,193 @@ class TaskStore:
     def list_playbooks(self, *, tenant_id: str = "default") -> list[dict]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT playbook_id, tenant_id, site, intent_sig, version, runs, hits, fallbacks, updated_at "
+                "SELECT playbook_id, tenant_id, site, intent_sig, viewport_bucket, semantic_sop, "
+                "version, runs, hits, fallbacks, updated_at "
                 "FROM visual_playbooks WHERE tenant_id=? ORDER BY hits DESC, updated_at DESC",
+                (tenant_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # -- Campaigns & Tenant Account Roster ----------------------------------
+    def create_campaign(
+        self,
+        *,
+        tenant_id: str,
+        name: str,
+        site: str,
+        goal_template: str,
+        intent_sig: str,
+        viewport_bucket: str,
+        status: str,
+        total_targets: int,
+        stagger_min_s: float = 45.0,
+        stagger_max_s: float = 110.0,
+        webhook_url: str | None = None,
+    ) -> int:
+        now = _now()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO campaigns(tenant_id, name, site, goal_template, intent_sig, viewport_bucket, "
+                "status, total_targets, stagger_min_s, stagger_max_s, webhook_url, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    tenant_id, name, site, goal_template, intent_sig, viewport_bucket,
+                    status, int(total_targets), float(stagger_min_s), float(stagger_max_s),
+                    webhook_url, now, now,
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def set_campaign_canary(self, campaign_id: int, canary_task_id: int) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE campaigns SET canary_task_id=?, updated_at=? WHERE id=?",
+                (int(canary_task_id), _now(), int(campaign_id)),
+            )
+            self.conn.commit()
+
+    def get_campaign(self, campaign_id: int, *, tenant_id: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            if tenant_id is not None:
+                row = self.conn.execute(
+                    "SELECT * FROM campaigns WHERE id=? AND tenant_id=?", (int(campaign_id), tenant_id)
+                ).fetchone()
+            else:
+                row = self.conn.execute("SELECT * FROM campaigns WHERE id=?", (int(campaign_id),)).fetchone()
+            if not row:
+                return None
+            return self._attach_campaign_counts(dict(row))
+
+    def _attach_campaign_counts(self, camp: dict[str, Any]) -> dict[str, Any]:
+        cid = int(camp["id"])
+        raw_hook = camp.pop("webhook_url", None)
+        camp["webhook_configured"] = bool(raw_hook)
+        counts: dict[str, int] = {}
+        for st, cnt in self.conn.execute(
+            "SELECT status, COUNT(*) FROM tasks WHERE campaign_id=? GROUP BY status", (cid,)
+        ).fetchall():
+            counts[str(st)] = int(cnt)
+        camp["counts"] = {
+            "done": counts.get("done", 0),
+            "running": counts.get("running", 0),
+            "queued": counts.get("queued", 0),
+            "awaiting_canary": counts.get("awaiting_canary", 0),
+            "waiting_rescue": counts.get("waiting_rescue", 0),
+            "failed": counts.get("failed", 0) + counts.get("blocked", 0) + counts.get("denied", 0),
+            "cancelled": counts.get("cancelled", 0),
+        }
+        pb = self.get_playbook(
+            camp.get("site") or "generic",
+            camp.get("intent_sig") or "",
+            tenant_id=camp.get("tenant_id") or "default",
+            viewport_bucket=camp.get("viewport_bucket") or "any",
+        )
+        camp["playbook_compiled"] = pb is not None
+        camp["playbook_id"] = pb.get("playbook_id") if pb else None
+        return camp
+
+    def list_campaigns(self, *, tenant_id: str = "default", limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM campaigns WHERE tenant_id=? ORDER BY id DESC LIMIT ?",
+                (tenant_id, int(limit)),
+            ).fetchall()
+            return [self._attach_campaign_counts(dict(r)) for r in rows]
+
+    def list_campaign_tasks(self, campaign_id: int, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if tenant_id is not None:
+                rows = self.conn.execute(
+                    "SELECT * FROM tasks WHERE campaign_id=? AND tenant_id=? ORDER BY id ASC",
+                    (int(campaign_id), tenant_id),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM tasks WHERE campaign_id=? ORDER BY id ASC",
+                    (int(campaign_id),),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                if d.get("result_json"):
+                    try:
+                        d["result"] = json.loads(d["result_json"])
+                    except ValueError:
+                        d["result"] = d["result_json"]
+                out.append(d)
+            return out
+
+    def wait_for_campaign(
+        self,
+        campaign_id: int,
+        *,
+        tenant_id: str | None = None,
+        timeout: float = 45.0,
+        wake_on_rescue: bool = True,
+    ) -> dict[str, Any] | None:
+        terminal = {"completed", "partial", "canary_halted"}
+        deadline = time.time() + max(0.0, min(120.0, float(timeout)))
+        while True:
+            c = self.get_campaign(campaign_id, tenant_id=tenant_id)
+            if c is None:
+                return None
+            if c.get("status") in terminal or time.time() >= deadline:
+                return c
+            if wake_on_rescue and (c.get("counts") or {}).get("waiting_rescue", 0) > 0:
+                return c
+            rem = deadline - time.time()
+            with _TASK_EVENTS_COND:
+                _TASK_EVENTS_COND.wait(timeout=min(0.4, max(0.05, rem)))
+
+    def upsert_roster_account(
+        self,
+        *,
+        tenant_id: str,
+        profile: str,
+        site: str = "",
+        handle: str = "",
+        mailbox_ref: str = "",
+        proxy_group: str = "direct",
+        os_fingerprint: str = "macos",
+        viewport_bucket: str = "1366x768",
+        stage: str = "provisioned",
+        notes: str = "",
+    ) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO account_roster(tenant_id, profile, site, handle, mailbox_ref, proxy_group, "
+                "os_fingerprint, viewport_bucket, stage, notes, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(tenant_id, profile) DO UPDATE SET "
+                "site=CASE WHEN excluded.site!='' THEN excluded.site ELSE account_roster.site END, "
+                "handle=CASE WHEN excluded.handle!='' THEN excluded.handle ELSE account_roster.handle END, "
+                "mailbox_ref=CASE WHEN excluded.mailbox_ref!='' THEN excluded.mailbox_ref ELSE account_roster.mailbox_ref END, "
+                "proxy_group=excluded.proxy_group, "
+                "os_fingerprint=excluded.os_fingerprint, "
+                "viewport_bucket=excluded.viewport_bucket, "
+                "stage=excluded.stage, "
+                "notes=CASE WHEN excluded.notes!='' THEN excluded.notes ELSE account_roster.notes END, "
+                "updated_at=excluded.updated_at",
+                (
+                    tenant_id, profile, site, handle, mailbox_ref, proxy_group,
+                    os_fingerprint, viewport_bucket, stage, notes, _now(),
+                ),
+            )
+            self.conn.commit()
+
+    def update_roster_stage(self, tenant_id: str, profile: str, stage: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE account_roster SET stage=?, updated_at=? WHERE tenant_id=? AND profile=?",
+                (stage, _now(), tenant_id, profile),
+            )
+            self.conn.commit()
+
+    def list_roster(self, *, tenant_id: str = "default") -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM account_roster WHERE tenant_id=? ORDER BY profile ASC",
                 (tenant_id,),
             ).fetchall()
             return [dict(r) for r in rows]

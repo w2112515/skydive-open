@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .campaign import plan_and_enqueue_campaign
 from .profiles import Profile, ProfileStore
 from .scheduler import SkyServiceEngine
 from .tasks import TaskStore
@@ -38,6 +39,15 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "profile": {"type": "string", "description": "Profile identifier ([A-Za-z0-9_.-]{1,64})"},
                 "proxy": {"type": "string", "description": "Optional http(s):// or socks5://[user:pass@]host:port"},
                 "browser_engine": {"type": "string", "enum": ["chromium", "camoufox"], "default": "chromium"},
+                "os_fingerprint": {
+                    "type": "string",
+                    "enum": ["macos", "windows", "linux"],
+                    "description": "Engine-level desktop fingerprint spoofed inside Linux container (Camoufox)",
+                },
+                "mailbox_ref": {
+                    "type": "string",
+                    "description": "Optional host-side mailbox key registered via `sky_mailbox_upsert` (0 secrets in container)",
+                },
                 "timezone_id": {"type": "string", "description": "IANA timezone (auto-aligned to proxy exit IP)"},
                 "locale": {"type": "string", "default": "en-US"},
                 "start_url": {"type": "string"},
@@ -73,6 +83,11 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "goal": {"type": "string", "description": "Plain-language goal (include exact parameters in quotes)"},
                 "profile": {"type": "string", "description": "Single profile name"},
                 "profiles": {"type": "array", "items": {"type": "string"}, "description": "Batch matrix of profiles"},
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Optional 1-to-1 heterogeneous campaign targets [{profile, params, mailbox_ref, ...}]",
+                },
                 "site": {"type": "string", "description": "Target domain e.g. x.com, reddit.com, xiaohongshu.com"},
                 "mode": {"type": "string", "enum": ["on_demand", "pulse_24x7"], "default": "on_demand"},
                 "planner": {"type": "string", "enum": ["auto", "scripted"], "default": "auto"},
@@ -103,12 +118,91 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "sky_task_status",
-        "description": "Fetch instant status, Task Sheet milestones, verified result, and `rescue_url` for 1..N tasks.",
+        "description": "Fetch instant status, Task Sheet milestones, verified result, `rescue_url`, or Campaign wave progress.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "integer"},
                 "task_ids": {"type": "array", "items": {"type": "integer"}},
+                "campaign_id": {"type": "integer", "description": "Optional campaign ID to inspect Canary + wave tasks"},
+            },
+        },
+    },
+    {
+        "name": "sky_campaign_dispatch",
+        "description": (
+            "Hydrate the tenant's 0-MB-idle Super-Agent to dispatch a multi-account heterogeneous Campaign (`targets`). "
+            "Automatically enforces Canary #1 exploration -> post-run Dual-Artifact compilation (`SemanticSOP` + "
+            "viewport-bucketed `VisualPlaybook`) -> `Tenant×Site×ASN` Poisson staggered wave execution."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal_template": {
+                    "type": "string",
+                    "description": "Parameterized goal e.g. \"Initialize profile with email '{email}' and handle '{handle}'\"",
+                },
+                "site": {"type": "string", "description": "Target site domain e.g. reddit.com, x.com"},
+                "name": {"type": "string", "description": "Optional human-readable campaign label"},
+                "targets": {
+                    "type": "array",
+                    "description": "List of {profile, params: {...}, proxy?, mailbox_ref?, browser_engine?, os_fingerprint?}",
+                    "items": {"type": "object"},
+                },
+                "planner": {"type": "string", "enum": ["auto", "scripted"], "default": "auto"},
+                "result_schema": {"type": "object"},
+                "stagger_min_s": {"type": "number", "default": 45.0},
+                "stagger_max_s": {"type": "number", "default": 110.0},
+                "viewport": {"type": "array", "items": {"type": "integer"}, "description": "Optional [width, height]"},
+                "wait_seconds": {"type": "number", "default": 0.0, "description": "Optional inline wait (0..50s)"},
+            },
+            "required": ["goal_template", "targets"],
+        },
+    },
+    {
+        "name": "sky_memory_upsert",
+        "description": (
+            "Read or update the tenant Super-Agent's persistent disk memory (0 MB idle RAM): brand `persona_md`, "
+            "`site_lesson`, IM alert `webhook_url`, default stagger pacing, and `account_roster`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["read", "upsert"], "default": "upsert"},
+                "persona_md": {"type": "string"},
+                "site": {"type": "string"},
+                "site_lesson": {"type": "string"},
+                "webhook_url": {"type": "string", "description": "WeCom / Feishu / Telegram / JSON webhook URL"},
+                "default_stagger_min_s": {"type": "number"},
+                "default_stagger_max_s": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "sky_mailbox_upsert",
+        "description": (
+            "Bind or list host-only (`0o600`, 0 secrets in container) read-only email OTP / activation-link "
+            "mailboxes (`imap`, `http_json`, or `local`) for automated `await_otp` verification."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["upsert", "list", "deliver_local"], "default": "upsert"},
+                "mailbox_ref": {"type": "string", "description": "Vault reference ID ([A-Za-z0-9_.-]{1,64})"},
+                "provider": {"type": "string", "enum": ["imap", "http_json", "local"], "default": "imap"},
+                "address": {"type": "string"},
+                "host": {"type": "string"},
+                "port": {"type": "integer", "default": 993},
+                "username": {"type": "string"},
+                "password": {"type": "string"},
+                "folder": {"type": "string", "default": "INBOX"},
+                "url": {"type": "string"},
+                "headers": {"type": "object"},
+                "allowed_domains": {"type": "array", "items": {"type": "string"}},
+                "sender": {"type": "string"},
+                "recipient": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
             },
         },
     },
@@ -147,6 +241,8 @@ class SkyMcpDispatcher:
             "profile": task["profile"],
             "site": task.get("site") or "",
             "status": task["status"],
+            "role": task.get("role") or "single",
+            "campaign_id": task.get("campaign_id"),
             "goal": task["goal"],
             "result": task.get("result"),
             "updated_at": task.get("updated_at"),
@@ -168,7 +264,10 @@ class SkyMcpDispatcher:
         if name == "sky_profile_upsert":
             pname = str(args["profile"])
             prof = self.profile_store.load(pname, tenant_id=tenant_id)
-            for field_k in ("proxy", "browser_engine", "timezone_id", "locale", "start_url", "privacy_mode"):
+            for field_k in (
+                "proxy", "browser_engine", "os_fingerprint", "mailbox_ref",
+                "timezone_id", "locale", "start_url", "privacy_mode",
+            ):
                 if field_k in args and args[field_k] is not None:
                     setattr(prof, field_k, args[field_k])
             self.profile_store.save(prof, tenant_id=tenant_id)
@@ -188,6 +287,12 @@ class SkyMcpDispatcher:
             return {"ok": True, "filename": dest.name, "size_bytes": len(raw), "container_path": f"/workspace/media/{dest.name}"}
 
         if name == "sky_dispatch":
+            if isinstance(args.get("targets"), list) and args["targets"]:
+                return self.call_tool(
+                    "sky_campaign_dispatch",
+                    {**args, "goal_template": args.get("goal_template") or args.get("goal", "")},
+                    tenant_id=tenant_id,
+                )
             goal = str(args["goal"]).strip()
             if not goal:
                 raise ValueError("goal must not be empty")
@@ -263,6 +368,17 @@ class SkyMcpDispatcher:
             return {"ok": True, "task": self.format_task_view(t)}
 
         if name == "sky_task_status":
+            if args.get("campaign_id") is not None:
+                cid = int(args["campaign_id"])
+                camp = self.store.get_campaign(cid, tenant_id=tenant_id)
+                if camp is None:
+                    raise PermissionError(f"Campaign {cid} not found under tenant {tenant_id!r}")
+                ctasks = self.store.list_campaign_tasks(cid, tenant_id=tenant_id)
+                return {
+                    "ok": True,
+                    "campaign": camp,
+                    "tasks": [self.format_task_view(t) for t in ctasks],
+                }
             ids: list[int] = []
             if args.get("task_id") is not None:
                 ids.append(int(args["task_id"]))
@@ -293,9 +409,78 @@ class SkyMcpDispatcher:
                 "tenant_id": tenant_id,
                 "slots": self.engine.slot_manager.snapshot_stats(tenant_id=tenant_id, include_profiles=True),
                 "usage": self.store.summarize_usage(tenant_id),
+                "campaigns": self.store.list_campaigns(tenant_id=tenant_id, limit=10),
                 "missions": self.store.list_missions(tenant_id=tenant_id),
                 "playbooks": self.store.list_playbooks(tenant_id=tenant_id),
+                "roster": self.store.list_roster(tenant_id=tenant_id),
             }
+
+        if name == "sky_campaign_dispatch":
+            res = plan_and_enqueue_campaign(
+                self.store,
+                self.profile_store,
+                self.engine.memory_store,
+                tenant_id=tenant_id,
+                goal_template=str(args.get("goal_template") or ""),
+                targets=list(args.get("targets") or []),
+                site=str(args.get("site") or ""),
+                name=str(args.get("name") or ""),
+                planner=str(args.get("planner") or "auto").lower(),
+                result_schema=args.get("result_schema") if isinstance(args.get("result_schema"), dict) else None,
+                stagger_min_s=args.get("stagger_min_s"),
+                stagger_max_s=args.get("stagger_max_s"),
+                viewport=args.get("viewport") if isinstance(args.get("viewport"), list) else None,
+            )
+            wait_s = max(0.0, min(50.0, float(args.get("wait_seconds", 0.0) or 0.0)))
+            cid = int(res["campaign_id"])
+            if wait_s > 0:
+                c_after = self.store.wait_for_campaign(cid, tenant_id=tenant_id, timeout=wait_s, wake_on_rescue=True)
+                if c_after:
+                    res["campaign"] = c_after
+            ctasks = self.store.list_campaign_tasks(cid, tenant_id=tenant_id)
+            res["tasks"] = [self.format_task_view(t) for t in ctasks]
+            return res
+
+        if name == "sky_memory_upsert":
+            act = str(args.get("action") or "upsert").lower()
+            site = str(args.get("site") or "")
+            if act == "read":
+                ctx = self.engine.memory_store.hydrate_context(tenant_id, site=site)
+            else:
+                ctx = self.engine.memory_store.upsert_memory(
+                    tenant_id,
+                    persona_md=args.get("persona_md"),
+                    site_lesson=args.get("site_lesson"),
+                    site=site,
+                    webhook_url=args.get("webhook_url"),
+                    default_stagger_min_s=args.get("default_stagger_min_s"),
+                    default_stagger_max_s=args.get("default_stagger_max_s"),
+                )
+            return {
+                "ok": True,
+                "memory": ctx,
+                "roster": self.store.list_roster(tenant_id=tenant_id),
+            }
+
+        if name == "sky_mailbox_upsert":
+            act = str(args.get("action") or "upsert").lower()
+            if act == "list":
+                return {"ok": True, "mailboxes": self.engine.mailbox_vault.list_mailboxes(tenant_id)}
+            mref = str(args.get("mailbox_ref") or "").strip()
+            if not mref:
+                raise ValueError("`mailbox_ref` is required")
+            if act == "deliver_local":
+                mid = self.engine.mailbox_vault.deliver_local_email(
+                    tenant_id,
+                    mref,
+                    sender=str(args.get("sender") or "noreply@example.com"),
+                    recipient=str(args.get("recipient") or ""),
+                    subject=str(args.get("subject") or ""),
+                    body=str(args.get("body") or ""),
+                )
+                return {"ok": True, "mailbox_ref": mref, "message_id": mid}
+            saved = self.engine.mailbox_vault.upsert_mailbox(tenant_id, mref, args)
+            return {"ok": True, "mailbox": saved}
 
         raise KeyError(f"Unknown MCP tool: {name!r}")
 
@@ -340,7 +525,7 @@ class SkyMcpDispatcher:
                 "result": {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "skydive-open", "version": "1.0.0"},
+                    "serverInfo": {"name": "skydive-open", "version": "1.1.0"},
                 },
             }
 

@@ -4,7 +4,10 @@ Zero DOM, zero CDP, zero WebDriver. Pure visual pixels + X11 window metadata + X
 """
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import io
+import json
 import math
 import os
 import random
@@ -44,6 +47,65 @@ _FORBIDDEN_BROWSER_FLAGS = (
 _DYNAMIC_KEYCODE = 247
 
 
+class _XFixesCursorImage(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short),
+        ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort),
+        ("height", ctypes.c_ushort),
+        ("xhot", ctypes.c_ushort),
+        ("yhot", ctypes.c_ushort),
+        ("cursor_serial", ctypes.c_ulong),
+        ("pixels", ctypes.POINTER(ctypes.c_ulong)),
+        ("atom", ctypes.c_ulong),
+        ("name", ctypes.c_char_p),
+    ]
+
+
+def normalize_cursor_shape(raw_name: str | bytes | None) -> str:
+    """Map X11 cursor theme names to canonical shapes: `arrow | ibeam | hand | wait`."""
+    if isinstance(raw_name, bytes):
+        s = raw_name.decode("utf-8", "ignore").strip().lower()
+    else:
+        s = str(raw_name or "").strip().lower()
+    if not s:
+        return ""
+    if any(k in s for k in ("xterm", "ibeam", "text", "caret")):
+        return "ibeam"
+    if any(k in s for k in ("hand", "pointer", "pointing", "grab", "link")):
+        return "hand"
+    if any(k in s for k in ("watch", "wait", "busy", "progress")):
+        return "wait"
+    return "arrow"
+
+
+def classify_cursor_bitmap(width: int, height: int, pixels: Any) -> str:
+    """Detect tall-thin I-beam silhouette from raw ARGB `XFixesCursorImage` pixels when cursor theme name is empty."""
+    w, h = int(width), int(height)
+    if not (2 <= w <= 64 and 8 <= h <= 64 and pixels):
+        return "arrow"
+    min_x, max_x, min_y, max_y, opaque = w, -1, h, -1, 0
+    total = w * h
+    for idx in range(total):
+        alpha = (int(pixels[idx]) >> 24) & 0xFF
+        if alpha > 48:
+            opaque += 1
+            px, py = idx % w, idx // w
+            if px < min_x:
+                min_x = px
+            if px > max_x:
+                max_x = px
+            if py < min_y:
+                min_y = py
+            if py > max_y:
+                max_y = py
+    bw = max_x - min_x + 1
+    bh = max_y - min_y + 1
+    if opaque >= 8 and 1 <= bw <= 9 and bh >= 13 and bh >= bw * 2:
+        return "ibeam"
+    return "arrow"
+
+
 def _load_xlib():
     from Xlib import X, XK
     from Xlib import display as xdisplay
@@ -54,7 +116,7 @@ def _load_xlib():
 def find_browser(engine: str = "chromium") -> str:
     eng = (engine or "chromium").lower()
     if eng == "camoufox":
-        for name in ("camoufox", "camoufox-bin", "firefox-camoufox", "firefox"):
+        for name in ("camoufox", "camoufox-browser", "camoufox-bin", "firefox-camoufox", "firefox"):
             p = shutil.which(name)
             if p:
                 return p
@@ -64,6 +126,94 @@ def find_browser(engine: str = "chromium") -> str:
         if p:
             return p
     raise RuntimeError("no Chrome/Chromium binary found")
+
+
+def configure_camoufox_profile_dir(
+    bdir: Path | str,
+    *,
+    width: int = 1440,
+    height: int = 900,
+    os_fingerprint: str | None = "macos",
+    locale: str | None = "en-US",
+    timezone_id: str | None = "America/New_York",
+    proxy_url: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Write Camoufox C++ engine fingerprint JSON + `user.js` proxy/platform prefs and return chunked env vars."""
+    bpath = Path(bdir)
+    bpath.mkdir(parents=True, exist_ok=True)
+    os_fp = (os_fingerprint or "macos").lower()
+    if os_fp == "windows":
+        nav_platform = "Win32"
+        nav_oscpu = "Windows NT 10.0; Win64; x64"
+        webgl_vendor = "Google Inc. (Intel)"
+        webgl_renderer = "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"
+    elif os_fp == "linux":
+        nav_platform = "Linux x86_64"
+        nav_oscpu = "Linux x86_64"
+        webgl_vendor = "Intel"
+        webgl_renderer = "Mesa Intel(R) UHD Graphics (TGL GT2)"
+    else:
+        os_fp = "macos"
+        nav_platform = "MacIntel"
+        nav_oscpu = "Intel Mac OS X 10.15"
+        webgl_vendor = "Apple Inc."
+        webgl_renderer = "Apple M2"
+
+    loc = locale or "en-US"
+    cam_config = {
+        "navigator.platform": nav_platform,
+        "navigator.oscpu": nav_oscpu,
+        "navigator.hardwareConcurrency": 8,
+        "screen.width": int(width),
+        "screen.height": int(height),
+        "screen.availWidth": int(width),
+        "screen.availHeight": max(400, int(height) - 28),
+        "webGl:vendor": webgl_vendor,
+        "webGl:renderer": webgl_renderer,
+        "locale:language": loc.split("-")[0],
+        "locale:region": (loc.split("-")[1] if "-" in loc else "US"),
+        "timezone": timezone_id or "America/New_York",
+    }
+    cfg_json = json.dumps(cam_config, ensure_ascii=False, separators=(",", ":"))
+    (bpath / "camoufox_fingerprint.json").write_text(cfg_json, encoding="utf-8")
+
+    user_js = bpath / "user.js"
+    marker = "// skydive-open-managed-proxy"
+    existing_lines: list[str] = []
+    if user_js.exists():
+        existing_lines = [
+            ln for ln in user_js.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if marker not in ln
+        ]
+    existing_lines.extend([
+        f'user_pref("general.platform.override", "{nav_platform}"); {marker}',
+        f'user_pref("general.oscpu.override", "{nav_oscpu}"); {marker}',
+        f'user_pref("privacy.resistFingerprinting", false); {marker}',
+    ])
+    if proxy_url:
+        from urllib.parse import urlparse
+        u = urlparse(proxy_url)
+        host = u.hostname or "127.0.0.1"
+        port = int(u.port or 31280)
+        existing_lines.extend([
+            f'user_pref("network.proxy.type", 1); {marker}',
+            f'user_pref("network.proxy.http", "{host}"); {marker}',
+            f'user_pref("network.proxy.http_port", {port}); {marker}',
+            f'user_pref("network.proxy.ssl", "{host}"); {marker}',
+            f'user_pref("network.proxy.ssl_port", {port}); {marker}',
+            f'user_pref("network.proxy.no_proxies_on", ""); {marker}',
+            f'user_pref("media.peerconnection.ice.proxy_only", true); {marker}',
+        ])
+    user_js.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+
+    env_map: dict[str, str] = {
+        "CAMOUFOX_CONFIG": cfg_json,
+        "SKY_OS_FINGERPRINT": os_fp,
+    }
+    step = 2048
+    for idx, off in enumerate(range(0, len(cfg_json), step), 1):
+        env_map[f"CAMOUFOX_CONFIG_{idx}"] = cfg_json[off:off + step]
+    return cfg_json, env_map
 
 
 def clean_singleton_locks(user_data_dir: str | Path) -> list[str]:
@@ -290,6 +440,11 @@ class Desktop:
         }
         self._esc2_event: threading.Event | None = None
         self._mem_clipboard: str = ""
+        self._xlib_c: Any = None
+        self._xfixes_c: Any = None
+        self._c_dpy: ctypes.c_void_p | None = None
+        self._xfixes_init_tried: bool = False
+        self.cursor_focus_verify: bool = False
         self.allowed_apps = [a.lower() for a in allowed_apps] if allowed_apps else None
 
     # -- lifecycle ----------------------------------------------------------
@@ -569,18 +724,19 @@ class Desktop:
         self._esc2_event = ev
 
         def run():
-            import select as _sel
+            import selectors as _selectors
             d = xdisplay.Display(self._display_name)
+            sel = _selectors.DefaultSelector()
             try:
                 root = d.screen().root
                 kc = d.keysym_to_keycode(XK.XK_Escape)
                 root.grab_key(kc, X.AnyModifier, True, X.GrabModeAsync, X.GrabModeAsync)
                 d.sync()
+                sel.register(d.fileno(), _selectors.EVENT_READ)
                 ready.set()
                 last = 0.0
                 while not ev.is_set():
-                    r, _, _ = _sel.select([d.fileno()], [], [], 0.5)
-                    if not r:
+                    if not sel.select(timeout=0.5):
                         continue
                     while d.pending_events():
                         e = d.next_event()
@@ -593,6 +749,10 @@ class Desktop:
             except Exception:  # noqa: BLE001
                 pass
             finally:
+                try:
+                    sel.close()
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     d.close()
                 except Exception:  # noqa: BLE001
@@ -663,6 +823,7 @@ class Desktop:
             except Exception:  # noqa: BLE001
                 pass
         self._bridges.clear()
+        self._close_xfixes()
         if self.xd is not None:
             try:
                 self.xd.close()
@@ -709,6 +870,7 @@ class Desktop:
         extra_args: list[str] | None = None,
         binary: str | None = None,
         engine: str = "chromium",
+        os_fingerprint: str | None = None,
         proxy: str | None = None,
         locale: str | None = None,
         timezone_id: str | None = None,
@@ -741,6 +903,16 @@ class Desktop:
             env_extra["XDG_DOWNLOAD_DIR"] = str(download_dir)
 
         if eng == "camoufox":
+            _, cam_env = configure_camoufox_profile_dir(
+                user_data_dir,
+                width=self.width,
+                height=self.height,
+                os_fingerprint=os_fingerprint,
+                locale=locale,
+                timezone_id=timezone_id,
+                proxy_url=proxy_url,
+            )
+            env_extra.update(cam_env)
             args = [
                 exe,
                 "--profile", str(user_data_dir),
@@ -863,6 +1035,71 @@ class Desktop:
             except Exception:  # noqa: BLE001
                 pass
         return out
+
+    # -- X11 hardware cursor shape sensing (0-Token anti-blind-typing) ------
+    def _ensure_xfixes(self) -> bool:
+        if self._c_dpy:
+            return True
+        if self._xfixes_init_tried or not self._display_name:
+            return False
+        self._xfixes_init_tried = True
+        try:
+            x11_name = ctypes.util.find_library("X11") or "libX11.so.6"
+            xf_name = ctypes.util.find_library("Xfixes") or "libXfixes.so.3"
+            xlib = ctypes.CDLL(x11_name)
+            xfixes = ctypes.CDLL(xf_name)
+            xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            xlib.XOpenDisplay.restype = ctypes.c_void_p
+            xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            xlib.XCloseDisplay.restype = ctypes.c_int
+            xlib.XFree.argtypes = [ctypes.c_void_p]
+            xlib.XFree.restype = ctypes.c_int
+            xfixes.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
+            xfixes.XFixesGetCursorImage.restype = ctypes.POINTER(_XFixesCursorImage)
+
+            dpy = xlib.XOpenDisplay(self._display_name.encode("utf-8"))
+            if not dpy:
+                return False
+            self._xlib_c = xlib
+            self._xfixes_c = xfixes
+            self._c_dpy = ctypes.c_void_p(dpy)
+            self.cursor_focus_verify = True
+            return True
+        except Exception:  # noqa: BLE001
+            self._c_dpy = None
+            return False
+
+    def _close_xfixes(self) -> None:
+        if self._c_dpy and self._xlib_c is not None:
+            try:
+                self._xlib_c.XCloseDisplay(self._c_dpy)
+            except Exception:  # noqa: BLE001
+                pass
+        self._c_dpy = None
+
+    def cursor_shape(self) -> str:
+        """Read hardware X11 cursor shape (`arrow | ibeam | hand | wait`) in <0.1ms and 0 Tokens."""
+        with self._x_lock:
+            if not self._ensure_xfixes() or not self._c_dpy:
+                return "arrow"
+            ptr = None
+            try:
+                ptr = self._xfixes_c.XFixesGetCursorImage(self._c_dpy)
+                if not ptr:
+                    return "arrow"
+                ci = ptr.contents
+                named = normalize_cursor_shape(ci.name)
+                if named:
+                    return named
+                return classify_cursor_bitmap(int(ci.width), int(ci.height), ci.pixels)
+            except Exception:  # noqa: BLE001
+                return "arrow"
+            finally:
+                if ptr and self._xlib_c is not None:
+                    try:
+                        self._xlib_c.XFree(ctypes.cast(ptr, ctypes.c_void_p))
+                    except Exception:  # noqa: BLE001
+                        pass
 
     # -- X11 clipboard bidirectional bridge (zero-CDP Chinese input & URL extraction) --
     def write_clipboard(self, text: str) -> bool:

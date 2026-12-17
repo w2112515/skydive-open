@@ -33,6 +33,7 @@ from .playbook import (
     ReflexRunner,
     compile_playbook_from_run,
     extract_intent_and_params,
+    format_viewport_bucket,
 )
 from .tasksheet import advance as sheet_advance
 from .tasksheet import current_checkpoint, new_sheet
@@ -230,6 +231,10 @@ def run_task(
     result_schema: dict | None = None,
     result_out: dict | None = None,
     enable_playbooks: bool = True,
+    task_params: dict[str, Any] | None = None,
+    intent_override: str | None = None,
+    tenant_context: str = "",
+    mailbox_fetcher: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     on_rescue_needed: Callable[[dict], bool] | None = None,
     verify: bool = True,
     done_confidence: float = 0.78,
@@ -277,8 +282,10 @@ def run_task(
     step_images: dict[int, Image.Image] = {}
     clipboard_history: list[str] = []
     known_urls: list[str] = list(allowed_urls or [])
+    fetched_otps: list[str] = []
     if result_out is not None:
         result_out.setdefault("playbook_hit", False)
+        result_out.setdefault("playbook_reentry", False)
         result_out.setdefault("reflex_steps", 0)
         result_out.setdefault("result", None)
 
@@ -300,23 +307,44 @@ def run_task(
                 before_path=before_path, after_path=after_path, latency_ms=latency_ms,
             )
 
-    # ---- Ring 0: VSCR Zero-Token Visual Playbook Reflex Execution ---------
-    pb_id, intent_sig, pb_params = extract_intent_and_params(site, goal)
+    # ---- Ring 0: VSCR Zero-Token Dual-Artifact Playbook Reflex Execution --
+    vp_bucket = format_viewport_bucket((desk.width, desk.height))
+    pb_id, auto_sig, pb_params = extract_intent_and_params(site, goal)
+    intent_sig = (intent_override or auto_sig).strip()
+    if task_params:
+        for k, v in task_params.items():
+            if v is not None:
+                pb_params[str(k)] = str(v)
+
     existing_pb = None
     reflex_extract_only = False
+    playbook_handoff_step: int | None = None
+    did_playbook_reentry = False
+    active_sop = ""
+    runner = ReflexRunner(should_stop=should_stop)
+
     if enable_playbooks and not history and not dry_run and store is not None and hasattr(store, "get_playbook"):
         try:
-            existing_pb = store.get_playbook(site or "generic", intent_sig, tenant_id=tenant_id)
+            existing_pb = store.get_playbook(
+                site or "generic", intent_sig, tenant_id=tenant_id, viewport_bucket=vp_bucket
+            )
         except TypeError:
-            existing_pb = store.get_playbook(site or "generic", intent_sig)
+            try:
+                existing_pb = store.get_playbook(site or "generic", intent_sig, tenant_id=tenant_id)
+            except TypeError:
+                existing_pb = store.get_playbook(site or "generic", intent_sig)
         except Exception:  # noqa: BLE001
             existing_pb = None
 
     if existing_pb is not None:
-        runner = ReflexRunner(should_stop=should_stop)
-        pb_status, pb_hist, pb_meta = runner.run(desk, existing_pb, pb_params)
+        pb_status, pb_hist, pb_meta = runner.run(
+            desk, existing_pb, pb_params, mailbox_fetcher=mailbox_fetcher
+        )
         clipboard_history.extend(pb_meta.get("clipboard_history") or [])
         for entry in pb_hist:
+            v_u = (entry.get("outcome") or {}).get("verify_url")
+            if v_u:
+                known_urls.append(str(v_u))
             history.append(entry)
             record(entry["step"], entry["action"], grounded=entry.get("grounded"), outcome=entry.get("outcome"))
         if result_out is not None:
@@ -336,7 +364,9 @@ def run_task(
         elif pb_status == "stopped":
             return history, "blocked"
         else:
-            # `handoff` -> fall straight through to DeepSeek Fast Brain at current step!
+            # `handoff` -> fall through to DeepSeek Fast Brain armed with `SemanticSOP` + Partial-Step Re-entry!
+            playbook_handoff_step = int(pb_meta.get("handoff_step", len(pb_hist)))
+            active_sop = str(existing_pb.get("semantic_sop") or "")
             if store is not None and hasattr(store, "record_playbook_run"):
                 try:
                     store.record_playbook_run(existing_pb["playbook_id"], hit=False, tenant_id=tenant_id)
@@ -350,11 +380,20 @@ def run_task(
     repeat_streak = 0
     recent_sigs: list[str] = []
     checkpoint_steps_elapsed = 0
-    focus_hint = (
-        "Visual playbook executed all UI navigation steps; inspect the final screen/clipboard and emit done "
-        "with the required result JSON if the goal is complete, or take corrective steps if needed."
-        if reflex_extract_only else ""
-    )
+    if reflex_extract_only:
+        focus_hint = (
+            "Visual playbook executed all UI navigation steps; inspect the final screen/clipboard and emit done "
+            "with the required result JSON if the goal is complete, or take corrective steps if needed."
+        )
+    elif playbook_handoff_step is not None and existing_pb is not None:
+        total_pb = len(existing_pb.get("steps") or [])
+        focus_hint = (
+            f"{active_sop}\n"
+            f"Visual playbook paused before step {playbook_handoff_step + 1}/{total_pb}. "
+            "If an unexpected popup/banner/overlay blocks the target, dismiss ONLY the obstacle in 1 step."
+        ).strip()
+    else:
+        focus_hint = ""
     last_pil: Image.Image | None = None
     last_frame_jpeg: bytes | None = None
     last_approx_roi: tuple[float, float, float, float] | None = None
@@ -369,7 +408,10 @@ def run_task(
         try:
             f0 = desk.get_frame(fmt="jpeg", quality=planner_jpeg_quality, max_width=1024) \
                 if hasattr(desk, "get_frame") else prepare_planner_jpeg(desk.grab(fmt="jpeg"))
-            cps = planner.plan_sheet(goal, f0, high_effort=False)
+            try:
+                cps = planner.plan_sheet(goal, f0, high_effort=False, tenant_context=tenant_context)
+            except TypeError:
+                cps = planner.plan_sheet(goal, f0, high_effort=False)
             if cps and cps.get("checkpoints"):
                 sheet = new_sheet(goal, cps["checkpoints"])
                 if store is not None and task_id is not None and hasattr(store, "set_sheet"):
@@ -412,8 +454,15 @@ def run_task(
         return resumed
 
     start_step = len(history)
-    effective_max_steps = max(max_steps, start_step + 4) if reflex_extract_only else max_steps
-    for step in range(start_step, effective_max_steps):
+    effective_max_steps = (
+        max(max_steps, start_step + 6)
+        if (reflex_extract_only or playbook_handoff_step is not None)
+        else max_steps
+    )
+    planner_iters = 0
+    while len(history) < effective_max_steps and planner_iters < effective_max_steps:
+        step = len(history)
+        planner_iters += 1
         if should_stop is not None and should_stop():
             outcome = {"reason": "operator stop switch", "stopped": True}
             history.append({"step": step, "action": {"type": "stopped"}, "outcome": outcome})
@@ -463,11 +512,19 @@ def run_task(
                 for e in history[-8:] if e.get("action", {}).get("type")
             )
             try:
-                cps = planner.plan_sheet(
-                    goal, frame_jpeg, done_context=done_ctx,
-                    high_effort=(no_change_streak >= 2 or repeat_streak >= 2),
-                    stuck_reason=stuck_why,
-                )
+                try:
+                    cps = planner.plan_sheet(
+                        goal, frame_jpeg, done_context=done_ctx,
+                        high_effort=(no_change_streak >= 2 or repeat_streak >= 2),
+                        stuck_reason=stuck_why,
+                        tenant_context=tenant_context,
+                    )
+                except TypeError:
+                    cps = planner.plan_sheet(
+                        goal, frame_jpeg, done_context=done_ctx,
+                        high_effort=(no_change_streak >= 2 or repeat_streak >= 2),
+                        stuck_reason=stuck_why,
+                    )
                 if cps and cps.get("checkpoints"):
                     sheet = new_sheet(goal, cps["checkpoints"])
                     if store is not None and task_id is not None and hasattr(store, "set_sheet"):
@@ -499,10 +556,18 @@ def run_task(
                     acts_out = planner.plan_batch(
                         goal, planner_input, history, plan_batch,
                         sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                        tenant_context=tenant_context,
                         extra_frame=extra_diff_img,
                     )
                 except TypeError:
-                    acts_out = planner.plan_batch(goal, planner_input, history, plan_batch)
+                    try:
+                        acts_out = planner.plan_batch(
+                            goal, planner_input, history, plan_batch,
+                            sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            extra_frame=extra_diff_img,
+                        )
+                    except TypeError:
+                        acts_out = planner.plan_batch(goal, planner_input, history, plan_batch)
                 except Exception:  # noqa: BLE001
                     acts_out = []
             if not acts_out:
@@ -510,10 +575,18 @@ def run_task(
                     acts_out = [planner.plan(
                         goal, planner_input, history,
                         sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                        tenant_context=tenant_context,
                         extra_frame=extra_diff_img,
                     )]
                 except TypeError:
-                    acts_out = [planner.plan(goal, planner_input, history)]
+                    try:
+                        acts_out = [planner.plan(
+                            goal, planner_input, history,
+                            sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            extra_frame=extra_diff_img,
+                        )]
+                    except TypeError:
+                        acts_out = [planner.plan(goal, planner_input, history)]
             return acts_out
 
         if pending:
@@ -526,8 +599,17 @@ def run_task(
 
                 def _stream_worker(q=stream_q, img=planner_input, hist=list(history), sh=sheet, hi=focus_hint):
                     try:
-                        for a in planner.plan_stream(goal, img, hist, plan_batch, sheet=sh, hint=hi,
-                                                     result_schema=result_schema):
+                        try:
+                            it_s = planner.plan_stream(
+                                goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                result_schema=result_schema, tenant_context=tenant_context,
+                            )
+                        except TypeError:
+                            it_s = planner.plan_stream(
+                                goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                result_schema=result_schema,
+                            )
+                        for a in it_s:
                             q.put(a)
                     except Exception:  # noqa: BLE001
                         pass
@@ -590,7 +672,7 @@ def run_task(
                 return history, "blocked"
 
         # Optional JEV gate when JEV instance is explicitly supplied
-        if verify and jev is not None and kind not in ("search", "fetch", "checkpoint", "reset", "done", "wait"):
+        if verify and jev is not None and kind not in ("search", "fetch", "await_otp", "checkpoint", "reset", "done", "wait"):
             try:
                 st_ans = _screen_state(jev, shrink_png(frame_jpeg, jev_scale))
                 if (st_ans and st_ans.get("choice") not in ("normal", "login_form")
@@ -638,6 +720,52 @@ def run_task(
                     }
             except Exception as exc:  # noqa: BLE001
                 outcome = {"changed": False, "error": f"{type(exc).__name__}: {exc}"}
+            history.append({"step": step, "action": act, "outcome": outcome})
+            record(step, act, outcome=outcome, before_path=before_path)
+            continue
+
+        if kind == "await_otp":
+            t_otp = time.time()
+            if mailbox_fetcher is None:
+                no_change_streak += 1
+                pending.clear()
+                _drain_stream()
+                outcome = {"changed": False, "error": "no_mailbox_bound_to_profile"}
+            else:
+                otp_res = mailbox_fetcher({
+                    "sender_hint": str(act.get("sender_hint") or ""),
+                    "site": site,
+                    "params": pb_params,
+                })
+                if otp_res.get("ok"):
+                    otp_code = otp_res.get("otp_code")
+                    v_url = otp_res.get("verify_url")
+                    auto_t = bool(act.get("auto_type", True))
+                    if v_url:
+                        known_urls.append(str(v_url))
+                    if otp_code:
+                        fetched_otps.append(str(otp_code))
+                        if auto_t and not dry_run:
+                            b_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
+                            desk.type_text(str(otp_code))
+                            if hasattr(desk, "wait_for_change"):
+                                try:
+                                    desk.wait_for_change(timeout=0.8, since=b_seq, fast_focus=True)
+                                except TypeError:
+                                    desk.wait_for_change(timeout=0.8, since=b_seq)
+                    no_change_streak = 0
+                    outcome = {
+                        "changed": True,
+                        "otp_filled": bool(otp_code and auto_t),
+                        "otp_code": (str(otp_code) if (otp_code and not auto_t) else None),
+                        "verify_url": v_url,
+                        "latency_ms": int((time.time() - t_otp) * 1000),
+                    }
+                else:
+                    no_change_streak += 1
+                    pending.clear()
+                    _drain_stream()
+                    outcome = {"changed": False, "error": str(otp_res.get("error") or "otp_timeout")}
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
             continue
@@ -690,8 +818,15 @@ def run_task(
             if ok_done and conf_score >= done_confidence:
                 if result_out is not None:
                     result_out["result"] = proposed_result
-                # Auto-compile / hot-upgrade VSCR VisualPlaybook from verified successful explorer run!
-                if enable_playbooks and store is not None and hasattr(store, "save_playbook"):
+                # Auto-compile Dual Artifacts (SemanticSOP + viewport-bucketed VisualPlaybook) from verified Canary run!
+                should_compile_pb = (
+                    enable_playbooks
+                    and store is not None
+                    and hasattr(store, "save_playbook")
+                    and not did_playbook_reentry
+                    and not reflex_extract_only
+                )
+                if should_compile_pb:
                     try:
                         next_ver = int(existing_pb.get("version", 0)) + 1 if existing_pb else 1
                         pb = compile_playbook_from_run(
@@ -701,6 +836,9 @@ def run_task(
                             step_images=step_images,
                             viewport=(desk.width, desk.height),
                             version=next_ver,
+                            explicit_intent_sig=intent_sig,
+                            explicit_params=pb_params,
+                            dynamic_otps=fetched_otps,
                         )
                         if pb is not None:
                             try:
@@ -779,6 +917,17 @@ def run_task(
                     px, py = desk.click_box(box_01)
                 else:
                     px, py = sample_box_point(box_01, desk.width, desk.height)
+                    desk.click(px, py)
+                if (
+                    fast_focus
+                    and getattr(desk, "cursor_focus_verify", False)
+                    and hasattr(desk, "cursor_shape")
+                    and (base_seq is None or desk.capture_change_seq() == base_seq)
+                    and desk.cursor_shape() not in ("ibeam", "wait", "")
+                ):
+                    cx_px, cy_px = _center(box_01, desk.width, desk.height)
+                    px = max(2.0, min(desk.width - 3.0, cx_px + 6.0))
+                    py = max(2.0, min(desk.height - 3.0, cy_px))
                     desk.click(px, py)
                 grounded = {
                     "target": str(target),
@@ -869,6 +1018,66 @@ def run_task(
             step, act, grounded=grounded, outcome=outcome,
             before_path=before_path, after_path=after_path, latency_ms=latency_ms,
         )
+
+        # ---- Partial-Step Re-entry: once obstacle/popup is dismissed, snap right back to 0-Token VSCR!
+        if (
+            changed
+            and existing_pb is not None
+            and playbook_handoff_step is not None
+            and kind in ("click", "press", "scroll")
+        ):
+            r_idx = runner.find_reentry_step(
+                desk, existing_pb, pb_params, from_step=playbook_handoff_step
+            )
+            if r_idx is not None:
+                pending.clear()
+                _drain_stream()
+                re_status, re_hist, re_meta = runner.run(
+                    desk,
+                    existing_pb,
+                    pb_params,
+                    start_step=r_idx,
+                    step_offset=len(history),
+                    mailbox_fetcher=mailbox_fetcher,
+                )
+                clipboard_history.extend(re_meta.get("clipboard_history") or [])
+                for r_entry in re_hist:
+                    v_u = (r_entry.get("outcome") or {}).get("verify_url")
+                    if v_u:
+                        known_urls.append(str(v_u))
+                    history.append(r_entry)
+                    record(
+                        r_entry["step"],
+                        r_entry["action"],
+                        grounded=r_entry.get("grounded"),
+                        outcome=r_entry.get("outcome"),
+                    )
+                if result_out is not None:
+                    result_out["reflex_steps"] = int(result_out.get("reflex_steps", 0)) + len(re_hist)
+                did_playbook_reentry = True
+                if re_status == "done":
+                    if result_out is not None:
+                        result_out["playbook_hit"] = True
+                        result_out["playbook_reentry"] = True
+                    if not result_schema:
+                        return history, "done"
+                    reflex_extract_only = True
+                    playbook_handoff_step = None
+                    effective_max_steps = max(effective_max_steps, len(history) + 4)
+                    focus_hint = (
+                        "Visual playbook re-entered and completed remaining UI steps; inspect the final "
+                        "screen/clipboard and emit done with the required result JSON."
+                    )
+                    continue
+                if re_status == "stopped":
+                    return history, "blocked"
+                playbook_handoff_step = int(re_meta.get("handoff_step", r_idx + 1))
+                total_pb = len(existing_pb.get("steps") or [])
+                focus_hint = (
+                    f"{active_sop}\n"
+                    f"Visual playbook paused before step {playbook_handoff_step + 1}/{total_pb}. "
+                    "Dismiss any remaining obstacle or advance toward the goal."
+                ).strip()
 
         if no_change_streak >= max(4, no_change_limit + 1):
             return history, "blocked"

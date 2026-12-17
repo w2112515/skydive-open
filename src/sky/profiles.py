@@ -49,6 +49,12 @@ def pick_realistic_resolution(seed_key: str) -> tuple[int, int]:
     return REALISTIC_RESOLUTIONS[h % len(REALISTIC_RESOLUTIONS)]
 
 
+def pick_realistic_os_fingerprint(seed_key: str) -> str:
+    """Deterministically assign `macos` or `windows` desktop browser fingerprint inside Linux containers."""
+    h = int(hashlib.sha1((seed_key + ":os").encode("utf-8")).hexdigest()[:8], 16)
+    return "macos" if (h % 2 == 0) else "windows"
+
+
 @dataclass
 class Profile:
     name: str
@@ -59,6 +65,8 @@ class Profile:
     window: tuple[int, int] | None = None
     proxy: str | None = None  # e.g. "http://user:pass@host:port" or "socks5://user:pass@host:port"
     browser_engine: str = "chromium"  # "chromium" | "camoufox"
+    os_fingerprint: str | None = None  # "macos" | "windows" | "linux"
+    mailbox_ref: str | None = None     # Optional reference key in host-side tenant mailbox vault (0 secrets here!)
     strict_egress: bool = True
     user_agent: str | None = None
     headless: bool = False
@@ -70,7 +78,8 @@ class Profile:
     mode: str = "assist"  # assist | guide | review
 
     def __post_init__(self) -> None:
-        res = pick_realistic_resolution(f"{self.tenant_id}:{self.name}")
+        seed = f"{self.tenant_id}:{self.name}"
+        res = pick_realistic_resolution(seed)
         if not self.window:
             self.window = res
         if not self.viewport:
@@ -78,6 +87,12 @@ class Profile:
         self.browser_engine = (self.browser_engine or "chromium").lower()
         if self.browser_engine not in ("chromium", "camoufox"):
             raise ValueError(f"unsupported browser_engine: {self.browser_engine!r}")
+        if not self.os_fingerprint:
+            self.os_fingerprint = pick_realistic_os_fingerprint(seed)
+        else:
+            self.os_fingerprint = self.os_fingerprint.lower()
+        if self.os_fingerprint not in ("macos", "windows", "linux"):
+            raise ValueError(f"unsupported os_fingerprint: {self.os_fingerprint!r}")
 
     def validate(self) -> None:
         if not _NAME_RE.match(self.name):
