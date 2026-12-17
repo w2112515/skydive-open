@@ -120,8 +120,8 @@
 | # | 被推翻的原假设 | 硬核反证与二阶/三阶连锁灾难 | 终局工程解药（已固化为架构硬约束） |
 | :--- | :--- | :--- | :--- |
 | **1** | 10 个账号可共用同一份租户 `persona.md` / `SOUL.md` | 即使过 3-gram 去重，句长方差、破折号频率、转折词在 `LUAR` 文体归因模型下余弦 `>0.92`，15 条帖内即被聚类判定水军矩阵。 | 租户层只存客观事实 `BRAND.md`（零语气词）；每号建档准随机固化正交 `voice_card.json` + **同域名跨号单日提及上限**。 |
-| **2** | 按 `proxy_group` 分组错峰（现行 `campaign.py:82`）能防齐射 | **现行代码实锤漏洞**：当客户给 10 个号配 10 个不同 `/24` 代理时，每个组都走首分支，导致 10 个号在 **`0~8 秒`** 内向同站同步齐射！ | 升级为**双层 Cox 错峰**：`tenant_site_cursor`（同站全局强制间隔 `3~15 分钟`）+ `asn_group_cursor`（同 `4:1` 代理 IP / 同 `/24` 子网强制 `2.5×` 间隔）。 |
-| **3** | `--network=none` 容器已能防住网页攻击跨号扩散 | **现行代码实锤漏洞**：`scheduler.py:842` 把网页提取结果写进 `cursor_summary` 并在下次拼回 `TASK:`，且 `orchestrator.py:1312` 允许宿主机 `fetch`；若再进共享 `AutoDream`，1 条毒帖即可跨认知面劫持全军团！ | **Biba 污点防火墙**：网页提取物强制标 `EXTERNAL_UNTRUSTED`，砍除 `cursor_summary` 自由文本回注，容器任务禁宿主机 `fetch`，`LocalProxyBridge` 拦截陌生外域高熵 URL。 |
+| **2** | 按 `proxy_group` 分组错峰（现行 `campaign.py:36,82`）能防齐射且能正确识别多静态 IP | **现行代码双重实锤漏洞**：① 当客户配 10 个不同网关代理时，每个组都走首分支在 **`0~8 秒`** 内向同站同步齐射；② 反过来当客户从同一住宅代理商购入 5 条独立静态 IP（同域名 `gate.provider.com` 靠不同端口或 `session` 区分）时，`proxy_asn_group()` 只截域名末两段误合并成 1 条 IP 强制全串行！ | **精确出口分桶 + 双层 Cox 错峰**：按 `assigned_proxy_id / egress_ip / (host, port, session_tag)` 精确分桶；调度叠加 `tenant_site_cursor`（同站全局 `3~15 分钟`）+ `proxy_ip_cursor`（同 `4:1` 代理 IP / 同 `/24` 子网 `2.5×` 间隔，同站单 IP 并发锁 `1`）。 |
+| **3** | `--network=none` 容器 + 仅删 `cursor_summary`/`fetch` 已能防住网页攻击跨号扩散 | **现行代码 4 处连环漏洞**：① `scheduler.py:842` 把网页提取结果写进 `cursor_summary` 拼回 `TASK:`；② `scheduler.py:122` + `tasks.py:374` 在无 URL 时把网页 OCR 帖子标题 `text:<site>:<120字原文>` 注入 `t=0` `ACCOUNT EPISODIC MEMORY`；③ `orchestrator.py:1312` 允许宿主机 `search` 与 `fetch` 借住宅代理发裸 Python 请求（既外带数据又暴露 Python OpenSSL vs `Camoufox` `JA4` 指纹分裂）；④ `campaign.py:565` 把 `canary_halted` 告警废话写进 `site_lessons.jsonl` 冲毁前缀缓存。 | **全闭环 Biba 污点防火墙**：网页提取物强制标 `EXTERNAL_UNTRUSTED`；砍除 `cursor_summary` 回注并将非 URL `target_key` 哈希化脱敏；容器任务**同时禁用宿主机 `search` 与 `fetch`**；`LocalProxyBridge` 强制站点域名白名单并拦截陌生外域高熵 URL；停止 `canary_halted` 写入 `site_lessons.jsonl`。 |
 | **4** | 用 `OpenClaw` 式 `HEARTBEAT.md` 定时唤醒大模型巡航 | 30 分钟间隔超出云端 GPU KV Cache 存活期（5~15m），万号月烧 1440 万次无缓存调用必亏穿（`OpenClaw` v30 已废除 `HEARTBEAT.md`）。 | **0-Token 确定性门禁**：作息时间堆 → 画面哈希/本地 OCR 快筛 → 仅在发现真增量信号或到期战役节点时才唤醒总管大脑。 |
 | **5** | 宿主机 CPU `ffmpeg` 做 `1.5%~3.5%` 微裁切 + `-48dB` 底噪可同平台一稿十投 | ① 平台 **SSCD 视觉向量 + Whisper 语音转写哈希 + 字幕 OCR** 下余弦仍 `>0.97`，且抹元数据微扰视频高度聚类恰是**“黑灰产矩阵团伙”连坐封号铁证**；② CPU 软编吃满 8 核触发 `oom-killer`，卡顿 X11 线程让拟人鼠标弧线退化成机械瞬移！ | **彻底砍掉同平台视频微扰重编码！** 跨平台 `1:M` 仅做 `0.05s` `-map_metadata -1 -c copy` 零重编码洗元数据；**同平台 `1:N` 硬锁 1 原视频限 1 号**（其余号走多创意分镜母本或图文/首评/评论问答角色分工）。 |
 | **6** | 发完帖杀容器，`T+90s` 用宿主机无 Cookie 匿名 HTTP 验活，404 即判 AutoMod 熔断全波次 | ① 视频号无桌面公开 URL；小红书无实时 `xsec_token`+Cookie 100% 返 `302->404/登录墙`（且审核需 2~20m）；抖音无 `__ac_signature` 返滑块页 → **上线即 100% 误杀正常战役**！② 多租户共用观察代理池精准第 90 秒首读会成为平台**反向关联并案封号的蜜罐**！ | **双轨原生验活 + 零跨租户观察池**：① 封闭创作者后台（小红书/抖音/视频号/TikTok）在**作者自身 `作品管理`** 验 `已发布/审核中`（`T+0` 防误存草稿 + `T+24h` 脉搏顺带采真实过审与收藏量）；② 公开论坛（Reddit/linux.do）走**同租户异源代理**三态验活（`403`/登录墙 = `inconclusive` 绝不误熔断，仅真 `[removed]` 墓碑熔断）。 |
@@ -129,7 +129,7 @@
 | **8** | 建 4 张重 CRM 表 + `SQLite FTS5 trigram` 全文索引 | ① `trigram` 至少需 3 字符，**所有中文双字高频词（`"报价"`/`"价格"`/`"货代"`/`"合作"`）100% 无法命中索引**，退化为全表扫描；② `TaskStore` 现为单连接单 `RLock`，30+ 张物理 B-tree 与 FTS 写放大严重阻塞 12 路工作线程。 | **SQLite 读写连接分离**（单写锁 + 线程本地只读 WAL 连接）；**少建 3 张表、不用 `FTS5 trigram`**——直接扩展 `account_roster` 与 `interaction_ledger`，仅增 **1 张带 `custom_fields_json` 的 `leads` 表**（标准索引 + Python 双字/分词精确过滤 `<3ms`）。 |
 | **9** | 新绑账号一刀切关 14 天 `incubating` 禁闭静默刷爱好帖 | **二阶退费死亡谷**：客户首月付钱绑进 2 个三年老号 + 8 个新号，若前 14 天 `0 发帖 0 线索` 只耗代理流量，第 3 天 90% 退款！ | **Day-0 老号主页 OCR 自动识别粉丝/Karma 直通高权快车道** + **Day-0 免发帖先交付高意向线索与回复草稿** + 新号仅锁外链/私信但首日允许纯干货互助回帖涨权重。 |
 | **10** | 把 7 大创作者后台步骤硬编码写死在 `skills.py` 前缀头部 | **三阶提示词腐烂**：平台每月灰度改版，一旦旧 Tab 消失，头部硬编码指令压倒真实像素，模型对着空白盲点 3 次导致先遣熔断，逼迫每月发版改代码。 | 代码只留跨十年不变的物理定律（灰钮禁点、100% 进度门禁）；站点经验外置为条件式 `site_packs/<site>.json`，**先遣连败 2 次自动剥离旧包退回纯视觉裸跑自愈并隔离旧包**。 |
-| **11** | 50~100 号掉 Cookie 靠实时推 15 分钟一次性短链扫码，且免登直连主域名 | ① 首日同批绑 20 个视频号/小红书 → 第 7 天同日过期撞死 `max_rescue_per_tenant=4` 抛 `RescueSlotsExhaustedError`；② `cgroup.freeze` 定格的二维码 60 秒即过期失效；③ 分不清对应哪部物理工作手机；④ 灰产把免登短链转进微信打码群 → 30 天内腾讯红页封杀整站主域名！ | ① 休眠/待重登态**立即释放救急槽配额**；② 退房只读扫描 `Cookies` `expires_utc` 提前 24~36h 错峰续期；③ 日常掉线汇入**按物理手机编号（`device_label`）分组的每日早间集中连扫签到台**（点开始才热刷活二维码）；④ 独立救急域名 + **30 天团队 PIN `HttpOnly` 设备绑定**防打码群外包。 |
+| **11** | 50~100 号掉 Cookie 靠实时推 15 分钟一次性短链扫码、只扫 Chromium `expires_utc`，且免登直连主域名 | ① 首日同批绑 20 个号 → 第 7 天同日过期撞死 `max_rescue_per_tenant=4` 抛 `RescueSlotsExhaustedError`（且若隔夜挂起 `RescueCoordinator` 会占死几十条工作/心跳线程）；② `Camoufox` 用 `cookies.sqlite` (`moz_cookies.expiry` Unix 秒) 而非 Chromium WebKit 微秒，且视频号/抖音服务端常在 3~7 天提前踢掉表面有效期 180 天的本地 Cookie；③ `cgroup.freeze` 定格二维码 60 秒即过期且分不清哪部物理手机；④ 免登短链转进微信打码群 → 30 天内红页封杀整站主域名！ | ① `hibernated_rescue` 释放 `max_rescue_per_tenant=4`，且**隔夜待重登直接落库 `needs_checkin` 退出线程（0 挂起线程过夜）**；② 退房双核兼容扫描 Chromium/Camoufox Cookie 并叠加 **`last_login_verified_at + 平台经验会话寿命`** 提前 24~36h 错峰续期；③ 日常掉线汇入**按物理手机（`device_label`）分组的早间集中连扫台**（点开始热刷活码）；④ 独立救急域名 + **30 天团队 PIN `HttpOnly` 设备绑定**。 |
 
 ---
 
@@ -173,7 +173,7 @@ flowchart TB
 ### 5.1 内置可插拔总管 Harness（`src/sky/commander.py`）
 - **为什么既不裸奔也不绑死任何一家外部 CLI**：
   1. **默认 `native_deepseek`（SaaS 多租户与开箱自用首选）**：纯 Python ~340 行有界 `max_turns=6` OODA 循环，零 Node.js 依赖、空闲 `0 MB` 内存、50 租户并发唤醒总内存 `<100 MB`；复用 `planner_deepseek.py` 连接池、保持单轮工具步内 `thinking` 推理链完整，并将 `SYSTEM + BRAND.md (≤1600字 § 分隔)` 按 24h Epoch 冻结在最前缀，吃满 DeepSeek `0.1×` 缓存价（单次战役排兵成本仅 **\$0.0025~\$0.012**，比 Claude API 省 **20~60 倍**，且 100% 符合商业多租户合规条款）。
-  2. **可选 `acp_stdio`（对接 `DSH` / `Codex`）与 `claude_cli`（对接本机 `Claude Code`）**：仅在 `self_hosted` 单主模式下开放一键切换；子进程运行于 `0o700` 空临时目录并剥离全部内置宿主机 `Bash/Read/Write` 工具，仅通过短期租户令牌回调本机回环 `/mcp` 的 `LegionToolbelt`，彻底根绝网页提示词注入导致宿主机 RCE。
+  2. **可选 `acp_stdio`（对接 `DSH` / `Codex`）与 `claude_cli`（对接本机 `Claude Code`）**：仅在 `self_hosted` 单主模式下开放一键切换；子进程运行于 `0o700` 空临时目录、**强制显式白名单洗净 `env`（彻底剥离宿主机 `DEEPSEEK_API_KEY` 与租户主密钥）**、经运行时 CLI 能力预检剥离全部内置宿主机 `Bash/Read/Write` 工具（如 `--tools ""` / `--strict-mcp-config`），仅通过短期租户令牌回调本机回环 `/mcp` 的 `LegionToolbelt`，彻底根绝网页提示词注入导致宿主机 RCE 或密钥外泄。
   3. **对外标准 MCP / REST**：外部个人助手直连时默认 `approval_mode="auto"`，零双重审批摩擦；合上笔记本后服务端内置 `native_deepseek` 按 `LegionMandate` 每日预算上限继续 7×24 滚动推进长程战役。
 
 ### 5.2 全链路打通与「战役/分镜无限画布」（`CampaignFlowDAG`）
@@ -182,7 +182,8 @@ flowchart TB
   - `anchor_assets[]`：商品实拍图、品牌视觉锚点、固定出镜角色特征卡、合规禁词表（解决跨分镜/跨账号跑偏）；
   - `scout_node`：指定监控平台与关键词/竞品源 + `0~100` 购买意图评分阈值；
   - `creative_nodes[]`：分镜脚本或图文卡片节点——既可接收外部已生成素材，也可直接调用内置**薄多模态路由网关（`MediaGenProvider`：支持火山 `Seedance`、可灵、Nano Banana / `Image` 等官方 API，SaaS 模式扣减租户 `credits_ledger` 算力点，自托管模式支持 BYOK 零差价）**；
-  - `matrix_publish_node`：绑定目标账号池、`4:1` 代理 IP 组、双层错峰策略及 `parent_post_id + delay_s` 首评延时引导策略；
+  - `ab_test_gate_node`（可选极简阈值赛马门禁）：拿 1~2 个探路号先测 A/B 钩子或封面，在 `T+2h~3h` 按 `bookmarks / views` 阈值选出胜出分支（底层复用 `Canary -> awaiting_canary` 状态机，**严格自洽铁律 #5：胜出后严禁同平台将同一原视频直发多号，仅允许跨平台无损放大，或同平台按胜出钩子结构调用 `CreativeGen` 生成差异化图文/新分镜母本及首评问答协同**）；
+  - `matrix_publish_node`：绑定目标账号池、地域分池 `4:1` 代理 IP 组、双层 Cox 错峰策略及 `parent_post_id + delay_s` 首评延时引导策略；
   - `engage_inbox_node`：绑定私信开口与评论应答剧本（上线前通过内置**双 Agent 挑刺沙盒演练 `rehearse_sales_playbook`** 自动模拟 5 类买家问答打分，替代传统 SaaS ¥800/10 个的人工代配剧本），达 `≥85 分` 高意向秒推企微/飞书/SCRM Webhook。
 - **为什么这套画布架构远优于传统重型编辑器**：外部 Agent 只需发一段 JSON 就能编排整条「侦察→生片→百号分发→私信截流」流水线；人类老板打开网页看到的则是左锚点、中分镜审片、右百号云工位实时战况的无限画布，修改任意节点两边实时同步。
 
@@ -196,11 +197,15 @@ flowchart TB
 
 ---
 
-## 6. 供其他评审 Agent 重点交叉审查的开放问题清单
+## 6. 跨会话交叉评审开放问题与拍板定论（2026-12-17 收口）
 
-欢迎其他审阅本仓库的 Agent（DSH / Claude Code / Codex / Gemini）重点就以下 4 个边界问题给出独立对抗意见：
+以下 4 个边界问题已完成跨会话源码交叉评审并经主人（`nate`）于 `2026-12-17` 拍板定案：
 
-1. **`4:1` 代理 IP 复用下的跨平台 vs 同平台编组策略**：当租户拥有 20 个媒体账号与 5 条静态住宅代理 IP 时，最优默认分配器应优先将**不同平台**的 4 个账号（如 1 小红书 + 1 抖音 + 1 Reddit + 1 X）编入同一 IP（实现 4 号并行不撞同站风控），还是同平台 4 号绑同一 IP 靠 `2.5×` 时间错峰串行？
-2. **封闭平台 `作品管理` 巡检频率与算力平衡**：对于小红书/抖音/视频号，`T+0` 发布当场切 `作品管理` 确认进入 `已发布/审核中` 仅需多花 ~3 秒；二次回采真实审核结果与收藏/播放数据放在 `T+4h` 还是统一搭便车在次日 `T+24h` 日常脉搏唤醒最划算？
-3. **`CampaignFlowDAG` JSON 最小完备集**：在 `v1.4` 后端先行固化 `CampaignFlowDAG` Schema（供 `v1.5` 前端无限画布零迁移直接挂载）时，除了 `AnchorAsset / HotspotScout / CreativeGen / SwarmMatrix / EngageInbox` 5 类节点外，是否还需要显式的 `ABTestSplitNode`（赛马节点：先拿 2 个号测 A/B 两版分镜封面，4 小时收藏率胜出者再自动放大到其余 18 个号）？
-4. **Linux 真机实测与 `v1.4` 切片的并行边界**：目前 Issues `#14`–`#22`（`v1.2 + v1.3`）已在 `master@894a36e` 就绪等待 Linux/DSH 真机验收；建议 `v1.4` 切片 1（修补现行代码 3 个已证实漏洞 + SQLite 读写分离 + `leads` 表与 `4:1` 配额账本）先行落地，与 Linux 真机实测同步交汇。
+1. **`4:1` 代理 IP 复用下的跨平台 vs 同平台编组策略**：当租户拥有 20 个媒体账号与 5 条静态住宅代理 IP 时，最优默认分配器应优先跨平台混编还是同平台串行？
+   - **已拍板定论**：采用**「先按 `CN / GLOBAL` 地域池物理隔离 → 同地域池内优先跨平台正交绑 4 个不同平台 → 同平台溢出才走单并发 `15~25m` 错峰 + 异构指纹」**的三级分配器。既吃满跨平台 4 号真并发且零同站连坐，又严防国内平台（小红书/抖音/视频号）与海外平台（Reddit/X/TikTok US）错绑同一出口 IP；底层以 `assigned_proxy_id / egress_ip` 分桶取代仅看网关域名的旧 `proxy_asn_group`。
+2. **封闭平台 `作品管理` 巡检频率与算力平衡**：二次回采真实审核结果与收藏/播放数据放在 `T+4h` 还是统一搭便车在次日 `T+24h` 日常脉搏唤醒最划算？
+   - **已拍板定论**：**分级巡检**——**先遣号 / 赛马探路号走 `T+0`（原地 3s 防草稿）+ `T+2h~3h` 早筛**（第一时间揪出隐形违禁词审核驳回/限流，防止后续大部队踩雷）；**普通跟进大部队走 `T+0` + `T+24h` 日常脉搏零额外冷启搭便车回采**。
+3. **`CampaignFlowDAG` JSON 最小完备集**：是否需要在 `v1.4` 显式纳入赛马节点？
+   - **已拍板定论**：**Schema 在 `v1.4` 一步固化 `ABTestGateNode`（确保 `v1.5` 画布零迁移直接挂载），后端仅做复用 `Canary -> awaiting_canary` 的极简确定性阈值放行**；同时硬锁防风控自洽约束——胜出后只允许**跨平台原片无损放大**或**同平台异构图文/新分镜裂变 + 首评问答承接**，严禁同平台多号直发同一支原视频。
+4. **Linux 真机实测与 `v1.4` 切片的并行边界**：如何与正在等待 Linux/DSH 真机验收的 Issues `#14`–`#22`（`v1.2 + v1.3`）并行而不撞代码？
+   - **已拍板定论**：执行**文件免冲突隔离并行**——架构方先行推进 `tasks.py`、`campaign.py`、`proxy.py`、新增 `commander.py` 与 `site_packs/*.json`；凡触碰容器与图形底座（`slot_executor.py`、`desktop.py`、`Dockerfile*`）的改动，待 Linux 实测方回传 `#14`–`#22` 首轮真机冒烟回执后再合入。
