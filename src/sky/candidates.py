@@ -8,6 +8,7 @@ from io import BytesIO
 import requests
 from PIL import Image
 
+from .grounding import get_tesseract_lang
 from .pixels import prepare_planner_jpeg
 
 try:
@@ -86,7 +87,9 @@ def ocr_lines(image_bytes: bytes, min_conf: float = 35.0, min_len: int = 2) -> l
         return []
     img = Image.open(BytesIO(image_bytes)).convert("RGB")
     try:
-        data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+        data = pytesseract.image_to_data(
+            img, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
+        )
     except Exception:  # noqa: BLE001
         return []
     lines: dict = {}

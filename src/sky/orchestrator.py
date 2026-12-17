@@ -35,6 +35,11 @@ from .playbook import (
     extract_intent_and_params,
     format_viewport_bucket,
 )
+from .skills import (
+    format_site_atlas_block,
+    inspect_post_action_banners,
+    shuffle_commutative_input_pairs,
+)
 from .tasksheet import advance as sheet_advance
 from .tasksheet import current_checkpoint, new_sheet
 
@@ -200,10 +205,35 @@ def _is_text_input_click(act: dict) -> bool:
     return bool(_INPUT_HINT_RE.search(target))
 
 
+_ORCH_SLOT_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _bridge_playbook_params(
+    pb_intent_sig: str,
+    caller_intent_sig: str,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Bridge positional `{p0}` <-> named `{email}` template parameters across Single & Campaign modes."""
+    out = dict(params or {})
+    pb_slots = list(dict.fromkeys(_ORCH_SLOT_RE.findall(pb_intent_sig or "")))
+    caller_slots = list(dict.fromkeys(_ORCH_SLOT_RE.findall(caller_intent_sig or "")))
+    for idx, t_slot in enumerate(pb_slots):
+        if t_slot in out:
+            continue
+        pos_k = f"p{idx}"
+        if pos_k in out:
+            out[t_slot] = out[pos_k]
+        elif idx < len(caller_slots) and caller_slots[idx] in out:
+            out[t_slot] = out[caller_slots[idx]]
+    return out
+
+
 def _action_signature(act: dict) -> str:
     kind = str(act.get("type") or "")
     if kind == "click":
         return f"click:{str(act.get('target') or '').strip().lower()[:60]}"
+    if kind == "call_skill":
+        return f"call_skill:{str(act.get('skill') or '').strip().lower()}:{json.dumps(act.get('anchor_box') or [])}"
     if kind == "type":
         return f"type:{str(act.get('text') or '')[:30]}"
     if kind == "press":
@@ -307,6 +337,20 @@ def run_task(
                 before_path=before_path, after_path=after_path, latency_ms=latency_ms,
             )
 
+    # ---- Hydrate immutable cross-task `SiteAtlas` prefix once per run ----
+    site_skills: list[dict[str, Any]] = []
+    if store is not None and hasattr(store, "list_visual_skills") and site:
+        try:
+            try:
+                site_skills = store.list_visual_skills(site, tenant_id=tenant_id, promoted_only=True)
+            except TypeError:
+                site_skills = store.list_visual_skills(site, tenant_id=tenant_id)
+        except Exception:  # noqa: BLE001
+            site_skills = []
+    site_atlas_str = format_site_atlas_block(site, site_skills) if site else ""
+    sent_replies: list[str] = []
+    all_typed_texts: list[str] = []
+
     # ---- Ring 0: VSCR Zero-Token Dual-Artifact Playbook Reflex Execution --
     vp_bucket = format_viewport_bucket((desk.width, desk.height))
     pb_id, auto_sig, pb_params = extract_intent_and_params(site, goal)
@@ -317,31 +361,65 @@ def run_task(
                 pb_params[str(k)] = str(v)
 
     existing_pb = None
+    active_pb = None
+    run_pb_params = dict(pb_params)
     reflex_extract_only = False
     playbook_handoff_step: int | None = None
     did_playbook_reentry = False
     active_sop = ""
     runner = ReflexRunner(should_stop=should_stop)
 
-    if enable_playbooks and not history and not dry_run and store is not None and hasattr(store, "get_playbook"):
-        try:
-            existing_pb = store.get_playbook(
-                site or "generic", intent_sig, tenant_id=tenant_id, viewport_bucket=vp_bucket
-            )
-        except TypeError:
+    if enable_playbooks and not history and not dry_run and store is not None:
+        if hasattr(store, "find_compatible_playbook"):
             try:
-                existing_pb = store.get_playbook(site or "generic", intent_sig, tenant_id=tenant_id)
+                existing_pb = store.find_compatible_playbook(
+                    site or "generic", intent_sig, tenant_id=tenant_id, viewport_bucket=vp_bucket
+                )
+            except Exception:  # noqa: BLE001
+                existing_pb = None
+        elif hasattr(store, "get_playbook"):
+            try:
+                existing_pb = store.get_playbook(
+                    site or "generic", intent_sig, tenant_id=tenant_id, viewport_bucket=vp_bucket
+                )
             except TypeError:
-                existing_pb = store.get_playbook(site or "generic", intent_sig)
-        except Exception:  # noqa: BLE001
-            existing_pb = None
+                try:
+                    existing_pb = store.get_playbook(site or "generic", intent_sig, tenant_id=tenant_id)
+                except TypeError:
+                    existing_pb = store.get_playbook(site or "generic", intent_sig)
+            except Exception:  # noqa: BLE001
+                existing_pb = None
 
     if existing_pb is not None:
+        run_pb_params = _bridge_playbook_params(
+            str(existing_pb.get("intent_sig") or ""), intent_sig, pb_params
+        )
+        # Shuffle commutative input pairs AT MOST ONCE per task and pin `active_pb` for initial + re-entry runs!
+        active_pb = (
+            {
+                **existing_pb,
+                "steps": shuffle_commutative_input_pairs(
+                    list(existing_pb.get("steps") or []), rng=runner.rng
+                ),
+            }
+            if bool(task_params)
+            else existing_pb
+        )
         pb_status, pb_hist, pb_meta = runner.run(
-            desk, existing_pb, pb_params, mailbox_fetcher=mailbox_fetcher
+            desk,
+            active_pb,
+            run_pb_params,
+            mailbox_fetcher=mailbox_fetcher,
+            shuffle_inputs=False,
+            goal=goal,
         )
         clipboard_history.extend(pb_meta.get("clipboard_history") or [])
+        if pb_meta.get("step_images"):
+            step_images.update(pb_meta["step_images"])
         for entry in pb_hist:
+            e_txt = (entry.get("action") or {}).get("text")
+            if e_txt and len(str(e_txt).strip()) >= 8:
+                all_typed_texts.append(str(e_txt))
             v_u = (entry.get("outcome") or {}).get("verify_url")
             if v_u:
                 known_urls.append(str(v_u))
@@ -361,12 +439,19 @@ def run_task(
                 return history, "done"
             # Structured `result_schema` requested: UI steps ran in 0 Tokens; let Fast Brain extract & verify final JSON!
             reflex_extract_only = True
+        elif pb_status == "cooldown":
+            if result_out is not None:
+                result_out["cooldown_retry_s"] = int(pb_meta.get("retry_after_s") or 180)
+                result_out["cooldown_reason"] = str(pb_meta.get("reason") or "rate_limited")
+            return history, "cooldown"
         elif pb_status == "stopped":
             return history, "blocked"
         else:
             # `handoff` -> fall through to DeepSeek Fast Brain armed with `SemanticSOP` + Partial-Step Re-entry!
             playbook_handoff_step = int(pb_meta.get("handoff_step", len(pb_hist)))
             active_sop = str(existing_pb.get("semantic_sop") or "")
+            existing_pb["runs"] = int(existing_pb.get("runs", 0)) + 1
+            existing_pb["fallbacks"] = int(existing_pb.get("fallbacks", 0)) + 1
             if store is not None and hasattr(store, "record_playbook_run"):
                 try:
                     store.record_playbook_run(existing_pb["playbook_id"], hit=False, tenant_id=tenant_id)
@@ -385,8 +470,8 @@ def run_task(
             "Visual playbook executed all UI navigation steps; inspect the final screen/clipboard and emit done "
             "with the required result JSON if the goal is complete, or take corrective steps if needed."
         )
-    elif playbook_handoff_step is not None and existing_pb is not None:
-        total_pb = len(existing_pb.get("steps") or [])
+    elif playbook_handoff_step is not None and active_pb is not None:
+        total_pb = len(active_pb.get("steps") or [])
         focus_hint = (
             f"{active_sop}\n"
             f"Visual playbook paused before step {playbook_handoff_step + 1}/{total_pb}. "
@@ -557,6 +642,7 @@ def run_task(
                         goal, planner_input, history, plan_batch,
                         sheet=sheet, hint=focus_hint, result_schema=result_schema,
                         tenant_context=tenant_context,
+                        site_atlas=site_atlas_str,
                         extra_frame=extra_diff_img,
                     )
                 except TypeError:
@@ -564,10 +650,18 @@ def run_task(
                         acts_out = planner.plan_batch(
                             goal, planner_input, history, plan_batch,
                             sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            tenant_context=tenant_context,
                             extra_frame=extra_diff_img,
                         )
                     except TypeError:
-                        acts_out = planner.plan_batch(goal, planner_input, history, plan_batch)
+                        try:
+                            acts_out = planner.plan_batch(
+                                goal, planner_input, history, plan_batch,
+                                sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                                extra_frame=extra_diff_img,
+                            )
+                        except TypeError:
+                            acts_out = planner.plan_batch(goal, planner_input, history, plan_batch)
                 except Exception:  # noqa: BLE001
                     acts_out = []
             if not acts_out:
@@ -576,6 +670,7 @@ def run_task(
                         goal, planner_input, history,
                         sheet=sheet, hint=focus_hint, result_schema=result_schema,
                         tenant_context=tenant_context,
+                        site_atlas=site_atlas_str,
                         extra_frame=extra_diff_img,
                     )]
                 except TypeError:
@@ -583,10 +678,18 @@ def run_task(
                         acts_out = [planner.plan(
                             goal, planner_input, history,
                             sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            tenant_context=tenant_context,
                             extra_frame=extra_diff_img,
                         )]
                     except TypeError:
-                        acts_out = [planner.plan(goal, planner_input, history)]
+                        try:
+                            acts_out = [planner.plan(
+                                goal, planner_input, history,
+                                sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                                extra_frame=extra_diff_img,
+                            )]
+                        except TypeError:
+                            acts_out = [planner.plan(goal, planner_input, history)]
             return acts_out
 
         if pending:
@@ -603,12 +706,19 @@ def run_task(
                             it_s = planner.plan_stream(
                                 goal, img, hist, plan_batch, sheet=sh, hint=hi,
                                 result_schema=result_schema, tenant_context=tenant_context,
+                                site_atlas=site_atlas_str,
                             )
                         except TypeError:
-                            it_s = planner.plan_stream(
-                                goal, img, hist, plan_batch, sheet=sh, hint=hi,
-                                result_schema=result_schema,
-                            )
+                            try:
+                                it_s = planner.plan_stream(
+                                    goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                    result_schema=result_schema, tenant_context=tenant_context,
+                                )
+                            except TypeError:
+                                it_s = planner.plan_stream(
+                                    goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                    result_schema=result_schema,
+                                )
                         for a in it_s:
                             q.put(a)
                     except Exception:  # noqa: BLE001
@@ -859,7 +969,32 @@ def run_task(
 
         if kind == "done":
             proposed_result = act.get("result")
-            if verify:
+            banner_info = (
+                inspect_post_action_banners(pil_img, exclude_texts=all_typed_texts)
+                if verify
+                else {"kind": "ok"}
+            )
+            if banner_info.get("kind") == "cooldown":
+                pending.clear()
+                _drain_stream()
+                if result_out is not None:
+                    result_out["cooldown_retry_s"] = int(banner_info.get("retry_after_s") or 180)
+                    result_out["cooldown_reason"] = str(banner_info.get("raw_text") or "rate_limited")
+                outcome = {
+                    "done_check": 0.0,
+                    "done_reason": "cooldown_banner_detected",
+                    "cooldown_retry_s": int(banner_info.get("retry_after_s") or 180),
+                }
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                return history, "cooldown"
+
+            goal_wants_draft = any(w in (goal or "").lower() for w in ("draft", "草稿"))
+            toast_reason = str(banner_info.get("reason") or "")
+            toast_is_draft = any(w in toast_reason.lower() for w in ("draft", "草稿"))
+            if banner_info.get("kind") == "error_toast" and not (goal_wants_draft and toast_is_draft):
+                ok_done, conf_score, done_reason = False, 0.0, f"error_toast_detected:{toast_reason}"
+            elif verify:
                 try:
                     ok_done, conf_score, done_reason = grounder.verify_done(
                         pil_img,
@@ -908,15 +1043,21 @@ def run_task(
             if ok_done and conf_score >= done_confidence:
                 if result_out is not None:
                     result_out["result"] = proposed_result
-                # Auto-compile Dual Artifacts (SemanticSOP + viewport-bucketed VisualPlaybook) from verified Canary run!
+                # Auto-compile Dual Artifacts (`SemanticSOP` + `VisualPlaybook`) & Reusable `GuardedVisualSkill`s!
+                pb_degraded = bool(
+                    existing_pb
+                    and int(existing_pb.get("runs", 0)) >= 3
+                    and (int(existing_pb.get("fallbacks", 0)) / max(1, int(existing_pb.get("runs", 0)))) >= 0.60
+                )
                 should_compile_pb = (
                     enable_playbooks
                     and store is not None
                     and hasattr(store, "save_playbook")
-                    and not did_playbook_reentry
+                    and (not did_playbook_reentry or pb_degraded)
                     and not reflex_extract_only
                 )
-                if should_compile_pb:
+                want_skills = bool(store is not None and hasattr(store, "upsert_visual_skill") and not reflex_extract_only)
+                if should_compile_pb or want_skills:
                     try:
                         next_ver = int(existing_pb.get("version", 0)) + 1 if existing_pb else 1
                         pb = compile_playbook_from_run(
@@ -931,10 +1072,31 @@ def run_task(
                             dynamic_otps=fetched_otps,
                         )
                         if pb is not None:
-                            try:
-                                store.save_playbook(pb, tenant_id=tenant_id)
-                            except TypeError:
-                                store.save_playbook(pb)
+                            if should_compile_pb:
+                                try:
+                                    store.save_playbook(pb, tenant_id=tenant_id)
+                                except TypeError:
+                                    store.save_playbook(pb)
+                            if want_skills:
+                                for sk_def in pb.get("mined_skills") or []:
+                                    try:
+                                        try:
+                                            store.upsert_visual_skill(
+                                                tenant_id,
+                                                site or "generic",
+                                                sk_def,
+                                                viewport=(desk.width, desk.height),
+                                                mined=True,
+                                            )
+                                        except TypeError:
+                                            store.upsert_visual_skill(
+                                                tenant_id,
+                                                site or "generic",
+                                                sk_def,
+                                                viewport=(desk.width, desk.height),
+                                            )
+                                    except Exception:  # noqa: BLE001
+                                        pass
                     except Exception:  # noqa: BLE001
                         pass
                 return history, "done"
@@ -967,6 +1129,144 @@ def run_task(
         grounded: dict | None = None
         rc_res: dict | None = None
         fast_focus = False
+
+        if kind == "call_skill":
+            skill_name = str(act.get("skill") or "").strip()
+            call_args = act.get("args") if isinstance(act.get("args"), dict) else {}
+            anchor_b = normalize_box_01(act.get("anchor_box"))
+            if anchor_b:
+                last_approx_roi = (anchor_b["left"], anchor_b["top"], anchor_b["right"], anchor_b["bottom"])
+            sk_rec = None
+            if store is not None and hasattr(store, "get_visual_skill") and skill_name:
+                try:
+                    sk_rec = store.get_visual_skill(site or "generic", skill_name, tenant_id=tenant_id)
+                except Exception:  # noqa: BLE001
+                    sk_rec = None
+            if sk_rec is None:
+                no_change_streak += 1
+                pending.clear()
+                _drain_stream()
+                outcome = {"changed": False, "error": f"unknown_skill:{skill_name}"}
+                focus_hint = (
+                    f"Micro-skill '{skill_name}' is not registered for {site or 'generic'}; "
+                    "use primitive click/type/press."
+                )
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                continue
+
+            sk_st, sk_hist, sk_meta = runner.execute_skill(
+                desk,
+                sk_rec,
+                {**pb_params, **call_args},
+                anchor_box_01=anchor_b,
+                step_offset=0,
+                mailbox_fetcher=mailbox_fetcher,
+                prior_replies=sent_replies,
+                shuffle_inputs=True,
+            )
+            new_clips = list(sk_meta.get("clipboard_history") or [])
+            clipboard_history.extend(new_clips)
+            for sub_e in sk_hist:
+                s_txt = (sub_e.get("action") or {}).get("text")
+                if s_txt and len(str(s_txt).strip()) >= 8:
+                    all_typed_texts.append(str(s_txt))
+                v_u = (sub_e.get("outcome") or {}).get("verify_url")
+                if v_u:
+                    known_urls.append(str(v_u))
+            if result_out is not None:
+                result_out["reflex_steps"] = int(result_out.get("reflex_steps", 0)) + len(sk_hist)
+            if store is not None and hasattr(store, "record_visual_skill_run") and sk_st in ("done", "handoff"):
+                try:
+                    store.record_visual_skill_run(
+                        site or "generic",
+                        skill_name,
+                        hit=(sk_st == "done"),
+                        variant_index=sk_meta.get("variant_index"),
+                        tenant_id=tenant_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if sk_st == "stopped":
+                return history, "blocked"
+            if sk_st == "cooldown":
+                if result_out is not None:
+                    result_out["cooldown_retry_s"] = int(sk_meta.get("retry_after_s") or 180)
+                    result_out["cooldown_reason"] = str(sk_meta.get("reason") or "rate_limited")
+                return history, "cooldown"
+            if sk_st == "vetoed":
+                pending.clear()
+                _drain_stream()
+                v_reason = str(sk_meta.get("reason") or "skill_guardrail_veto")
+                outcome = {"changed": False, "vetoed": True, "error": v_reason, "reflex_ops": 0}
+                focus_hint = (
+                    f"Skill '{skill_name}' vetoed by local guardrail ({v_reason}); "
+                    "select a valid organic item or compose a unique reply."
+                )
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+                continue
+            if sk_st == "done":
+                for rk in ("reply_text", "comment", "body", "text"):
+                    if call_args.get(rk):
+                        sent_replies.append(str(call_args[rk]))
+                no_change_streak = 0
+                after_pil = desk.get_pil_image() if hasattr(desk, "get_pil_image") else pil_img
+                after_jpg = (
+                    prepare_planner_jpeg(after_pil, max_width=1024, quality=planner_jpeg_quality)
+                    if after_pil is not None
+                    else frame_jpeg
+                )
+                after_path = _save(shots, f"step-{step:02d}-after.jpg", after_jpg, privacy)
+                latency_ms = int((time.time() - t0) * 1000)
+                outcome = {
+                    "changed": True,
+                    "reflex_ops": len(sk_hist),
+                    "latency_ms": latency_ms,
+                }
+                if new_clips:
+                    outcome["clipboard"] = new_clips[-1]
+                history.append({
+                    "step": step,
+                    "action": act,
+                    "outcome": outcome,
+                    "skill_substeps": sk_hist,
+                    "_substep_images": dict(sk_meta.get("step_images") or {}),
+                })
+                record(step, act, outcome=outcome, before_path=before_path, after_path=after_path, latency_ms=latency_ms)
+                continue
+
+            # `sk_st == "handoff"` (Bidirectional OSR Side-Exit):
+            pending.clear()
+            _drain_stream()
+            h_reason = str(sk_meta.get("reason") or "skill_handoff")
+            if sk_hist:
+                no_change_streak = 0
+                raw_sub_imgs = sk_meta.get("step_images") or {}
+                for sub_i, sub_e in enumerate(sk_hist):
+                    new_step_no = len(history)
+                    sub_img = raw_sub_imgs.get(sub_e.get("step")) or raw_sub_imgs.get(sub_i)
+                    if sub_img is not None:
+                        step_images[new_step_no] = sub_img
+                    reindexed_sub = {**sub_e, "step": new_step_no}
+                    history.append(reindexed_sub)
+                    record(
+                        new_step_no,
+                        reindexed_sub["action"],
+                        grounded=reindexed_sub.get("grounded"),
+                        outcome=reindexed_sub.get("outcome"),
+                    )
+            else:
+                no_change_streak += 1
+                outcome = {"changed": False, "error": h_reason, "reflex_ops": 0}
+                history.append({"step": step, "action": act, "outcome": outcome})
+                record(step, act, outcome=outcome, before_path=before_path)
+            focus_hint = (
+                f"Micro-skill '{skill_name}' side-exited ({h_reason}); "
+                "inspect current screen and continue with primitive actions."
+            )
+            continue
 
         if kind == "run_code":
             from .ptc import run_code as _run_code
@@ -1033,7 +1333,12 @@ def run_task(
                 grounded = {"x": round(px, 1), "y": round(py, 1), "source": "direct_xy"}
         elif kind == "type":
             fast_focus = True
-            desk.type_text(str(act.get("text") or ""))
+            typed_str = str(act.get("text") or "")
+            if len(typed_str.strip()) >= 8:
+                all_typed_texts.append(typed_str)
+            if len(typed_str.strip()) >= 16:
+                sent_replies.append(typed_str)
+            desk.type_text(typed_str)
         elif kind == "press":
             key = str(act.get("key") or "Enter")
             if key.lower() in ("enter", "return") and hasattr(desk, "expect_visual_jump"):
@@ -1112,26 +1417,33 @@ def run_task(
         # ---- Partial-Step Re-entry: once obstacle/popup is dismissed, snap right back to 0-Token VSCR!
         if (
             changed
-            and existing_pb is not None
+            and active_pb is not None
             and playbook_handoff_step is not None
             and kind in ("click", "press", "scroll")
         ):
             r_idx = runner.find_reentry_step(
-                desk, existing_pb, pb_params, from_step=playbook_handoff_step
+                desk, active_pb, run_pb_params, from_step=playbook_handoff_step
             )
             if r_idx is not None:
                 pending.clear()
                 _drain_stream()
                 re_status, re_hist, re_meta = runner.run(
                     desk,
-                    existing_pb,
-                    pb_params,
+                    active_pb,
+                    run_pb_params,
                     start_step=r_idx,
                     step_offset=len(history),
                     mailbox_fetcher=mailbox_fetcher,
+                    shuffle_inputs=False,
+                    goal=goal,
                 )
                 clipboard_history.extend(re_meta.get("clipboard_history") or [])
+                if re_meta.get("step_images"):
+                    step_images.update(re_meta["step_images"])
                 for r_entry in re_hist:
+                    re_txt = (r_entry.get("action") or {}).get("text")
+                    if re_txt and len(str(re_txt).strip()) >= 8:
+                        all_typed_texts.append(str(re_txt))
                     v_u = (r_entry.get("outcome") or {}).get("verify_url")
                     if v_u:
                         known_urls.append(str(v_u))
@@ -1150,6 +1462,37 @@ def run_task(
                         result_out["playbook_hit"] = True
                         result_out["playbook_reentry"] = True
                     if not result_schema:
+                        pb_degraded_re = bool(
+                            existing_pb
+                            and int(existing_pb.get("runs", 0)) >= 3
+                            and (int(existing_pb.get("fallbacks", 0)) / max(1, int(existing_pb.get("runs", 0)))) >= 0.60
+                        )
+                        if (
+                            pb_degraded_re
+                            and enable_playbooks
+                            and store is not None
+                            and hasattr(store, "save_playbook")
+                        ):
+                            try:
+                                next_ver = int(existing_pb.get("version", 0)) + 1
+                                pb_healed = compile_playbook_from_run(
+                                    site or "generic",
+                                    goal,
+                                    history,
+                                    step_images=step_images,
+                                    viewport=(desk.width, desk.height),
+                                    version=next_ver,
+                                    explicit_intent_sig=intent_sig,
+                                    explicit_params=pb_params,
+                                    dynamic_otps=fetched_otps,
+                                )
+                                if pb_healed is not None:
+                                    try:
+                                        store.save_playbook(pb_healed, tenant_id=tenant_id)
+                                    except TypeError:
+                                        store.save_playbook(pb_healed)
+                            except Exception:  # noqa: BLE001
+                                pass
                         return history, "done"
                     reflex_extract_only = True
                     playbook_handoff_step = None
@@ -1159,10 +1502,15 @@ def run_task(
                         "screen/clipboard and emit done with the required result JSON."
                     )
                     continue
+                if re_status == "cooldown":
+                    if result_out is not None:
+                        result_out["cooldown_retry_s"] = int(re_meta.get("retry_after_s") or 180)
+                        result_out["cooldown_reason"] = str(re_meta.get("reason") or "rate_limited")
+                    return history, "cooldown"
                 if re_status == "stopped":
                     return history, "blocked"
                 playbook_handoff_step = int(re_meta.get("handoff_step", r_idx + 1))
-                total_pb = len(existing_pb.get("steps") or [])
+                total_pb = len(active_pb.get("steps") or [])
                 focus_hint = (
                     f"{active_sop}\n"
                     f"Visual playbook paused before step {playbook_handoff_step + 1}/{total_pb}. "

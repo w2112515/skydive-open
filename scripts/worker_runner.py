@@ -84,7 +84,13 @@ def main() -> int:
 
     pstore.save(profile, tenant_id=tenant_id)
     w, h = profile.window or (1366, 768)
-    desk = Desktop(w, h, speed=profile.speed, allowed_apps=profile.allowed_apps).start()
+    desk = Desktop(
+        w,
+        h,
+        speed=profile.speed,
+        allowed_apps=profile.allowed_apps,
+        persona_seed=f"{tenant_id}:{profile.name}",
+    ).start()
     try:
         url = profile.start_url or (ROOT / "scripts" / "demo_page.html").resolve().as_uri()
         desk.launch_browser(
@@ -109,31 +115,73 @@ def main() -> int:
                 or (ROOT / ".state" / f"STOP-{task['id']}").exists()
             )
 
+        from sky.campaign import TenantMemoryStore, on_campaign_task_finished
+        from sky.mailbox import MailboxVault, poll_verification
+
+        mem_store = TenantMemoryStore(pstore.root)
         budget_steps = 999
         if policy.max_steps_per_profile_per_day is not None:
             remaining = policy.max_steps_per_profile_per_day - store.count_steps_day(profile.name)
             if remaining <= 0:
                 store.finish(task["id"], "blocked", "daily step budget exhausted",
                              assignment_id=args.assignment_id)
+                on_campaign_task_finished(store, mem_store, int(task["id"]), "blocked")
                 return 0
             budget_steps = remaining
-
         shots = ROOT / ".screenshots" / "tasks" / f"task-{task['id']}"
-        prior = store.list_steps(task["id"])
+        prior = store.list_active_epoch_steps(task["id"])
         initial_history = history_from_steps(prior)
         planner_mode = (task.get("planner") or "auto").lower()
         usage = None
         result_out: dict = {}
         t_run_start = time.time()
 
+        result_schema = None
+        if task.get("result_schema"):
+            try:
+                result_schema = json.loads(task["result_schema"])
+            except ValueError:
+                result_schema = None
+        task_params = None
+        if task.get("params_json"):
+            try:
+                parsed_p = json.loads(task["params_json"])
+                if isinstance(parsed_p, dict):
+                    task_params = parsed_p
+            except ValueError:
+                task_params = None
+        intent_override = str(task.get("intent_key") or "").strip() or None
+        allowed_urls = [url] if url else []
+        site_str = str(task.get("site") or "")
+
+        mailbox_fetcher = None
+        if profile.mailbox_ref:
+            m_ref = str(profile.mailbox_ref)
+            vault = MailboxVault(pstore.root)
+
+            def _fetch_otp(req: dict) -> dict:
+                p_map = req.get("params") or task_params or {}
+                rcpt = str(p_map.get("email") or p_map.get("recipient") or "")
+                return poll_verification(
+                    vault,
+                    tenant_id,
+                    m_ref,
+                    allowed_site=site_str,
+                    sender_hint=str(req.get("sender_hint") or ""),
+                    recipient_hint=rcpt,
+                    since_ts=t_run_start,
+                    timeout=float(os.environ.get("SKY_OTP_POLL_TIMEOUT", "10.0")),
+                    poll_interval=float(os.environ.get("SKY_OTP_POLL_INTERVAL", "0.35")),
+                )
+
+            mailbox_fetcher = _fetch_otp
+
         if planner_mode == "auto":
-            from sky.campaign import TenantMemoryStore
             from sky.decision import create_decision_provider
             from sky.planner_deepseek import DeepSeekPlanner
             planner = DeepSeekPlanner(reasoning_effort=os.environ.get("SKY_DEEPSEEK_EFFORT", "low"))
             jev = create_decision_provider()
-            site_str = str(task.get("site") or "")
-            tenant_ctx = TenantMemoryStore(pstore.root).format_planner_context(tenant_id, site=site_str)
+            tenant_ctx = mem_store.format_planner_context(tenant_id, site=site_str)
             history, status = run_task(
                 desk, planner, jev, task["goal"],
                 max_steps=min(18, budget_steps),
@@ -141,8 +189,13 @@ def main() -> int:
                 tenant_id=tenant_id,
                 site=site_str,
                 proxy=profile.proxy,
+                allowed_urls=allowed_urls,
+                result_schema=result_schema,
                 result_out=result_out,
+                task_params=task_params,
+                intent_override=intent_override,
                 tenant_context=tenant_ctx,
+                mailbox_fetcher=mailbox_fetcher,
                 should_stop=should_stop,
                 plan_batch=int(os.environ.get("SKY_PLAN_BATCH", "3")),
                 privacy=profile.privacy_mode,
@@ -185,10 +238,24 @@ def main() -> int:
                 desktop_seconds=round(time.time() - t_run_start, 2),
             )
 
+        if status == "cooldown":
+            cd_sec = float(result_out.get("cooldown_retry_s") or 180.0)
+            cd_reason = str(result_out.get("cooldown_reason") or "rate_limited")
+            if store.defer_task_for_cooldown(
+                int(task["id"]),
+                cd_sec + 25.0,
+                assignment_id=args.assignment_id,
+                reason=cd_reason,
+            ):
+                print(f"task {task['id']} cooldown_deferred ({cd_sec}s) display={desk.display}", flush=True)
+                return 0
+            status = "blocked"
+
         final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
         report = json.dumps({"status": status, "steps": len(history), "usage": usage}, ensure_ascii=False)
         store.finish(task["id"], final_status, report, assignment_id=args.assignment_id,
                      result=result_out.get("result"))
+        on_campaign_task_finished(store, mem_store, int(task["id"]), final_status)
         if final_status == "blocked":
             from sky.notify import notify
             q = f"task {task['id']} ({task['profile']}) is blocked and needs rescue: {(task['goal'] or '')[:120]}"
@@ -196,7 +263,9 @@ def main() -> int:
             notify(q)
         print(f"task {task['id']} {status} display={desk.display} steps={len(history)}", flush=True)
     except Exception as exc:  # noqa: BLE001
+        from sky.campaign import TenantMemoryStore, on_campaign_task_finished
         store.finish(task["id"], "failed", f"error: {exc}", assignment_id=args.assignment_id)
+        on_campaign_task_finished(store, TenantMemoryStore(pstore.root), int(task["id"]), "failed")
         print(f"task {task['id']} failed: {exc}", flush=True)
         return 1
     finally:

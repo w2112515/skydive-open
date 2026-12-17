@@ -2,7 +2,7 @@
 
 产品方向见 [direction.md](direction.md)；各版本细节见 [plans/](plans/)；多方协作规矩见 [collaboration.md](collaboration.md)。本文站在整体描述产品现在是什么。
 
-功能状态、现行规则和整体结构核对于：2026-12-16（v1.0 核心底座已完成；v1.1 客户专属总管战役编排与双层攻略优化进行中）。
+功能状态、现行规则和整体结构核对于：2026-12-16（v1.0 与 v1.1 核心代码已交付并完成首轮 Linux 真机点火；v1.2 TR-CSA 三层脑微技能引擎与 Linux 真机五大阻断清零进行中）。
 
 ## 谁在用、用来做什么
 
@@ -17,40 +17,41 @@
 - **多租户 REST API、API Key 鉴权、`/api/health` 脱敏与租户公平排队（WFQ）**：已完成（v1.0）
 - **带证据锚点的结构化结果交付（`result_schema` + X11 剪贴板真 URL 提取 + OCR 交叉核验防编造）**：已完成（v1.0）
 - **租户用量账本与精密操作风 Web 控制台单页（`/console` 亮/暗自适应、WCAG 2.2 AA 对比度、移动端容器查询卡片化）**：已完成（v1.0）
-- **按需水合客户专属 Super-Agent 总管（空闲 0 MB 内存；维护客户品牌记忆、板块禁忌与账号×邮箱×代理花名册；支持 `targets` 一对一异构参数表战役拆单）**：本版在做（v1.1）
-- **Canary-First 先遣探路门禁与 `Tenant×Site×ASN` 泊松错峰发车器（1 号未跑通固化前 2..N 号零槽位待命，跑通后按随机人类间隔错峰入场防同秒齐射封号）**：本版在做（v1.1）
-- **自助充值与 Stripe 在线双阶计费（1 号开荒工位时长 + 批量核验有效结果单 + 月度身份托管）**：以后（v1.2）
+- **按需水合客户专属 Super-Agent 总管（空闲 0 MB 内存；维护客户品牌记忆、板块禁忌与账号×邮箱×代理花名册；支持 `targets` 一对一异构参数表战役拆单）**：已完成（v1.1）
+- **Canary-First 先遣探路门禁与 `Tenant×Site×ASN` 偏移对数正态错峰发车器（1 号未跑通固化前 2..N 号零槽位待命，跑通后按人类偏态间隔错峰入场防同秒齐射封号）**：已完成（v1.1）+ 本版增强（v1.2）
+- **SaaS 自助门户官网、多租户运营后台与 Stripe 在线双阶计费（1 号开荒工位时长 + 批量核验有效结果单 + 月度身份托管）**：以后（v1.3）
 
 ### 2. 账号身份资产、站外收码桥与跨系统指纹伪装（资产保险柜）
 - **多租户隔离持久化身份目录（`browser_data/` 锁 `--password-store=basic` 保 Cookie 跨容器不丢，`Cache/Code Cache` 挂 `tmpfs` 退房即焚锁死单号磁盘 ~20MB）**：已完成（v1.0）
-- **双浏览器引擎与真实 Mac / Windows 指纹伪装（轻量 `Chromium` + `Camoufox` C++ 源码级反指纹内核，在 Linux 容器内原生伪装 macOS / Windows 11 平台与显卡指纹，拔除服务器软渲染标签）**：本版增强（v1.0 底座 + v1.1 指纹画像与镜像封装）
-- **单身份真实分辨率固化 + 开窗前 HTTPS/SOCKS5 代理出口与时区强制对齐硬熔断（零 `PySocks` 本地异步桥接）+ 单协程 `asyncio` 代理网关**：已完成（v1.0）
+- **双浏览器引擎与真实 Mac / Windows 指纹伪装（轻量 `Chromium` + `Camoufox/Camoucat` C++ 源码级反指纹内核，在 Linux 容器内原生伪装 macOS / Windows 11 平台、逻辑分辨率与显卡指纹，拔除服务器软渲染标签）**：已完成（v1.1）+ 本版加固（v1.2）
+- **单身份原生分辨率保留 + 开窗前 HTTPS/SOCKS5 代理出口与时区强制对齐硬熔断（零 `PySocks` 本地异步桥接）+ 单协程 `asyncio` 代理网关**：已完成（v1.0）+ 本版增强（v1.2）
 - **单身份专属媒体暂存盘（`media/` 目录，支持预传视频/图片供系统文件框秒选上传）**：已完成（v1.0）
-- **宿主机只读邮箱 OTP / 激活链接收码桥（`MailboxConnector`：支持 IMAP / Webhook 安全剥离 HTML 提取短验证码或同域激活链接，0 邮箱密钥入容器、防邮件 Prompt Injection、不占人工救急槽）**：本版在做（v1.1）
+- **宿主机只读邮箱 OTP / 激活链接收码桥（`MailboxConnector`：支持 IMAP / Webhook 安全剥离 HTML 提取短验证码或同域激活链接，0 邮箱密钥入容器、防邮件 Prompt Injection、不占人工救急槽）**：已完成（v1.1）
 
 ### 3. 双层槽位池、零内存休眠与双模式脉搏调度（调度中心）
 - **双层槽位池（`max_active_slots` 活跃计算槽 + `max_frozen_rescue_slots` `cgroup.freeze` 零 CPU 冰封待救急槽 + 解封后 `_resuming_waiters` 最高优先级抢占回槽）**：已完成（v1.0）
 - **预热 `--network=none` 纯图形哑沙箱槽位池（`standby` 预启动 + `:110..:899` 隔离 X11 软链 + 退房 Cookie 持久化回写）**：已完成（v1.0）
-- **按需冷启即毁（`on_demand`）与 7×24 脉搏作息巡航（`pulse_24x7`，跨午夜作息窗 + `feed_unchanged_fast_check` 无新帖 2s 零 Token 快退 + 可选 `DecisionProvider` `watch_signals` 123ms 一眼百题筛线索雷达 + `ReflexSurfer` 零 Token 拟人养号）**：本版增强（v1.0 底座 + v1.1 百题雷达）
-- **超时未激活冰封槽位自动刷盘零内存休眠（冻结满 180 秒无人点开则保存登录态销毁容器释放 100% 物理内存转 `hibernated_rescue`，点开短链 `<1.5s` 热挂载恢复）**：本版在做（v1.1）
+- **按需冷启即毁（`on_demand`）与 7×24 脉搏作息巡航（`pulse_24x7`，跨午夜作息窗 + `feed_unchanged_fast_check` 无新帖 2s 零 Token 快退 + 可选 `DecisionProvider` `watch_signals` 123ms 一眼百题筛线索雷达 + `ReflexSurfer` 零 Token 拟人养号）**：已完成（v1.1）
+- **超时未激活冰封槽位自动刷盘零内存休眠（冻结满 180 秒无人点开则保存登录态销毁容器释放 100% 物理内存转 `hibernated_rescue`，点开短链 `<1.5s` 热挂载恢复）**：已完成（v1.1）
 
 ### 4. 单一极简 Linux X11 云桌面与硬件动力学手眼（执行房间）
-- **Linux 纯图形哑沙箱容器（`tini + Xvfb + openbox + 浏览器 + xclip + socat`，0 平台密钥入容器，`chromium-lockdown.json` 封锁逃逸协议；Mac/Win/Linux 装 Docker 皆可运行）**：已完成（v1.0）
-- **XTEST 真物理动力学拟人输入 + 双模中文/Emoji/剪贴板双向桥**：已完成（v1.0）
-- **X11 硬件鼠标光标形态感知（`XFixesGetCursorImage` 0 Token 确认 `ibeam` 输入框真聚焦与 `hand` 可点击态，杜绝未点中盲敲）**：本版在做（v1.1）
+- **Linux 纯图形哑沙箱容器（`tini + Xvfb + openbox + 浏览器 + xclip + socat`，0 平台密钥入容器，`chromium-lockdown.json` 封锁逃逸协议与保存密码弹窗；Mac/Win/Linux 装 Docker 皆可运行）**：已完成（v1.0）+ 本版加固（v1.2）
+- **XTEST 真物理动力学拟人输入（每账号终身独立生物力学人格 + 双模中文/Emoji/剪贴板双向桥）**：已完成（v1.0）+ 本版增强（v1.2）
+- **X11 硬件鼠标光标形态感知（`XFixesGetCursorImage` 0 Token 确认 `ibeam` 输入框真聚焦与 `hand` 可点击态，杜绝未点中盲敲）**：已完成（v1.1）
 - **浏览器级 Playwright / CDP / DOM 注入自动化**：**放弃**
 - **传统本地桌面客户端 RPA（微信/剪映/金蝶等）与 Win32/Quartz 原生驱动**：**放弃**（100% 聚焦互联网网页工作流，统一 Linux 容器底座）
 
-### 5. 纯血 DeepSeek 伪全双工大脑与双层攻略自愈引擎（决策核心）
+### 5. 纯血 DeepSeek 伪全双工大脑与 TR-CSA 三层脑微技能自愈引擎（决策核心）
 - **VSCR 纯视觉剧本引擎（首通事后自动提炼最长优先单趟参数化 `VisualPlaybook`，本地 ROI OCR + 无边框伪影 Sobel Edge-ZNCC 零 Token 回放，带 `result_schema` 自动衔接终点结构化提取）**：已完成（v1.0）
-- **双层攻略固化（`SemanticSOP` 语义秘籍 + 分辨率分桶 `numpy` 向量化 `VisualPlaybook` `<3ms`）与局部失配补刀重入（Partial-Step Re-entry：快脑 1 步拍掉偶发 A/B 弹窗后自动重回 0 Token 反射轨道）**：本版在做（v1.1）
+- **双层攻略固化（`SemanticSOP` 语义秘籍 + 分辨率分桶 `numpy` 向量化 `VisualPlaybook` `<3ms`）与局部失配补刀重入（Partial-Step Re-entry：快脑 1 步拍掉偶发 A/B 弹窗后自动重回 0 Token 反射轨道）**：已完成（v1.1）
+- **TR-CSA 三层脑微技能引擎（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill`/`call_skill` 双向 OSR + `CSSV` 色度-语义-结构三模态防误点 + 5 类 CSS 地标跨分辨率映射 + `CooldownSentinel` 零 Token 限流重排）**：本版在做（v1.2）
 - **三环伪全双工流水线（`120ms` 零 PNG BGRA 方差掩码脊髓 + Append-Only >95% 缓存纯 JSON 单尾图快脑与 AST 安全白名单 `ptc.py` + 连续受阻才唤醒的 `effort=high` 慢脑任务单修复）**：已完成（v1.0）
-- **纯 DeepSeek 两段式定位与可插拔 `DecisionProvider` 极速拍板槽（默认 `SKY_DECISION_PROVIDER=none` 纯 DeepSeek 粗框 + 本地 OCR 吸附 + ≤28px 3× `Crop-and-Zoom` 零第三方税；可选开启 `Gemini Decision 2` / `TypeSafe JEV` 实现 ~123ms 零输出词元一图千题安检验资、巡航百题雷达与双轴 `choice` 概率质心微网格定位）**：本版增强（v1.0 底座 + v1.1 `DecisionProvider` 插件层）
+- **纯 DeepSeek 两段式定位与可插拔 `DecisionProvider` 极速拍板槽（默认 `SKY_DECISION_PROVIDER=none` 纯 DeepSeek 粗框 + 本地 OCR 吸附 + ≤28px 3× `Crop-and-Zoom` 零第三方税；可选开启 `Gemini Decision 2` / `TypeSafe JEV` 实现 ~123ms 零输出词元一图千题安检验资、巡航百题雷达与双轴 `choice` 概率质心微网格定位）**：已完成（v1.1）
 
 ### 6. 按需人工救急与隐私合规护栏（兜底机制）
 - **“付款码式”一次性远程可点击救急页（防 IM 预览爬虫确认壳、秒级解冻推流、滑块轨迹 `(x,y,dt)` 平滑回放、回车文本注入、逃逸快捷键防火墙、取消状态严格保留）**：已完成（v1.0）
 - **默认零原图落盘隐私保护（全链路统一默认 `privacy_mode="hash"`）**：已完成（v1.0）
-- **救急短链主动推送卡片（企业微信 / 飞书 / Telegram Webhook 实时告警）**：本版在做（v1.1）
+- **救急短链主动推送卡片（企业微信 / 飞书 / Telegram Webhook 实时告警）**：已完成（v1.1）
 
 ## 核心流程
 
@@ -101,8 +102,9 @@ flowchart TD
 | --- | --- | --- | --- |
 | v0 | 单机纯视觉试验原型（Xvfb + XTEST + DeepSeek + 必选 JEV + 常驻任务单 G++ 基准） | 已完成 | 历史记录见 [REVIEW.md](REVIEW.md) |
 | v1.0 | SaaS 云桌面与纯血 DeepSeek 百倍全双工底座（去 DOM 旧栈、VSCR 零 Token 剧本、Append-Only 95% 缓存纯血大脑、预热哑沙箱+冰封槽+Camoufox 双核、动力学中文/剪贴板桥、高工艺救急/控制台、零轮询 MCP） | 进行中（代码与两轮监督官终审已完成，待 Linux 真机点火收官） | [plans/v1.0-saas-foundation.md](plans/v1.0-saas-foundation.md) |
-| v1.1 | 客户专属按需水合 Super-Agent 战役编排、1 号先遣双层攻略固化（SOP+分桶向量化剧本局部重入）、宿主机安全邮箱 OTP 收码桥、X11 光标硬件感知、Camoufox Mac/Win 指纹伪装、冰封槽 180s 零内存休眠与 IM 救急卡片推送 | 进行中 | [plans/v1.1-campaign-superagent.md](plans/v1.1-campaign-superagent.md) |
-| v1.2 | 多机 Worker 横向集群扩容与 Stripe 双阶自助计费开放 | 以后 | — |
+| v1.1 | 客户专属按需水合 Super-Agent 战役编排、1 号先遣双层攻略固化（SOP+分桶向量化剧本局部重入）、宿主机安全邮箱 OTP 收码桥、X11 光标硬件感知、Camoufox Mac/Win 指纹伪装、冰封槽 180s 零内存休眠、IM 救急卡片推送与可插拔 `DecisionProvider` | 进行中（已完成首轮 Linux 真机实测，遗留 5 项环境/回放阻断并入 v1.2 清零） | [plans/v1.1-campaign-superagent.md](plans/v1.1-campaign-superagent.md) |
+| v1.2 | `TR-CSA` 三层脑微技能引擎（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill` / `call_skill` + `CSSV` 三模态防误点 + `CooldownSentinel` 限流退避 + 强制终点验资 + 单号生物力学行为熵）与 Linux 真机五大阻断清零 | 进行中 | [plans/v1.2-trcsa-and-linux-hardening.md](plans/v1.2-trcsa-and-linux-hardening.md) |
+| v1.3 | SaaS 三端可视化闭环（对外官网 + 客户自助工作台 + 平台总后台）与 Stripe 双阶自助计费 | 以后 | — |
 
 ## 修改记录
 
@@ -112,3 +114,4 @@ flowchart TD
 | 2026-12-15 | 并入三路红队审计百倍优化方案并转入进行中 | 消除 8 项致命隐患并将稳态推理成本与单机托管吞吐提升 >100x | nate |
 | 2026-12-16 | 砍除无需求的本地客户端 RPA 与 Win/Mac 原生驱动，聚焦「单一 Linux 容器底座 + Camoufox 伪装 Mac/Win 指纹」，并将 v1.1 战役总管与双层攻略全套优化转入 `进行中` | 主人明确确认“对的，开始优化” | nate |
 | 2026-12-16 | 将可选 JEV 槽位泛化升级为可插拔 `DecisionProvider`（支持 `Gemini Decision 2` 零输出词元一图多题安检/验资、巡航百题筛线索雷达与双轴 `choice` 微网格定位，默认仍保持 `none` 纯 DeepSeek 零必选第三方依赖） | 主人提出决策模型通用替换洞察并确认“同意，先开issue，然后开始优化”（#13） | nate |
+| 2026-12-16 | 启动 v1.2（`TR-CSA` 三层脑微技能引擎 + 真人行为熵 + Linux 真机五大阻断清零）：将整单线性剧本升维为 `SiteAtlas + GuardedVisualSkill + call_skill`，修复 `Camoucat` `CAMOU_CONFIG_1`/`Profile Missing`、首帧 `abrupt_overlay` 误报、保存密码气泡与无 Schema 免检漏洞 | 结合 `xHigh` 三子代理红队推演与 Linux 真机实测报告，主人确认“按你推荐来优化即可” | nate |

@@ -19,7 +19,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .desktop import _FORBIDDEN_BROWSER_FLAGS, Desktop, clean_singleton_locks, configure_camoufox_profile_dir
+from .desktop import (
+    _FORBIDDEN_BROWSER_FLAGS,
+    Desktop,
+    clean_singleton_locks,
+    configure_camoufox_profile_dir,
+    ensure_chromium_clean_prefs,
+)
 from .profiles import VOLATILE_CACHE_DIRS, Profile, ProfileStore
 from .proxy import LocalProxyBridge
 
@@ -438,14 +444,14 @@ class DualTierSlotManager:
             "--shm-size", "256m",
             "--memory", mem_limit,
             "--memory-swap", swap_limit,
-            "-e", "HOME=/tmp",
+            "-e", "HOME=/tmp/skyhome",
             "-e", f"SKY_WIDTH={width}",
             "-e", f"SKY_HEIGHT={height}",
             "-e", f"SKY_DISPLAY_NUM={disp_num}",
             "-v", f"{x11_dir}:/tmp/.X11-unix:rw",
             "-v", f"{ws_dir}:/workspace:rw",
             "-v", f"{proxy_dir}:/run/sky-proxy:ro",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=96m",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m",
             self.docker_image,
             "standby",
         ]
@@ -517,10 +523,19 @@ class DualTierSlotManager:
     def _camoufox_env_flags(cam_cfg: str | None, os_fp: str | None) -> list[str]:
         if not cam_cfg:
             return []
-        flags = ["-e", f"CAMOUFOX_CONFIG={cam_cfg}", "-e", f"SKY_OS_FINGERPRINT={os_fp or 'macos'}"]
-        step = 2048
+        flags = [
+            "-e", f"CAMOU_CONFIG={cam_cfg}",
+            "-e", f"CAMOUFOX_CONFIG={cam_cfg}",
+            "-e", f"SKY_OS_FINGERPRINT={os_fp or 'macos'}",
+            "-e", "MOZ_LEGACY_PROFILES=1",
+        ]
+        step = 2047
         for idx, off in enumerate(range(0, len(cam_cfg), step), 1):
-            flags += ["-e", f"CAMOUFOX_CONFIG_{idx}={cam_cfg[off:off + step]}"]
+            chunk = cam_cfg[off:off + step]
+            flags += [
+                "-e", f"CAMOU_CONFIG_{idx}={chunk}",
+                "-e", f"CAMOUFOX_CONFIG_{idx}={chunk}",
+            ]
         return flags
 
     # -- low-level sandbox boot / freeze / teardown -------------------------
@@ -568,10 +583,16 @@ class DualTierSlotManager:
                 staged_mdir = warm_item["ws_dir"] / "media"
                 self._sync_tree(bdir, staged_bdir, exclude_top=VOLATILE_CACHE_DIRS)
                 self._sync_tree(mdir, staged_mdir)
+                if (profile.browser_engine or "chromium").lower() == "chromium":
+                    ensure_chromium_clean_prefs(staged_bdir)
                 cam_cfg = self._prepare_camoufox_prefs(staged_bdir, profile, in_container_proxy)
 
                 browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
-                exec_env = ["-e", f"DISPLAY=:{lease.display_num}", "-e", f"TZ={profile.timezone_id or 'UTC'}"]
+                exec_env = [
+                    "-e", "HOME=/tmp/skyhome",
+                    "-e", f"DISPLAY=:{lease.display_num}",
+                    "-e", f"TZ={profile.timezone_id or 'UTC'}",
+                ]
                 exec_env += self._camoufox_env_flags(cam_cfg, profile.os_fingerprint)
                 if in_container_proxy:
                     exec_env += [
@@ -591,8 +612,10 @@ class DualTierSlotManager:
                     allowed_apps=profile.allowed_apps,
                     socket_dir=self.host_x11_dir,
                     manage_xvfb=False,
+                    persona_seed=f"{profile.tenant_id}:{profile.name}",
                 ).start()
                 desk.wait_until_ready(timeout=4.0)
+                desk.abrupt_overlay_detected(clear=True)
                 lease.desk = desk
                 return
 
@@ -615,18 +638,22 @@ class DualTierSlotManager:
                 lease.proxy_bridge = LocalProxyBridge(profile.proxy, unix_socket_path=proxy_sock).start()
                 in_container_proxy = "http://127.0.0.1:31280"
 
+            is_chromium = (profile.browser_engine or "chromium").lower() == "chromium"
+            if is_chromium:
+                ensure_chromium_clean_prefs(bdir)
             cam_cfg = self._prepare_camoufox_prefs(bdir, profile, in_container_proxy)
             cname = f"sky-{lease.slot_id}"
             lease.container_name = cname
             browser_cmd = self._container_browser_cmd(profile, in_container_proxy, url)
 
-            tmpfs_mounts = ["--tmpfs", "/tmp:rw,nosuid,nodev,size=96m"]
-            for rel in VOLATILE_CACHE_DIRS:
-                (bdir / rel).mkdir(parents=True, exist_ok=True)
-                tmpfs_mounts.extend(["--tmpfs", f"/workspace/browser_data/{rel}:rw,noexec,nosuid,size=32m"])
+            tmpfs_mounts = ["--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m"]
+            if is_chromium:
+                for rel in VOLATILE_CACHE_DIRS:
+                    (bdir / rel).mkdir(parents=True, exist_ok=True)
+                    tmpfs_mounts.extend(["--tmpfs", f"/workspace/browser_data/{rel}:rw,noexec,nosuid,mode=1777,size=32m"])
 
             env_flags = [
-                "-e", "HOME=/tmp",
+                "-e", "HOME=/tmp/skyhome",
                 "-e", f"SKY_WIDTH={lease.width}",
                 "-e", f"SKY_HEIGHT={lease.height}",
                 "-e", f"SKY_DISPLAY_NUM={disp_num}",
@@ -680,8 +707,10 @@ class DualTierSlotManager:
                 allowed_apps=profile.allowed_apps,
                 socket_dir=self.host_x11_dir,
                 manage_xvfb=False,
+                persona_seed=f"{profile.tenant_id}:{profile.name}",
             ).start()
             desk.wait_until_ready(timeout=4.0)
+            desk.abrupt_overlay_detected(clear=True)
             lease.desk = desk
             return
 
@@ -690,6 +719,7 @@ class DualTierSlotManager:
             lease.width, lease.height,
             speed=profile.speed,
             allowed_apps=profile.allowed_apps,
+            persona_seed=f"{profile.tenant_id}:{profile.name}",
         ).start()
         desk.launch_browser(
             str(bdir),
@@ -703,6 +733,7 @@ class DualTierSlotManager:
             extra_args=profile.args,
         )
         desk.wait_until_ready(timeout=4.0)
+        desk.abrupt_overlay_detected(clear=True)
         lease.desk = desk
 
     @staticmethod
@@ -732,7 +763,8 @@ class DualTierSlotManager:
         if (profile.browser_engine or "chromium").lower() == "camoufox":
             cmd = [
                 "camoufox",
-                "--profile", "/workspace/browser_data",
+                "-no-remote",
+                "-profile", "/workspace/browser_data",
                 "--width", str(profile.window[0]),
                 "--height", str(profile.window[1]),
                 *extra,

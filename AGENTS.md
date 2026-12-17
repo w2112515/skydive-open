@@ -3,7 +3,7 @@
 ## 产品文档（每次开工先读）
 
 - 产品方向 [docs/direction.md](docs/direction.md)：判断一切工作的标尺。修改它要先得到主人（`nate`）的明确同意；新要求与它冲突时先告诉主人。
-- PRD [docs/prd.md](docs/prd.md)；版本计划在 `docs/plans/`（当前主计划：[docs/plans/v1.1-campaign-superagent.md](docs/plans/v1.1-campaign-superagent.md)，底座计划：[docs/plans/v1.0-saas-foundation.md](docs/plans/v1.0-saas-foundation.md)），状态为“进行中”的是当前版本。
+- PRD [docs/prd.md](docs/prd.md)；版本计划在 `docs/plans/`（当前主计划：[docs/plans/v1.2-trcsa-and-linux-hardening.md](docs/plans/v1.2-trcsa-and-linux-hardening.md)，前序计划：[docs/plans/v1.1-campaign-superagent.md](docs/plans/v1.1-campaign-superagent.md)、[docs/plans/v1.0-saas-foundation.md](docs/plans/v1.0-saas-foundation.md)），状态为“进行中”的是当前版本。
 - 改“做什么”先征得主人同意；进度和证据随做随记。
 - 多方协作约定 [docs/collaboration.md](docs/collaboration.md)：跨端/跨会话（如 Mac 架构方与 Linux/DSH 实测方）开 issue、发评论和回执之前必须先读，严格遵守首行署名与 `等某方` 标签流转。
 

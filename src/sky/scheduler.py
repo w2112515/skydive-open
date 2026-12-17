@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -228,7 +229,11 @@ class SkyServiceEngine:
                     result_schema = json.loads(task["result_schema"])
                 except ValueError:
                     result_schema = None
-            prior = self.store.list_steps(tid)
+            prior = (
+                self.store.list_active_epoch_steps(tid)
+                if hasattr(self.store, "list_active_epoch_steps")
+                else self.store.list_steps(tid)
+            )
             init_hist = history_from_steps(prior)
             result_out: dict[str, Any] = {}
             rescue_state = {"cancelled": False}
@@ -598,6 +603,31 @@ class SkyServiceEngine:
             cur_row = self.store.get(tid)
             if rescue_state["cancelled"] or (cur_row and cur_row.get("status") == "cancelled"):
                 final_status = "cancelled"
+            elif status == "cooldown":
+                base_cd = float(result_out.get("cooldown_retry_s") or 180.0)
+                jitter_s = random.uniform(15.0, 45.0)
+                cd_reason = str(result_out.get("cooldown_reason") or "rate_limited")
+                if self.store.defer_task_for_cooldown(
+                    tid,
+                    base_cd + jitter_s,
+                    assignment_id=aid,
+                    reason=cd_reason,
+                ):
+                    self.store.add_event(
+                        "task_cooldown_deferred",
+                        json.dumps(
+                            {
+                                "task_id": tid,
+                                "profile": prof_name,
+                                "retry_after_s": round(base_cd + jitter_s, 1),
+                                "reason": cd_reason,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        tenant_id=tenant_id,
+                    )
+                    return
+                final_status = "blocked"
             else:
                 final_status = {"done": "done", "blocked": "blocked"}.get(status, "failed")
             report = json.dumps({
@@ -652,8 +682,9 @@ def run_queue(
         if not accept(t):
             store.mark_denied(t["id"], "site not allowed by current policy")
     if planner:
-        store.conn.execute("UPDATE tasks SET planner=? WHERE status='queued'", (planner,))
-        store.conn.commit()
+        with store._lock:
+            store.conn.execute("UPDATE tasks SET planner=? WHERE status='queued'", (planner,))
+            store.conn.commit()
 
     worker_script = Path(worker_script or DEFAULT_WORKER)
     procs: dict[int, tuple[subprocess.Popen, dict, float]] = {}

@@ -19,14 +19,24 @@ from pathlib import Path
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9_.\-\u4e00-\u9fff ]{1,128}$")
 
-# Weighted realistic desktop screen resolutions (eliminates uniform 1366x800 VM fingerprint!)
-REALISTIC_RESOLUTIONS: tuple[tuple[int, int], ...] = (
+# OS-consistent realistic desktop logical resolutions (prevents impossible `1366x768` Apple M2 chimeras!)
+MACOS_REALISTIC_RESOLUTIONS: tuple[tuple[int, int], ...] = (
+    (1440, 900),
+    (1512, 982),
+    (1680, 1050),
+    (1728, 1117),
+    (1920, 1080),
+)
+
+WINDOWS_REALISTIC_RESOLUTIONS: tuple[tuple[int, int], ...] = (
     (1920, 1080),
     (1536, 864),
     (1440, 900),
     (1366, 768),
     (1280, 720),
 )
+
+REALISTIC_RESOLUTIONS: tuple[tuple[int, int], ...] = WINDOWS_REALISTIC_RESOLUTIONS
 
 VOLATILE_CACHE_DIRS = (
     "Default/Cache",
@@ -44,9 +54,10 @@ def default_root() -> Path:
     return Path(env) if env else Path.home() / ".sky" / "tenants"
 
 
-def pick_realistic_resolution(seed_key: str) -> tuple[int, int]:
+def pick_realistic_resolution(seed_key: str, *, os_fingerprint: str | None = None) -> tuple[int, int]:
     h = int(hashlib.sha1(seed_key.encode("utf-8")).hexdigest()[:8], 16)
-    return REALISTIC_RESOLUTIONS[h % len(REALISTIC_RESOLUTIONS)]
+    pool = MACOS_REALISTIC_RESOLUTIONS if (os_fingerprint or "").lower() == "macos" else WINDOWS_REALISTIC_RESOLUTIONS
+    return pool[h % len(pool)]
 
 
 def pick_realistic_os_fingerprint(seed_key: str) -> str:
@@ -79,11 +90,6 @@ class Profile:
 
     def __post_init__(self) -> None:
         seed = f"{self.tenant_id}:{self.name}"
-        res = pick_realistic_resolution(seed)
-        if not self.window:
-            self.window = res
-        if not self.viewport:
-            self.viewport = self.window
         self.browser_engine = (self.browser_engine or "chromium").lower()
         if self.browser_engine not in ("chromium", "camoufox"):
             raise ValueError(f"unsupported browser_engine: {self.browser_engine!r}")
@@ -93,6 +99,11 @@ class Profile:
             self.os_fingerprint = self.os_fingerprint.lower()
         if self.os_fingerprint not in ("macos", "windows", "linux"):
             raise ValueError(f"unsupported os_fingerprint: {self.os_fingerprint!r}")
+        res = pick_realistic_resolution(seed, os_fingerprint=self.os_fingerprint)
+        if not self.window:
+            self.window = res
+        if not self.viewport:
+            self.viewport = self.window
 
     def validate(self) -> None:
         if not _NAME_RE.match(self.name):

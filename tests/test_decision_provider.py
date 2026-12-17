@@ -415,8 +415,9 @@ def test_pulse_24x7_120_signal_lead_radar_e2e(tmp_path: Path):
             m_before_cap = store.get_mission(mid, tenant_id="ten_radar")
             dhash_after_p1 = m_before_cap["cursor_dhash"]
             radar_phase["mode"] = "captcha"
-            store.conn.execute("UPDATE missions SET next_wake_at=? WHERE id=?", (time.time() - 1.0, mid))
-            store.conn.commit()
+            with store._lock:
+                store.conn.execute("UPDATE missions SET next_wake_at=? WHERE id=?", (time.time() - 1.0, mid))
+                store.conn.commit()
             spawned2 = store.trigger_due_missions(tenant_id="ten_radar")
             assert len(spawned2) == 1
             tid2 = spawned2[0]
@@ -437,8 +438,9 @@ def test_pulse_24x7_120_signal_lead_radar_e2e(tmp_path: Path):
 
             # --- Pulse 3: High-intent lead appears (sig_7=0.93, sig_88=0.87) -> wakes DeepSeek with matched signals! ---
             radar_phase["mode"] = "hit"
-            store.conn.execute("UPDATE missions SET next_wake_at=? WHERE id=?", (time.time() - 1.0, mid))
-            store.conn.commit()
+            with store._lock:
+                store.conn.execute("UPDATE missions SET next_wake_at=? WHERE id=?", (time.time() - 1.0, mid))
+                store.conn.commit()
             spawned3 = store.trigger_due_missions(tenant_id="ten_radar")
             assert len(spawned3) == 1
             tid3 = spawned3[0]

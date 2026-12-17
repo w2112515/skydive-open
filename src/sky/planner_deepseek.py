@@ -73,6 +73,8 @@ Allowed actions:
 {"type":"run_code","code":"<safe short python using desk.click/click_box/move/type_text/press/scroll/wait/wait_change/read_clipboard>"}
 {"type":"await_otp","sender_hint":"<optional sender domain/brand>","auto_type":true,"screen_state":"normal"}
   - Fetch email OTP / verification link from the host-side read-only mailbox vault and (when `auto_type`:true) type the OTP into the focused input field automatically.
+{"type":"call_skill","skill":"<verified_micro_skill_name>","args":{},"anchor_box":[left,top,right,bottom],"screen_state":"normal"}
+  - Execute a 0-Token verified micro-skill listed in SITE ATLAS (pass optional 0..1000 `anchor_box` of the target card/row and `args` matching the skill signature).
 {"type":"checkpoint","id":<N>,"screen_state":"normal"}
 {"type":"search","query":"<web query>"}
 {"type":"fetch","url":"https://..."}
@@ -121,9 +123,13 @@ def compact_step_line(entry: dict) -> str:
         detail = f" q={str(act.get('query') or act.get('url') or '')[:60]}"
     elif kind == "await_otp":
         detail = f" hint={json.dumps(str(act.get('sender_hint') or '')[:40], ensure_ascii=False)}"
+    elif kind == "call_skill":
+        detail = f" skill={json.dumps(str(act.get('skill') or '')[:48], ensure_ascii=False)}"
 
     out = entry.get("outcome") or {}
     flags = [f"changed={bool(out.get('changed', False))}"]
+    if out.get("reflex_ops") is not None:
+        flags.append(f"reflex_ops={int(out['reflex_ops'])}")
     if out.get("otp_filled"):
         flags.append("otp_filled=True")
     if out.get("otp_code"):
@@ -154,22 +160,28 @@ def build_append_only_blocks(
     hint: str = "",
     result_schema: dict | None = None,
     tenant_context: str = "",
+    site_atlas: str = "",
     tail_instruction: str = "Return the next JSON action only.",
     fold_boundary: int = 40,
 ) -> tuple[str, list[str], str]:
     """Produce byte-stable prefix chunks so step `k` shares 100% of step `k-1`'s leading tokens.
 
     Returns `(anchor_block, step_chunks, dynamic_tail_before_image)`:
-      - `anchor_block`: immutable goal + tenant memory + schema + initial sheet (never changes across steps!)
+      - `anchor_block`: immutable site atlas + tenant memory + goal + schema + initial sheet
+        (`SITE ATLAS` & `TENANT MEMORY` sit BEFORE `TASK:` so heterogeneous tasks on the same site
+        share Turn-0 prefix KV-cache blocks!)
       - `step_chunks`: append-only list of completed step lines (grouped in fixed blocks of 4 steps
         so Anthropic/DeepSeek multi-block prefix cache locks onto every completed 4-step boundary;
         only folds once if history exceeds `fold_boundary=40` steps).
       - `dynamic_tail_before_image`: active milestone pointer + hint + instruction placed right before
         the final screenshot block.
     """
-    anchor_parts = [f"TASK: {goal}"]
+    anchor_parts: list[str] = []
+    if site_atlas and site_atlas.strip():
+        anchor_parts.append("SITE ATLAS:\n" + site_atlas.strip())
     if tenant_context and tenant_context.strip():
         anchor_parts.append("TENANT MEMORY & GUARDRAILS:\n" + tenant_context.strip())
+    anchor_parts.append(f"TASK: {goal}")
     if result_schema:
         anchor_parts.append("REQUIRED RESULT JSON SCHEMA ON DONE: "
                             + json.dumps(result_schema, ensure_ascii=False, sort_keys=True))
@@ -244,7 +256,13 @@ class DeepSeekPlanner:
         self.reasoning_effort = reasoning_effort or os.environ.get("SKY_DEEPSEEK_EFFORT", "low")
         self.protocol = (protocol or os.environ.get("SKY_DEEPSEEK_PROTOCOL", "anthropic")).lower()
         self.session = _session()
-        self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "calls": 0}
+        self.usage = {
+            "input_tokens": 0,
+            "uncached_input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "calls": 0,
+        }
         self.use_tools = (os.environ.get("SKY_USE_TOOLS", "0") == "1") if use_tools is None else use_tools
         self.use_files_api = (os.environ.get("SKY_USE_FILES_API", "0") == "1") if use_files_api is None else use_files_api
         self.max_image_width = max_image_width
@@ -336,6 +354,7 @@ class DeepSeekPlanner:
         hint: str = "",
         result_schema: dict | None = None,
         tenant_context: str = "",
+        site_atlas: str = "",
         tail_instruction: str = "Return the next JSON action only.",
         extra_frame: bytes | None = None,
         task_key: str | None = None,
@@ -358,6 +377,7 @@ class DeepSeekPlanner:
             hint=hint,
             result_schema=result_schema,
             tenant_context=tenant_context,
+            site_atlas=site_atlas,
             tail_instruction=tail_instruction,
         )
 
@@ -385,21 +405,29 @@ class DeepSeekPlanner:
         return [{"role": "user", "content": content_a}]
 
     def _record_usage_anthropic(self, u: dict | None, *, add_call: bool = True) -> None:
+        """Record Anthropic Messages usage (`u['input_tokens']` is uncached-only; sum total input tokens)."""
         u = u or {}
-        self.usage["input_tokens"] += int(u.get("input_tokens", 0) or 0)
+        uncached = int(u.get("input_tokens", 0) or 0)
+        cache_read = int(u.get("cache_read_input_tokens", 0) or 0)
+        cache_create = int(u.get("cache_creation_input_tokens", 0) or 0)
+        self.usage["uncached_input_tokens"] = int(self.usage.get("uncached_input_tokens", 0)) + uncached
+        self.usage["input_tokens"] += uncached + cache_read + cache_create
         self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
-        self.usage["cache_read_input_tokens"] += int(u.get("cache_read_input_tokens", 0) or 0)
+        self.usage["cache_read_input_tokens"] += cache_read
         if add_call:
             self.usage["calls"] += 1
 
     def _record_usage_openai(self, u: dict | None, *, add_call: bool = True) -> None:
         u = u or {}
-        self.usage["input_tokens"] += int(u.get("prompt_tokens", 0) or 0)
-        self.usage["output_tokens"] += int(u.get("completion_tokens", 0) or 0)
+        prompt_tok = int(u.get("prompt_tokens", 0) or 0)
         cached = u.get("prompt_cache_hit_tokens")
         if cached is None:
             cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-        self.usage["cache_read_input_tokens"] += int(cached or 0)
+        cached_i = int(cached or 0)
+        self.usage["input_tokens"] += prompt_tok
+        self.usage["uncached_input_tokens"] = int(self.usage.get("uncached_input_tokens", 0)) + max(0, prompt_tok - cached_i)
+        self.usage["output_tokens"] += int(u.get("completion_tokens", 0) or 0)
+        self.usage["cache_read_input_tokens"] += cached_i
         if add_call:
             self.usage["calls"] += 1
 
@@ -479,10 +507,13 @@ class DeepSeekPlanner:
                             "type": "object",
                             "properties": {
                                 "type": {"type": "string", "enum": [
-                                    "click", "type", "press", "scroll", "run_code",
+                                    "click", "type", "press", "scroll", "run_code", "call_skill",
                                     "await_otp", "checkpoint", "reset", "done", "search", "fetch",
                                 ]},
                                 "target": {"type": "string"},
+                                "skill": {"type": "string"},
+                                "args": {"type": "object"},
+                                "anchor_box": {"type": "array", "items": {"type": "number"}},
                                 "approx_box": {"type": "array", "items": {"type": "number"}},
                                 "is_text_input": {"type": "boolean"},
                                 "screen_state": {"type": "string"},
@@ -546,12 +577,14 @@ class DeepSeekPlanner:
         *,
         result_schema: dict | None = None,
         tenant_context: str = "",
+        site_atlas: str = "",
         extra_frame: bytes | None = None,
     ) -> dict:
         del recent_plans  # Eliminated redundant recent_plans duplication to keep prefix byte-clean
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
             tenant_context=tenant_context,
+            site_atlas=site_atlas,
             tail_instruction="Return the next JSON action only.",
             extra_frame=extra_frame,
         )
@@ -577,6 +610,7 @@ class DeepSeekPlanner:
         *,
         result_schema: dict | None = None,
         tenant_context: str = "",
+        site_atlas: str = "",
         extra_frame: bytes | None = None,
     ) -> list[dict]:
         del recent_plans
@@ -589,6 +623,7 @@ class DeepSeekPlanner:
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
             tenant_context=tenant_context,
+            site_atlas=site_atlas,
             tail_instruction=tail, extra_frame=extra_frame,
         )
         if self.use_tools:
@@ -616,12 +651,14 @@ class DeepSeekPlanner:
         *,
         result_schema: dict | None = None,
         tenant_context: str = "",
+        site_atlas: str = "",
     ):
         """Stream actions as NDJSON lines while accurately recording `cache_read_input_tokens`."""
         del recent_plans
         if self.protocol == "openai":
             for act in self.plan_batch(goal, frame, history, n=n, sheet=sheet, hint=hint,
-                                       result_schema=result_schema, tenant_context=tenant_context):
+                                       result_schema=result_schema, tenant_context=tenant_context,
+                                       site_atlas=site_atlas):
                 yield act
             return
 
@@ -632,6 +669,7 @@ class DeepSeekPlanner:
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
             tenant_context=tenant_context,
+            site_atlas=site_atlas,
             tail_instruction=tail,
         )
         body: dict[str, Any] = {

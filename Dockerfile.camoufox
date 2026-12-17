@@ -1,9 +1,11 @@
-# skydive-open Camoufox Anti-Fingerprint Sandbox Image (`skydive-slot:camoufox`)
+# skydive-open Camoufox / Camoucat Anti-Fingerprint Sandbox Image (`skydive-slot:camoufox`)
 #   - Runs inside high-density Linux containers while spoofing genuine macOS / Windows 11
 #     navigator, OSCPU, font, and Apple M2 / ANGLE Direct3D11 WebGL fingerprints at C++ engine level!
-#   - Build-time Python installer packages (including transitive `playwright` helper from PyPI `camoufox`)
-#     are completely purged after extracting the native `/opt/camoufox` engine binary (zero CDP/Playwright!).
-#   - Zero platform secrets, `--network=none` + Unix-socket proxy bridge, `tini + Xvfb + openbox + xclip`.
+#   - Supports both legacy `camoufox-bin` (`CAMOUFOX_CONFIG_1..N`) AND latest `camoucat-bin`
+#     (`browsers/official/<ver>/camoucat-bin` + `CAMOU_CONFIG_1..N`) while initializing valid Gecko
+#     `profiles.ini` / `times.json` / `prefs.js` to prevent `Profile Missing` modals.
+#   - Build-time Python installer packages (including transitive `playwright` helper) are completely
+#     purged after extracting `/opt/camoufox` (zero CDP/Playwright!).
 FROM debian:bookworm-slim
 
 ENV XDG_CACHE_HOME=/opt/cache
@@ -32,33 +34,35 @@ RUN apt-get update \
  && python3 -m camoufox fetch \
  && CAM_DIR="$(python3 -m camoufox path)" \
  && cp -a "${CAM_DIR}/." /opt/camoufox/ \
- && pip3 uninstall -y --break-system-packages camoufox playwright \
+ && REAL_BIN="$(find /opt/camoufox /opt/cache -type f \( -name 'camoucat-bin' -o -name 'camoufox-bin' \) 2>/dev/null | head -n 1 || true)" \
+ && if [ -z "${REAL_BIN}" ]; then \
+      REAL_BIN="$(find /opt/camoufox /opt/cache -type f \( -name 'camoucat' -o -name 'camoufox' \) 2>/dev/null | head -n 1 || true)"; \
+    fi \
+ && if [ -n "${REAL_BIN}" ] && [ "${REAL_BIN#/opt/camoufox/}" = "${REAL_BIN}" ]; then \
+      cp -a "$(dirname "${REAL_BIN}")/." /opt/camoufox/; \
+    fi \
+ && TARGET_BIN="$(find /opt/camoufox -type f \( -name 'camoucat-bin' -o -name 'camoufox-bin' \) | head -n 1 || true)" \
+ && if [ -z "${TARGET_BIN}" ]; then \
+      TARGET_BIN="$(find /opt/camoufox -type f \( -name 'camoucat' -o -name 'camoufox' \) | head -n 1 || true)"; \
+    fi \
+ && test -n "${TARGET_BIN}" \
+ && ln -sf "${TARGET_BIN}" /opt/camoufox/camou-real-bin \
+ && pip3 uninstall -y --break-system-packages camoufox camoucat playwright 2>/dev/null || pip3 uninstall -y --break-system-packages camoufox playwright \
  && apt-get purge -y --auto-remove python3-pip \
  && rm -rf /opt/cache /root/.cache /var/lib/apt/lists/* \
  && chmod -R a+rX /opt/camoufox \
- && printf '%s\n' \
-      '#!/usr/bin/env python3' \
-      'import os, sys' \
-      'cfg = os.environ.get("CAMOUFOX_CONFIG", "")' \
-      'if cfg and "CAMOUFOX_CONFIG_1" not in os.environ:' \
-      '    step = 2048' \
-      '    for idx, off in enumerate(range(0, len(cfg), step), 1):' \
-      '        os.environ[f"CAMOUFOX_CONFIG_{idx}"] = cfg[off:off + step]' \
-      'for cand in ("/opt/camoufox/camoufox-bin", "/opt/camoufox/camoufox"):' \
-      '    if os.path.exists(cand):' \
-      '        os.execv(cand, [cand, *sys.argv[1:]])' \
-      'raise SystemExit("camoufox binary missing in /opt/camoufox")' \
-      > /usr/local/bin/camoufox-browser \
- && chmod +x /usr/local/bin/camoufox-browser \
- && ln -sf /usr/local/bin/camoufox-browser /usr/local/bin/camoufox \
- && ln -sf /usr/local/bin/camoufox-browser /usr/bin/camoufox \
  && mkdir -p /workspace/browser_data /workspace/media /run/sky-proxy /tmp/.X11-unix \
  && useradd -m -u 10001 skyuser \
  && chown -R skyuser:skyuser /workspace /run/sky-proxy \
  && chmod 1777 /workspace /tmp/.X11-unix
 
+COPY docker/camoufox-launcher.py /usr/local/bin/camoufox-browser
 COPY docker/slot-entrypoint.sh /usr/local/bin/slot-entrypoint.sh
-RUN chmod +x /usr/local/bin/slot-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/camoufox-browser /usr/local/bin/slot-entrypoint.sh \
+ && ln -sf /usr/local/bin/camoufox-browser /usr/local/bin/camoufox \
+ && ln -sf /usr/local/bin/camoufox-browser /usr/bin/camoufox \
+ && ln -sf /usr/local/bin/camoufox-browser /usr/local/bin/camoucat \
+ && ln -sf /usr/local/bin/camoufox-browser /usr/bin/camoucat
 
 USER skyuser
 WORKDIR /workspace

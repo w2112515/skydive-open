@@ -14,6 +14,7 @@ Why Hydrated Disk Memory instead of 500 Always-On Resident Super-Agent Processes
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -52,6 +53,15 @@ def proxy_asn_group(proxy_url: str | None) -> str:
     return f"host:{host}"
 
 
+def _sample_shifted_lognormal_gap(r: random.Random, lo: float, hi: float) -> float:
+    """Shifted Log-Normal human inter-arrival gap: guaranteed `>= lo`, heavy-tailed without uniform boxcar peaks."""
+    span = max(0.0, hi - lo)
+    if span <= 1e-6:
+        return lo
+    ln_factor = math.exp(r.gauss(0.0, 0.52))
+    return lo + min(span * 2.1, span * 0.48 * ln_factor)
+
+
 def compute_poisson_schedule(
     proxy_groups: list[str],
     *,
@@ -61,7 +71,7 @@ def compute_poisson_schedule(
     initial_delay: bool = False,
     rng: random.Random | None = None,
 ) -> list[float]:
-    """Compute human-like staggered `not_before_ts` per `proxy_group` (prevents millisecond burst bans)."""
+    """Compute human-like shifted Log-Normal staggered `not_before_ts` per `proxy_group`."""
     r = rng or random.Random()
     lo = max(0.0, float(stagger_min_s))
     hi = max(lo, float(stagger_max_s))
@@ -73,14 +83,14 @@ def compute_poisson_schedule(
     for grp in proxy_groups:
         if grp not in group_cursor:
             if initial_delay:
-                t_next = base_ts + r.uniform(lo, hi)
+                t_next = base_ts + _sample_shifted_lognormal_gap(r, lo, hi)
             else:
                 # Subtle inter-group offset (0..min(8s, hi*0.2)) so distinct proxies also avoid exact same-millisecond start
                 t_next = base_ts + (r.uniform(0.0, min(8.0, hi * 0.2)) if group_cursor else 0.0)
             group_cursor[grp] = t_next
             schedule.append(round(t_next, 3))
         else:
-            t_next = group_cursor[grp] + r.uniform(lo, hi)
+            t_next = group_cursor[grp] + _sample_shifted_lognormal_gap(r, lo, hi)
             group_cursor[grp] = t_next
             schedule.append(round(t_next, 3))
     return schedule
@@ -253,16 +263,18 @@ def plan_and_enqueue_campaign(
     norm_site = (site or "generic").strip().lower()
     _, intent_sig, required_slots = canonicalize_goal_template(norm_site, tpl)
 
-    # Lock a uniform realistic resolution across the campaign bucket so Canary #1's compiled playbook hits 100%!
-    if viewport and len(viewport) >= 2:
-        camp_win = (int(viewport[0]), int(viewport[1]))
+    # Preserve native hardware resolution of existing profiles (NEVER mutate an existing account's screen geometry!).
+    # Only apply explicit `viewport` override when auto-creating brand-new profiles.
+    explicit_win = (int(viewport[0]), int(viewport[1])) if (viewport and len(viewport) >= 2) else None
+    first_p = str(targets[0].get("profile") or "").strip()
+    if first_p and profile_store.exists(first_p, tenant_id=tenant_id):
+        canary_win = profile_store.load(first_p, tenant_id=tenant_id).window or (1440, 900)
+    elif explicit_win is not None:
+        canary_win = explicit_win
     else:
-        first_p = str(targets[0].get("profile") or "").strip()
-        if first_p and profile_store.exists(first_p, tenant_id=tenant_id):
-            camp_win = profile_store.load(first_p, tenant_id=tenant_id).window or (1366, 768)
-        else:
-            camp_win = pick_realistic_resolution(f"{tenant_id}:campaign:{norm_site}")
-    vp_bucket = format_viewport_bucket(camp_win)
+        first_os = str(targets[0].get("os_fingerprint") or "").strip().lower() or None
+        canary_win = pick_realistic_resolution(f"{tenant_id}:{first_p or 'canary'}", os_fingerprint=first_os)
+    vp_bucket = format_viewport_bucket(canary_win)
 
     seen_profiles: set[str] = set()
     prepared: list[dict[str, Any]] = []
@@ -279,12 +291,21 @@ def plan_and_enqueue_campaign(
         if missing:
             raise ValueError(f"target {pname!r} missing required template params: {missing}")
 
+        already_existed = profile_store.exists(pname, tenant_id=tenant_id)
         prof = profile_store.load(pname, tenant_id=tenant_id)
-        prof.window = camp_win
-        prof.viewport = camp_win
         for opt_k in ("proxy", "browser_engine", "os_fingerprint", "mailbox_ref", "timezone_id", "locale", "start_url"):
             if opt_k in raw_t and raw_t[opt_k] is not None:
                 setattr(prof, opt_k, raw_t[opt_k])
+        if not already_existed:
+            if explicit_win is not None:
+                prof.window = explicit_win
+                prof.viewport = explicit_win
+            else:
+                native_res = pick_realistic_resolution(
+                    f"{tenant_id}:{pname}", os_fingerprint=prof.os_fingerprint
+                )
+                prof.window = native_res
+                prof.viewport = native_res
         profile_store.save(prof, tenant_id=tenant_id)
 
         p_group = proxy_asn_group(prof.proxy)

@@ -43,7 +43,22 @@ _FORBIDDEN_BROWSER_FLAGS = (
     "--enable-automation",
 )
 
-# Dedicated spare X11 keycode used for dynamic Unicode keysym remapping on short non-ASCII inputs
+_NON_PROSE_TOKEN_RE = re.compile(r"[/\\{}\[\]<>=$#|~`@^&_]|--|\.[A-Za-z0-9]{2,5}\b")
+
+
+def is_natural_prose_for_typo(text: str) -> bool:
+    """Return True strictly for natural English prose sentences (never paths, CLI, JSON, URLs, or passphrases)."""
+    if not text or len(text) < 24 or not all(ord(c) < 128 for c in text):
+        return False
+    if "@" in text or "://" in text or _NON_PROSE_TOKEN_RE.search(text):
+        return False
+    alpha_words = re.findall(r"\b[A-Za-z]{2,}\b", text)
+    if len(alpha_words) < 4 or text.count(" ") < 3:
+        return False
+    # Lowercase passphrases (`correct horse battery staple`) lack uppercase & prose punctuation; prose has them.
+    if not re.search(r"[A-Z.,!?;:]", text):
+        return False
+    return True
 _DYNAMIC_KEYCODE = 247
 
 
@@ -113,19 +128,111 @@ def _load_xlib():
     return X, XK, xdisplay, xtest
 
 
+def _is_python_cli_wrapper(path_str: str) -> bool:
+    """Return True if `path_str` is the PyPI `camoufox.cli` Click installer wrapper rather than the browser."""
+    try:
+        p = Path(path_str)
+        if not p.is_file() or p.stat().st_size > 16384:
+            return False
+        head = p.read_bytes()[:512]
+        return b"camoufox.cli" in head or b"camoucat.cli" in head
+    except OSError:
+        return False
+
+
 def find_browser(engine: str = "chromium") -> str:
     eng = (engine or "chromium").lower()
     if eng == "camoufox":
-        for name in ("camoufox", "camoufox-browser", "camoufox-bin", "firefox-camoufox", "firefox"):
-            p = shutil.which(name)
-            if p:
+        import glob as _glob
+
+        # 1. Prefer container launcher & compiled engine binaries first
+        for name in (
+            "camoufox-browser",
+            "/opt/camoufox/camou-real-bin",
+            "camoucat-bin",
+            "camoufox-bin",
+        ):
+            p = name if (name.startswith("/") and os.path.exists(name)) else shutil.which(name)
+            if p and os.access(p, os.X_OK) and not _is_python_cli_wrapper(p):
                 return p
-        raise RuntimeError("Camoufox binary not found on PATH")
+
+        # 2. Check standard `/opt/camoufox` and user cache directories (`~/.cache/camoucat`, `~/.cache/camoufox`)
+        home = os.path.expanduser("~")
+        for pat in (
+            "/opt/camoufox/**/camoucat-bin",
+            "/opt/camoufox/**/camoufox-bin",
+            f"{home}/.cache/camoucat/**/camoucat-bin",
+            f"{home}/.cache/camoufox/**/camoucat-bin",
+            f"{home}/.cache/camoufox/**/camoufox-bin",
+        ):
+            for hit in sorted(_glob.glob(pat, recursive=True)):
+                if os.path.isfile(hit) and os.access(hit, os.X_OK):
+                    return hit
+
+        # 3. Fallback PATH names while skipping PyPI `camoufox.cli` Click wrapper
+        for name in ("camoucat", "camoufox", "firefox-camoufox", "firefox"):
+            p = shutil.which(name)
+            if p and not _is_python_cli_wrapper(p):
+                return p
+        raise RuntimeError("Camoufox/Camoucat binary not found on PATH or cache")
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
         p = shutil.which(name)
         if p:
             return p
     raise RuntimeError("no Chrome/Chromium binary found")
+
+
+def ensure_chromium_clean_prefs(user_data_dir: Path | str) -> None:
+    """Suppress Chromium native `Save password?`, Autofill, Translate, and crash-restore bubbles natively."""
+    default_dir = Path(user_data_dir) / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    prefs_path = default_dir / "Preferences"
+    prefs: dict[str, Any] = {}
+    if prefs_path.exists():
+        try:
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except ValueError:
+            prefs = {}
+    prefs["credentials_enable_service"] = False
+    prefs["credentials_enable_autosignin"] = False
+    prof_sec = prefs.get("profile")
+    if not isinstance(prof_sec, dict):
+        prof_sec = {}
+    prof_sec["password_manager_enabled"] = False
+    prof_sec["password_manager_leak_detection"] = False
+    prof_sec["exit_type"] = "Normal"
+    prof_sec["exited_cleanly"] = True
+    prefs["profile"] = prof_sec
+    af_sec = prefs.get("autofill")
+    if not isinstance(af_sec, dict):
+        af_sec = {}
+    af_sec["profile_enabled"] = False
+    af_sec["credit_card_enabled"] = False
+    prefs["autofill"] = af_sec
+    tr_sec = prefs.get("translate")
+    if not isinstance(tr_sec, dict):
+        tr_sec = {}
+    tr_sec["enabled"] = False
+    prefs["translate"] = tr_sec
+    prefs_path.write_text(json.dumps(prefs, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
+def derive_biometric_persona(seed_key: str) -> dict[str, float]:
+    """Derive a lifelong per-account human motor persona (consistent within account, diverse across fleet)."""
+    import hashlib as _hashlib
+    digest = _hashlib.sha256(f"sky-motor-v1::{seed_key}".encode("utf-8")).digest()
+    u = [b / 255.0 for b in digest[:8]]
+    return {
+        "ikd_mean_s": round(0.050 + 0.052 * u[0], 4),      # 50..102ms mean inter-key interval
+        "ikd_tau_s": round(0.015 + 0.028 * u[1], 4),       # Ex-Gaussian thinking tail
+        "arc_bias": round(-0.32 + 0.64 * u[2], 4),         # Handedness lateral curvature bias
+        "typo_prob": round(0.008 + 0.016 * u[3], 4),       # 0.8%..2.4% natural neighbor-key typo + BackSpace
+        "read_wpm": round(195.0 + 115.0 * u[4], 1),        # Reading dwell speed
+        "scroll_bursts": float(2 + int(u[5] * 2.99)),      # 2..4 damped sub-scroll bursts
+        "ascii_type_limit": 280.0,
+    }
 
 
 def configure_camoufox_profile_dir(
@@ -206,13 +313,32 @@ def configure_camoufox_profile_dir(
         ])
     user_js.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
 
+    # Seed valid Gecko profile files (`times.json` + `prefs.js`) so Camoucat/Firefox never pops `Profile Missing`
+    times_p = bpath / "times.json"
+    if not times_p.exists():
+        times_p.write_text(json.dumps({"created": int(time.time() * 1000), "firstUse": None}) + "\n", encoding="utf-8")
+    prefs_p = bpath / "prefs.js"
+    if not prefs_p.exists():
+        prefs_p.write_text(
+            'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+            'user_pref("toolkit.startup.max_resumed_crashes", -1);\n'
+            'user_pref("browser.sessionstore.resume_from_crash", false);\n'
+            'user_pref("signon.rememberSignons", false);\n'
+            'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n',
+            encoding="utf-8",
+        )
+
     env_map: dict[str, str] = {
+        "CAMOU_CONFIG": cfg_json,
         "CAMOUFOX_CONFIG": cfg_json,
         "SKY_OS_FINGERPRINT": os_fp,
+        "MOZ_LEGACY_PROFILES": "1",
     }
-    step = 2048
+    step = 2047
     for idx, off in enumerate(range(0, len(cfg_json), step), 1):
-        env_map[f"CAMOUFOX_CONFIG_{idx}"] = cfg_json[off:off + step]
+        chunk = cfg_json[off:off + step]
+        env_map[f"CAMOU_CONFIG_{idx}"] = chunk
+        env_map[f"CAMOUFOX_CONFIG_{idx}"] = chunk
     return cfg_json, env_map
 
 
@@ -223,7 +349,7 @@ def clean_singleton_locks(user_data_dir: str | Path) -> list[str]:
         return []
     removed: list[str] = []
     my_host = os.uname().nodename
-    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", ".parentlock", "lock"):
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", ".parentlock", "parent.lock", "lock"):
         p = root / name
         if not (p.exists() or p.is_symlink()):
             continue
@@ -370,7 +496,17 @@ def sample_box_point(
     return max(1.0, min(width - 2.0, cx)), max(1.0, min(height - 2.0, cy))
 
 
-def _split_paste_chunks(text: str, max_chunk: int = 72) -> list[str]:
+_QWERTY_NEIGHBORS: dict[str, str] = {
+    "a": "sqz", "b": "vghn", "c": "xdfv", "d": "serfcx", "e": "wsdr",
+    "f": "drtgvc", "g": "ftyhbv", "h": "gyujnb", "i": "ujko", "j": "huikmn",
+    "k": "jiolm", "l": "kop", "m": "njk", "n": "bhjm", "o": "iklp",
+    "p": "ol", "q": "wa", "r": "edft", "s": "awedxz", "t": "rfgy",
+    "u": "yhji", "v": "cfgb", "w": "qase", "x": "zsdc", "y": "tghu", "z": "asx",
+}
+_LEFT_HAND_CHARS = frozenset("qwertasdfgzxcvb12345")
+
+
+def _split_paste_chunks(text: str, max_chunk: int = 36) -> list[str]:
     """Split long or non-ASCII copy into natural sentence/line chunks for human-paced clipboard paste."""
     if len(text) <= max_chunk:
         return [text]
@@ -404,7 +540,8 @@ class Desktop:
                  *, seed: int | None = None, speed: float = 1.0,
                  allowed_apps: list[str] | None = None,
                  socket_dir: str | Path = "/tmp/.X11-unix",
-                 manage_xvfb: bool = True):
+                 manage_xvfb: bool = True,
+                 persona_seed: str | None = None):
         self.width = int(width)
         self.height = int(height)
         self._display_name = display
@@ -416,6 +553,7 @@ class Desktop:
         self._procs: list[subprocess.Popen] = []
         self._bridges: list[Any] = []
         self.rng = random.Random(seed)
+        self.persona = derive_biometric_persona(persona_seed or str(seed or display or "default"))
         self.speed = max(0.05, float(speed))
         self._x = self.width * 0.5
         self._y = self.height * 0.5
@@ -463,6 +601,7 @@ class Desktop:
             raise ValueError("display must be specified when manage_xvfb=False")
         # Instance-scoped X11 connection: NEVER overwrite process-wide os.environ["DISPLAY"]
         self.xd = xdisplay.Display(self._display_name)
+        self._ensure_xfixes()
         if capture:
             try:
                 self.start_capture()
@@ -883,6 +1022,7 @@ class Desktop:
 
         clean_singleton_locks(user_data_dir)
         Path(user_data_dir).mkdir(parents=True, exist_ok=True)
+        self.expect_visual_jump(5.0)
 
         proxy_url = proxy
         if proxy and ("@" in proxy or proxy.lower().startswith("socks5://")):
@@ -915,7 +1055,8 @@ class Desktop:
             env_extra.update(cam_env)
             args = [
                 exe,
-                "--profile", str(user_data_dir),
+                "-no-remote",
+                "-profile", str(user_data_dir),
                 "--width", str(self.width),
                 "--height", str(self.height),
             ]
@@ -928,7 +1069,8 @@ class Desktop:
                 env_extra["ALL_PROXY"] = proxy_url
             return self.launch(args, cwd=download_dir, env_extra=env_extra)
 
-        # Memory-lean, keyring-consistent, zero-CDP native Chromium flags
+        # Memory-lean, keyring-consistent, save-password-bubble-free, zero-CDP native Chromium flags
+        ensure_chromium_clean_prefs(user_data_dir)
         args = [
             exe,
             f"--user-data-dir={user_data_dir}",
@@ -970,15 +1112,17 @@ class Desktop:
         return self.launch(args, cwd=download_dir, env_extra=env_extra)
 
     def wait_until_ready(self, timeout: float = 5.0) -> float:
-        """Replace blind `time.sleep(4~7)`: return as soon as the first non-uniform browser frame settles."""
+        """Replace blind `time.sleep(4~7)`: return once initial browser frame settles and clear startup jump latch."""
         t0 = time.time()
         while time.time() - t0 < timeout:
             with self._frame_lock:
                 g = self._cur_grid
             if g and (max(g) - min(g) > 18):
                 time.sleep(0.18)
+                self.abrupt_overlay_detected(clear=True)
                 return time.time() - t0
             time.sleep(0.10)
+        self.abrupt_overlay_detected(clear=True)
         return time.time() - t0
 
     # -- observation --------------------------------------------------------
@@ -1169,6 +1313,20 @@ class Desktop:
 
     def move_to(self, x: float, y: float, duration: float | None = None) -> list[tuple[float, float, float]]:
         pts = plan_mouse_trajectory(self._x, self._y, x, y, rng=self.rng, duration=duration)
+        bias = float(self.persona.get("arc_bias", 0.0))
+        dx, dy = float(x) - self._x, float(y) - self._y
+        dist = math.hypot(dx, dy)
+        if dist > 24.0 and abs(bias) > 0.02 and len(pts) > 3:
+            nx, ny = -dy / dist, dx / dist
+            n_pts = len(pts)
+            biased_pts: list[tuple[float, float, float]] = []
+            for idx, (px, py, dt) in enumerate(pts):
+                env = math.sin(math.pi * idx / max(1, n_pts - 1))
+                off = bias * min(18.0, dist * 0.045) * env
+                bx = max(0.0, min(self.width - 1.0, px + nx * off)) if idx < n_pts - 1 else px
+                by = max(0.0, min(self.height - 1.0, py + ny * off)) if idx < n_pts - 1 else py
+                biased_pts.append((bx, by, dt))
+            pts = biased_pts
         for idx, (px, py, dt) in enumerate(pts):
             self._emit_motion(px, py, sync=(idx == len(pts) - 1 or idx % 5 == 0))
             self._sleep(dt)
@@ -1257,18 +1415,24 @@ class Desktop:
                 return
             X, _, _, xtest = _load_xlib()
             button = 5 if dy > 0 else 4
-            remaining = abs(float(dy))
-            while remaining > 1:
-                step = min(remaining, self.rng.uniform(75, 165))
-                n = max(1, int(round(step / 100)))
-                for _ in range(n):
+            # Damped-inertia scroll decomposition (eliminates fixed `dy=400` uniform step signature)
+            total_px = abs(float(dy)) * self.rng.uniform(0.92, 1.09)
+            n_bursts = max(1, int(self.persona.get("scroll_bursts", 2.0))) if total_px >= 180.0 else 1
+            weights = [self.rng.uniform(0.6, 1.4) for _ in range(n_bursts)]
+            w_sum = sum(weights) or 1.0
+            for b_idx, w_part in enumerate(weights):
+                burst_px = total_px * (w_part / w_sum)
+                n_clicks = max(1, int(round(burst_px / 95.0)))
+                dt_base = self.rng.uniform(0.016, 0.036)
+                for k in range(n_clicks):
                     xtest.fake_input(self.xd, X.ButtonPress, button)
                     xtest.fake_input(self.xd, X.ButtonRelease, button)
                     self._flush()
-                    self._sleep(self.rng.uniform(0.025, 0.085))
+                    # Exponentially decaying wheel momentum within each flick
+                    self._sleep(min(0.14, dt_base * math.exp(0.24 * min(k, 6))))
                 self._sync()
-                remaining -= step
-                self._sleep(self.rng.uniform(0.045, 0.16))
+                if b_idx + 1 < n_bursts:
+                    self._sleep(self.rng.uniform(0.09, 0.28))
 
     # -- keyboard (with Unicode dynamic mapping + clipboard dual-mode) ------
     @staticmethod
@@ -1351,44 +1515,95 @@ class Desktop:
             self._sync()
             self._sleep(self.rng.uniform(0.025, 0.075))
 
-    def type_text(self, text: str) -> None:
-        """Dual-mode human input: never crashes on Chinese, Japanese, Korean, Emoji, or full-width punctuation."""
+    def type_text(self, text: str, *, allow_typo: bool = True) -> None:
+        """Biometric human input: Ex-Gaussian digraph typing up to 280 ASCII chars + CJK phrase cadence."""
         if not text:
             return
-        is_pure_ascii = all(ord(c) < 128 for c in text)
-
-        # Long copy or CJK/Emoji text -> chunked clipboard paste with natural human reading pauses
-        if (not is_pure_ascii or len(text) > 24):
-            chunks = _split_paste_chunks(text, max_chunk=72)
-            pasted_all = True
-            for idx, chunk in enumerate(chunks):
-                if self.write_clipboard(chunk) and (self.xd is None or shutil.which("xclip") or shutil.which("xsel")):
-                    self.press("ctrl+v")
-                    if idx + 1 < len(chunks):
-                        self._sleep(self.rng.uniform(0.22, 0.58))
-                else:
-                    pasted_all = False
-                    break
-            if pasted_all:
-                return
-
         if self.xd is None:
-            self._mem_clipboard = text
+            self.write_clipboard(text)
             return
 
-        # Character-by-character physical typing (with dynamic spare keycode fallback for Unicode)
-        for ch in text:
+        remaining = text
+        is_pure_ascii = all(ord(c) < 128 for c in remaining)
+        ascii_limit = int(self.persona.get("ascii_type_limit", 280.0))
+        looks_like_url = remaining.startswith(("http://", "https://")) and " " not in remaining.strip()
+
+        # CJK / Emoji / URLs / very long blocks -> natural phrase-sized IME/clipboard commits
+        if (not is_pure_ascii) or len(remaining) > ascii_limit or looks_like_url:
+            has_clip_tool = bool(shutil.which("xclip") or shutil.which("xsel"))
+            if has_clip_tool:
+                chunks = _split_paste_chunks(remaining, max_chunk=28 if not is_pure_ascii else 84)
+                failed_idx: int | None = None
+                for idx, chunk in enumerate(chunks):
+                    if self.write_clipboard(chunk):
+                        self.press("ctrl+v")
+                        if idx + 1 < len(chunks):
+                            base_pause = 0.16 + min(0.65, len(chunk) * 0.018)
+                            self._sleep(base_pause * self.rng.uniform(0.75, 1.32))
+                    else:
+                        failed_idx = idx
+                        break
+                if failed_idx is None:
+                    return
+                # Only physically type the unpasted remainder — never duplicate already-pasted leading chunks!
+                remaining = "".join(chunks[failed_idx:])
+                if not remaining:
+                    return
+                is_pure_ascii = all(ord(c) < 128 for c in remaining)
+
+        # Natural prose allows subtle neighbor-key typo + BackSpace repair; paths/CLI/JSON/credentials NEVER inject typos!
+        allow_organic_typo = bool(allow_typo) and is_natural_prose_for_typo(remaining)
+        typo_prob = float(self.persona.get("typo_prob", 0.014)) if allow_organic_typo else 0.0
+        ikd_mean = float(self.persona.get("ikd_mean_s", 0.068))
+        ikd_tau = float(self.persona.get("ikd_tau_s", 0.024))
+        prev_ch = ""
+
+        for idx, ch in enumerate(remaining):
             if ch == "\n":
                 self.press("enter")
+                prev_ch = ch
                 continue
             if ch == "\t":
                 self.press("tab")
+                prev_ch = ch
                 continue
+
+            # Subtle QWERTY neighbor slip followed by human reaction pause & BackSpace correction
+            low_ch = ch.lower()
+            if (
+                typo_prob > 0.0
+                and low_ch in _QWERTY_NEIGHBORS
+                and 2 <= idx <= len(remaining) - 3
+                and self.rng.random() < typo_prob
+            ):
+                wrong_ch = self.rng.choice(_QWERTY_NEIGHBORS[low_ch])
+                if ch.isupper():
+                    wrong_ch = wrong_ch.upper()
+                wks = self._unicode_keysym(wrong_ch)
+                wkc, wshift = self._keycode_for(wks)
+                self._tap(wkc, shift=wshift)
+                self._sleep(self.rng.uniform(0.14, 0.29))
+                self.press("backspace")
+                self._sleep(self.rng.uniform(0.06, 0.14))
+
             ks = self._unicode_keysym(ch)
             kc, shift = self._keycode_for(ks)
             self._tap(kc, shift=shift)
-            self._sleep(self.rng.uniform(0.038, 0.115))
-            if ch in " .,!?，。！？":
-                self._sleep(self.rng.uniform(0.06, 0.18))
-            elif self.rng.random() < 0.02:
-                self._sleep(self.rng.uniform(0.18, 0.45))
+
+            # Digraph-modulated Ex-Gaussian inter-key flight time (same-hand bigrams ~1.28x slower)
+            same_hand = (
+                prev_ch
+                and prev_ch.isalpha()
+                and ch.isalpha()
+                and ((prev_ch.lower() in _LEFT_HAND_CHARS) == (low_ch in _LEFT_HAND_CHARS))
+            )
+            mult = 1.28 if same_hand else 0.94
+            gauss_part = max(0.018, self.rng.gauss(ikd_mean * mult, ikd_mean * 0.22))
+            exp_tail = self.rng.expovariate(1.0 / max(0.005, ikd_tau))
+            self._sleep(min(0.36, gauss_part + min(0.18, exp_tail)))
+
+            if ch == " ":
+                self._sleep(self.rng.uniform(0.035, 0.11))
+            elif ch in ".,!?;:，。！？；":
+                self._sleep(self.rng.uniform(0.14, 0.38))
+            prev_ch = ch

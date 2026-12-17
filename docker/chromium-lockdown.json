@@ -15,9 +15,15 @@
   "DefaultDownloadDirectory": "/workspace/media",
   "PromptForDownloadLocation": false,
   "PasswordManagerEnabled": false,
+  "CredentialsEnableService": false,
+  "PasswordLeakDetectionEnabled": false,
+  "PasswordDismissCompromisedAlertEnabled": false,
   "AutofillAddressEnabled": false,
   "AutofillCreditCardEnabled": false,
   "TranslateEnabled": false,
+  "PromotionalTabsEnabled": false,
+  "DefaultBrowserSettingEnabled": false,
+  "ShowFullUrlsInAddressBar": true,
   "MetricsReportingEnabled": false,
   "BackgroundModeEnabled": false
 }

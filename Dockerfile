@@ -26,7 +26,8 @@ RUN apt-get update \
 
 COPY docker/chromium-lockdown.json /etc/chromium/policies/managed/lockdown.json
 COPY docker/slot-entrypoint.sh /usr/local/bin/slot-entrypoint.sh
-RUN chmod +x /usr/local/bin/slot-entrypoint.sh
+RUN chmod 0644 /etc/chromium/policies/managed/lockdown.json \
+ && chmod 0755 /usr/local/bin/slot-entrypoint.sh
 
 USER skyuser
 WORKDIR /workspace

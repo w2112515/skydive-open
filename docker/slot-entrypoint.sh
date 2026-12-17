@@ -7,10 +7,12 @@ WIDTH="${SKY_WIDTH:-1366}"
 HEIGHT="${SKY_HEIGHT:-768}"
 DISPLAY_NUM="${SKY_DISPLAY_NUM:-99}"
 export DISPLAY=":${DISPLAY_NUM}"
-export HOME="${HOME:-/tmp}"
+export HOME="${HOME:-/tmp/skyhome}"
 
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}" 2>/dev/null || true
-mkdir -p /tmp/.X11-unix /workspace/browser_data /workspace/media 2>/dev/null || true
+mkdir -p "${HOME}/.cache" "${HOME}/.mozilla/firefox" "${HOME}/.camoucat" \
+         /tmp/.X11-unix /workspace/browser_data /workspace/media 2>/dev/null || true
+chmod 0700 "${HOME}" 2>/dev/null || true
 chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 
 Xvfb "${DISPLAY}" -screen 0 "${WIDTH}x${HEIGHT}x24" -nolisten tcp -ac &

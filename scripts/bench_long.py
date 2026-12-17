@@ -92,6 +92,9 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
             playbook_hit=result_out.get("playbook_hit", False),
             seconds=round(time.time() - t0, 1),
             ds_calls=p.usage["calls"],
+            ds_in_tok=p.usage["input_tokens"],
+            ds_cache_tok=p.usage["cache_read_input_tokens"],
+            ds_uncached_tok=p.usage.get("uncached_input_tokens", 0),
             ds_cache_ratio=round(p.usage["cache_read_input_tokens"] / in_tok, 3) if p.usage["calls"] else 1.0,
             jev_calls=j.usage["calls"] if j else 0,
         )

@@ -246,6 +246,20 @@ CREATE TABLE IF NOT EXISTS visual_playbooks (
   UNIQUE(tenant_id, site, intent_sig, viewport_bucket)
 );
 
+CREATE TABLE IF NOT EXISTS visual_skills (
+  skill_key TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  site TEXT NOT NULL,
+  skill_name TEXT NOT NULL,
+  params_json TEXT NOT NULL DEFAULT '[]',
+  postcondition_kind TEXT NOT NULL DEFAULT 'screen_changed',
+  variants_json TEXT NOT NULL,
+  runs INTEGER NOT NULL DEFAULT 0,
+  hits INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tenant_id, site, skill_name)
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status_site ON tasks(status, site, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_campaign ON tasks(campaign_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_profile ON tasks(tenant_id, profile, status);
@@ -450,6 +464,8 @@ class TaskStore:
     ) -> dict | None:
         """Atomically claim the next queued task with WFQ tenant fairness + per-profile exclusivity."""
         with self._lock:
+            if self.conn.in_transaction:
+                self.conn.commit()
             prev_iso = self.conn.isolation_level
             self.conn.isolation_level = None
             try:
@@ -641,6 +657,66 @@ class TaskStore:
             row = self.conn.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone()
             return bool(row and row["status"] == "running")
 
+    def last_ended_assignment_status(self, task_id: int) -> str | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status FROM assignments WHERE task_id=? AND status != 'running' ORDER BY id DESC LIMIT 1",
+                (int(task_id),),
+            ).fetchone()
+            return str(row["status"]) if row else None
+
+    def defer_task_for_cooldown(
+        self,
+        task_id: int,
+        retry_after_s: float,
+        *,
+        assignment_id: int | None = None,
+        reason: str = "rate_limited",
+        max_deferrals: int = 3,
+    ) -> bool:
+        """Return task to `'queued'` with `not_before_ts` so rate-limited accounts release slots in 0 Tokens.
+
+        Returns `False` if the task has already hit `max_deferrals` so caller can mark it `'blocked'`.
+        """
+        now_iso = _now()
+        wake_ts = round(time.time() + max(10.0, min(7200.0, float(retry_after_s))), 2)
+        with self._lock:
+            prev_n = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM assignments WHERE task_id=? AND status='cooldown_deferred'",
+                    (int(task_id),),
+                ).fetchone()[0]
+            )
+            if prev_n >= int(max_deferrals):
+                return False
+            rep = json.dumps(
+                {
+                    "status": "cooldown_deferred",
+                    "retry_at_ts": wake_ts,
+                    "deferral_count": prev_n + 1,
+                    "reason": str(reason)[:180],
+                },
+                ensure_ascii=False,
+            )
+            if assignment_id is not None:
+                self.conn.execute(
+                    "UPDATE assignments SET status='cooldown_deferred', ended_at=?, report=? WHERE id=?",
+                    (now_iso, rep, int(assignment_id)),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE assignments SET status='cooldown_deferred', ended_at=?, report=? "
+                    "WHERE task_id=? AND status='running'",
+                    (now_iso, rep, int(task_id)),
+                )
+            self.conn.execute(
+                "UPDATE tasks SET status='queued', not_before_ts=?, report=?, updated_at=? WHERE id=?",
+                (wake_ts, rep, now_iso, int(task_id)),
+            )
+            self.conn.commit()
+        notify_task_state_change()
+        return True
+
     def add_step(
         self,
         task_id: int,
@@ -672,6 +748,23 @@ class TaskStore:
     def list_steps(self, task_id: int) -> list[dict]:
         with self._lock:
             rows = self.conn.execute("SELECT * FROM steps WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_active_epoch_steps(self, task_id: int) -> list[dict]:
+        """Return steps strictly AFTER the latest `'cooldown_deferred'` assignment so fresh retries never mix stale steps."""
+        with self._lock:
+            cd_row = self.conn.execute(
+                "SELECT MAX(id) AS max_cd_id FROM assignments WHERE task_id=? AND status='cooldown_deferred'",
+                (int(task_id),),
+            ).fetchone()
+            max_cd_id = int(cd_row["max_cd_id"]) if (cd_row and cd_row["max_cd_id"] is not None) else None
+            if max_cd_id is None:
+                rows = self.conn.execute("SELECT * FROM steps WHERE task_id=? ORDER BY id", (int(task_id),)).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM steps WHERE task_id=? AND assignment_id IS NOT NULL AND assignment_id > ? ORDER BY id",
+                    (int(task_id), max_cd_id),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     # -- reads (tenant-scoped when `tenant_id` is passed) -------------------
@@ -1126,8 +1219,11 @@ class TaskStore:
                 "version, playbook_json, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(tenant_id, site, intent_sig, viewport_bucket) DO UPDATE SET "
-                "playbook_id=excluded.playbook_id, semantic_sop=excluded.semantic_sop, version=excluded.version, "
-                "playbook_json=excluded.playbook_json, updated_at=excluded.updated_at",
+                "playbook_id=excluded.playbook_id, semantic_sop=excluded.semantic_sop, "
+                "runs=CASE WHEN excluded.version > visual_playbooks.version THEN 0 ELSE visual_playbooks.runs END, "
+                "hits=CASE WHEN excluded.version > visual_playbooks.version THEN 0 ELSE visual_playbooks.hits END, "
+                "fallbacks=CASE WHEN excluded.version > visual_playbooks.version THEN 0 ELSE visual_playbooks.fallbacks END, "
+                "version=excluded.version, playbook_json=excluded.playbook_json, updated_at=excluded.updated_at",
                 (
                     scoped_id,
                     tid,
@@ -1155,14 +1251,14 @@ class TaskStore:
         with self._lock:
             if vb and vb != "any":
                 row = self.conn.execute(
-                    "SELECT playbook_json FROM visual_playbooks "
+                    "SELECT playbook_json, version, runs, hits, fallbacks FROM visual_playbooks "
                     "WHERE tenant_id=? AND site=? AND intent_sig=? AND viewport_bucket IN (?, 'any') "
                     "ORDER BY (viewport_bucket = ?) DESC, hits DESC, updated_at DESC LIMIT 1",
                     (tenant_id, norm_site, intent_sig, vb, vb),
                 ).fetchone()
             else:
                 row = self.conn.execute(
-                    "SELECT playbook_json FROM visual_playbooks "
+                    "SELECT playbook_json, version, runs, hits, fallbacks FROM visual_playbooks "
                     "WHERE tenant_id=? AND site=? AND intent_sig=? "
                     "ORDER BY (viewport_bucket = 'any') DESC, hits DESC, updated_at DESC LIMIT 1",
                     (tenant_id, norm_site, intent_sig),
@@ -1170,9 +1266,14 @@ class TaskStore:
             if not row:
                 return None
             try:
-                return json.loads(row["playbook_json"])
+                pb = json.loads(row["playbook_json"])
             except ValueError:
                 return None
+            pb["version"] = int(row["version"])
+            pb["runs"] = int(row["runs"])
+            pb["hits"] = int(row["hits"])
+            pb["fallbacks"] = int(row["fallbacks"])
+            return pb
 
     def record_playbook_run(self, playbook_id: str, *, hit: bool, tenant_id: str | None = None) -> None:
         with self._lock:
@@ -1199,6 +1300,253 @@ class TaskStore:
                 (tenant_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def find_compatible_playbook(
+        self,
+        site: str,
+        intent_sig: str,
+        *,
+        tenant_id: str = "default",
+        viewport_bucket: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Resolve exact `(intent_sig, viewport_bucket)` first, then canonical `{p0}` / cross-viewport Landmark match."""
+        exact = self.get_playbook(site, intent_sig, tenant_id=tenant_id, viewport_bucket=viewport_bucket)
+        if exact is not None:
+            return exact
+
+        from .playbook import canonical_positional_intent_sig
+
+        norm_site = (site or "generic").strip().lower()
+        vb = (viewport_bucket or "any").strip().lower()
+        target_canon = canonical_positional_intent_sig(intent_sig)
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT viewport_bucket, version, hits, runs, fallbacks, playbook_json FROM visual_playbooks "
+                "WHERE tenant_id=? AND site=? ORDER BY (viewport_bucket = ?) DESC, hits DESC, updated_at DESC",
+                (tenant_id, norm_site, vb),
+            ).fetchall()
+        for r in rows:
+            try:
+                pb = json.loads(r["playbook_json"])
+            except ValueError:
+                continue
+            pb_canon = pb.get("canonical_sig") or canonical_positional_intent_sig(str(pb.get("intent_sig") or ""))
+            if pb_canon == target_canon:
+                pb["version"] = int(r["version"])
+                pb["runs"] = int(r["runs"])
+                pb["hits"] = int(r["hits"])
+                pb["fallbacks"] = int(r["fallbacks"])
+                return pb
+        return None
+
+    # -- TR-CSA Polymorphic Micro-Skills (`GuardedVisualSkill` Registry) ----
+    def upsert_visual_skill(
+        self,
+        tenant_id: str,
+        site: str,
+        skill_def: dict[str, Any],
+        *,
+        viewport: tuple[int, int] | list[int] | None = None,
+        mined: bool = False,
+    ) -> str:
+        from .skills import sanitize_skill_name
+
+        tid = str(tenant_id or "default")
+        norm_site = (site or skill_def.get("site") or "generic").strip().lower()
+        sname = sanitize_skill_name(str(skill_def.get("skill_name") or ""))
+        params = [sanitize_skill_name(str(p)) for p in (skill_def.get("params") or [])[:8]]
+        post_kind = sanitize_skill_name(str(skill_def.get("postcondition_kind") or "screen_changed"))
+        steps = list(skill_def.get("steps") or [])
+        vp_list = [int(viewport[0]), int(viewport[1])] if (viewport and len(viewport) >= 2) else skill_def.get("viewport")
+        step_sig = hashlib.sha1(
+            json.dumps(
+                [(s.get("op"), s.get("target_template"), s.get("key"), vp_list) for s in steps],
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        init_count = 1 if mined else 2
+        new_var = {
+            "variant_id": f"v_{step_sig}",
+            "viewport": vp_list,
+            "steps": steps,
+            "runs": init_count,
+            "hits": init_count,
+        }
+        skey = f"{tid}||{norm_site}||{sname}"
+        now = _now()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT variants_json, runs, hits FROM visual_skills WHERE tenant_id=? AND site=? AND skill_name=?",
+                (tid, norm_site, sname),
+            ).fetchone()
+            if row is None:
+                variants = [new_var]
+                self.conn.execute(
+                    "INSERT INTO visual_skills(skill_key, tenant_id, site, skill_name, params_json, "
+                    "postcondition_kind, variants_json, runs, hits, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        skey,
+                        tid,
+                        norm_site,
+                        sname,
+                        json.dumps(params, ensure_ascii=False),
+                        post_kind,
+                        json.dumps(variants, ensure_ascii=False),
+                        init_count,
+                        init_count,
+                        now,
+                    ),
+                )
+            else:
+                try:
+                    variants = list(json.loads(row["variants_json"]) or [])
+                except ValueError:
+                    variants = []
+                replaced = False
+                for idx, v in enumerate(variants):
+                    if v.get("variant_id") == new_var["variant_id"]:
+                        variants[idx] = {
+                            **v,
+                            "steps": steps,
+                            "viewport": vp_list or v.get("viewport"),
+                            "runs": int(v.get("runs", 0)) + 1,
+                            "hits": int(v.get("hits", 0)) + 1,
+                        }
+                        replaced = True
+                        break
+                if not replaced:
+                    if len(variants) >= 4:
+                        # Evict lowest empirical hit-rate variant to bound Polymorphic Inline Cache at K<=4
+                        worst_i = min(
+                            range(len(variants)),
+                            key=lambda i: (float(variants[i].get("hits", 0)) + 1.0)
+                            / (float(variants[i].get("runs", 0)) + 2.0),
+                        )
+                        variants[worst_i] = {**new_var, "runs": 1, "hits": 1}
+                    else:
+                        variants.append({**new_var, "runs": 1, "hits": 1})
+                self.conn.execute(
+                    "UPDATE visual_skills SET params_json=?, postcondition_kind=?, variants_json=?, "
+                    "runs=runs+1, hits=hits+1, updated_at=? "
+                    "WHERE tenant_id=? AND site=? AND skill_name=?",
+                    (
+                        json.dumps(params, ensure_ascii=False),
+                        post_kind,
+                        json.dumps(variants, ensure_ascii=False),
+                        now,
+                        tid,
+                        norm_site,
+                        sname,
+                    ),
+                )
+            self.conn.commit()
+        return skey
+
+    def get_visual_skill(
+        self,
+        site: str,
+        skill_name: str,
+        *,
+        tenant_id: str = "default",
+    ) -> dict[str, Any] | None:
+        from .skills import sanitize_skill_name
+
+        norm_site = (site or "generic").strip().lower()
+        sname = sanitize_skill_name(skill_name)
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM visual_skills WHERE tenant_id=? AND site=? AND skill_name=?",
+                (tenant_id, norm_site, sname),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["params"] = json.loads(d.get("params_json") or "[]")
+        except ValueError:
+            d["params"] = []
+        try:
+            d["variants"] = json.loads(d.get("variants_json") or "[]")
+        except ValueError:
+            d["variants"] = []
+        return d
+
+    def list_visual_skills(
+        self,
+        site: str,
+        *,
+        tenant_id: str = "default",
+        promoted_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        from .skills import wilson_lower_bound
+
+        norm_site = (site or "generic").strip().lower()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM visual_skills WHERE tenant_id=? AND site=? ORDER BY skill_name ASC",
+                (tenant_id, norm_site),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["params"] = json.loads(d.get("params_json") or "[]")
+            except ValueError:
+                d["params"] = []
+            try:
+                d["variants"] = json.loads(d.get("variants_json") or "[]")
+            except ValueError:
+                d["variants"] = []
+            d["wilson_lb"] = wilson_lower_bound(int(d.get("hits", 0)), int(d.get("runs", 0)))
+            if promoted_only and (int(d.get("runs", 0)) < 2 or d["wilson_lb"] < 0.40):
+                continue
+            out.append(d)
+        return out
+
+    def record_visual_skill_run(
+        self,
+        site: str,
+        skill_name: str,
+        *,
+        hit: bool,
+        variant_index: int | None = None,
+        tenant_id: str = "default",
+    ) -> None:
+        from .skills import sanitize_skill_name
+
+        norm_site = (site or "generic").strip().lower()
+        sname = sanitize_skill_name(skill_name)
+        now = _now()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT variants_json, runs, hits FROM visual_skills WHERE tenant_id=? AND site=? AND skill_name=?",
+                (tenant_id, norm_site, sname),
+            ).fetchone()
+            if not row:
+                return
+            try:
+                variants = list(json.loads(row["variants_json"]) or [])
+            except ValueError:
+                variants = []
+            if variant_index is not None and 0 <= int(variant_index) < len(variants):
+                v = dict(variants[int(variant_index)])
+                v["runs"] = int(v.get("runs", 0)) + 1
+                if hit:
+                    v["hits"] = int(v.get("hits", 0)) + 1
+                variants[int(variant_index)] = v
+            self.conn.execute(
+                "UPDATE visual_skills SET runs=runs+1, hits=hits+?, variants_json=?, updated_at=? "
+                "WHERE tenant_id=? AND site=? AND skill_name=?",
+                (
+                    1 if hit else 0,
+                    json.dumps(variants, ensure_ascii=False),
+                    now,
+                    tenant_id,
+                    norm_site,
+                    sname,
+                ),
+            )
+            self.conn.commit()
 
     # -- Campaigns & Tenant Account Roster ----------------------------------
     def create_campaign(

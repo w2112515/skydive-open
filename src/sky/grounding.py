@@ -7,6 +7,8 @@ from __future__ import annotations
 import io
 import os
 import re
+import shutil
+import subprocess
 from typing import Any, Callable
 
 from PIL import Image, ImageDraw
@@ -19,6 +21,38 @@ except Exception:  # pragma: no cover
     pytesseract = None
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+")
+_CACHED_TESS_LANG: str | None = None
+
+
+def get_tesseract_lang() -> str:
+    """Detect once per process whether `chi_sim` is installed so Linux containers OCR CJK + English cleanly."""
+    global _CACHED_TESS_LANG
+    if _CACHED_TESS_LANG is not None:
+        return _CACHED_TESS_LANG
+    if pytesseract is not None:
+        try:
+            langs = set(pytesseract.get_languages(config="") or [])
+            _CACHED_TESS_LANG = "eng+chi_sim" if "chi_sim" in langs else "eng"
+            return _CACHED_TESS_LANG
+        except Exception:  # noqa: BLE001
+            pass
+    tess_bin = shutil.which("tesseract")
+    if tess_bin:
+        try:
+            proc = subprocess.run(
+                [tess_bin, "--list-langs"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=1.5,
+                check=False,
+            )
+            out = proc.stdout.decode("utf-8", errors="ignore")
+            _CACHED_TESS_LANG = "eng+chi_sim" if "chi_sim" in out.split() else "eng"
+            return _CACHED_TESS_LANG
+        except Exception:  # noqa: BLE001
+            pass
+    _CACHED_TESS_LANG = "eng"
+    return _CACHED_TESS_LANG
 
 
 def normalize_box_01(box: dict | list | tuple | None) -> dict[str, float] | None:
@@ -119,21 +153,35 @@ def map_crop_point_to_screen(
     return px, py
 
 
+_OCR_DESTRUCTIVE_ANTONYMS = frozenset({
+    "cancel", "discard", "delete", "remove", "deactivate", "logout", "signout",
+    "promoted", "sponsored", "取消", "放弃", "删除", "注销", "广告",
+})
+
+
+def extract_label_keywords(target_desc: str) -> list[str]:
+    """Extract quoted or meaningful lexical tokens from `target_desc` (keeps `'link'`, strips UI filler)."""
+    if not target_desc:
+        return []
+    quoted = re.findall(r"['\"`“”]([^'\"`“”]{2,64})['\"`“”]", target_desc)
+    source = " ".join(quoted) if quoted else target_desc
+    tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}", source)
+    stop = {"button", "btn", "click", "input", "field", "text", "with", "placeholder", "visible", "icon", "the", "box"}
+    return [t.lower() for t in tokens if t.lower() not in stop]
+
+
 def local_ocr_snap(
     img: Image.Image,
     approx_box_01: dict[str, float] | None,
     target_desc: str,
 ) -> dict[str, float] | None:
-    """Zero-Token ~15ms local ROI OCR snap for labeled buttons/inputs (runs only on small ROI)."""
+    """Zero-Token ~15ms local ROI OCR snap with word-boundary & destructive-antonym veto."""
     if pytesseract is None or not target_desc:
         return None
-    # Extract quoted label or meaningful alphanumeric/CJK tokens from target description
-    quoted = re.findall(r"['\"`]([^'\"`]{2,48})['\"`]", target_desc)
-    tokens = quoted or re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{3,}", target_desc)
-    stop = {"button", "click", "input", "field", "text", "with", "placeholder", "visible", "link", "icon", "the"}
-    kw = [t.lower() for t in tokens if t.lower() not in stop]
+    kw = extract_label_keywords(target_desc)
     if not kw:
         return None
+    kw_set = set(kw)
 
     w, h = img.size
     if approx_box_01:
@@ -148,7 +196,9 @@ def local_ocr_snap(
 
     roi = img.crop((x0, y0, x1, y1))
     try:
-        data = pytesseract.image_to_data(roi, output_type=pytesseract.Output.DICT)
+        data = pytesseract.image_to_data(
+            roi, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
+        )
     except Exception:  # noqa: BLE001
         return None
 
@@ -156,8 +206,9 @@ def local_ocr_snap(
     best_box = None
     n = len(data.get("text", []))
     for i in range(n):
-        txt = (data["text"][i] or "").strip().lower()
-        if not txt:
+        raw_txt = (data["text"][i] or "").strip().lower()
+        txt = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", raw_txt)
+        if len(txt) < 2:
             continue
         try:
             conf = float(data["conf"][i])
@@ -165,7 +216,16 @@ def local_ocr_snap(
             conf = -1.0
         if conf < 40.0:
             continue
-        hits = sum(2 if k == txt else (1 if k in txt or txt in k else 0) for k in kw)
+        # Hard-veto destructive/ad antonyms unless explicitly requested in target keywords!
+        if txt in _OCR_DESTRUCTIVE_ANTONYMS and txt not in kw_set:
+            continue
+        is_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
+        hits = 0
+        for k in kw:
+            if k == txt:
+                hits += 3
+            elif is_cjk and len(k) >= 2 and (k in txt or (len(txt) >= 2 and txt in k)):
+                hits += 1
         if hits > best_score:
             best_score = hits
             l = x0 + int(data["left"][i])
@@ -193,9 +253,14 @@ def local_box_cache_key(img: Image.Image, target: str, approx_box_01: dict[str, 
         dh = dhash_bytes(img, box=(x0, y0, x1, y1))
     else:
         dh = dhash_bytes(img)
+    q_loc = (
+        f"{int(round(approx_box_01['left'] * 20))},{int(round(approx_box_01['top'] * 20))}"
+        if approx_box_01
+        else "full"
+    )
     norm_t = re.sub(r"\s+", " ", target.strip().lower())[:80]
     norm_w = (window_title or "").strip().lower()[:40]
-    return f"dh:{dh}|{norm_w}|{norm_t}"
+    return f"dh:{dh}|{w}x{h}|{q_loc}|{norm_w}|{norm_t}"
 
 
 def verify_result_evidence(

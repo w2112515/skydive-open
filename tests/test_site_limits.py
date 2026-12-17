@@ -29,8 +29,9 @@ def test_site_limits(tmp_path: Path) -> None:
     st.finish(a["id"], "done", "ok", assignment_id=a["assignment_id"])
     # Still within site cooldown -> None
     assert st.claim_next("w4", max_per_site=1, site_cooldown=5.0) is None
-    st.conn.execute("UPDATE site_state SET last_finished=? WHERE site='example.com'", (time.time() - 10,))
-    st.conn.commit()
+    with st._lock:
+        st.conn.execute("UPDATE site_state SET last_finished=? WHERE site='example.com'", (time.time() - 10,))
+        st.conn.commit()
     b = st.claim_next("w5", max_per_site=1, site_cooldown=5.0)
     assert b and b["profile"] == "p2"
     st.close()
