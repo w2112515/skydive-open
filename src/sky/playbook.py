@@ -1544,7 +1544,7 @@ class ReflexRunner:
                 else:
                     px, py = desk.click_box(sample_hit_box)
                 if is_input and btn_num == 1:
-                    px, py, hit_box, _ = probe_ibeam_input_focus(desk, hit_box, px, py)
+                    px, py, hit_box, _ = probe_ibeam_input_focus(desk, hit_box, px, py, base_seq=base_seq)
                 if clear_first_click:
                     if hasattr(desk, "clear_focused_input"):
                         desk.clear_focused_input()

@@ -26,6 +26,7 @@ from PIL import Image, ImageChops
 from .candidates import ocr_text_for_verification
 from .desktop import Desktop, sample_box_point
 from .grounding import (
+    check_destructive_click_veto,
     create_grounder,
     local_box_cache_key,
     normalize_box_01,
@@ -2264,6 +2265,8 @@ def _run_task_inner(
             if target or approx_b is not None:
                 if approx_b:
                     last_approx_roi = (approx_b["left"], approx_b["top"], approx_b["right"], approx_b["bottom"])
+                ckey = ""
+                fresh_ground_to_cache = False
                 if target:
                     wm_t = (desk.window_titles() or [""])[0] if hasattr(desk, "window_titles") else ""
                     ckey = local_box_cache_key(pil_img, str(target), approx_b, window_title=wm_t)
@@ -2296,12 +2299,43 @@ def _run_task_inner(
                                 retry_mode=force_reground,
                             )
                         if g_info.get("box") and float(g_info.get("confidence", 0)) >= ground_low_conf:
-                            _box_cache_put(store, ckey, g_info)
+                            fresh_ground_to_cache = True
                 else:
                     g_info = {"box": approx_b, "confidence": 0.85, "source": "planner_approx_box"}
 
                 box_01 = g_info.get("box") or {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
                 sample_b01 = tighten_text_input_box(box_01) if (is_txt_click and not is_hover) else box_01
+                if not is_hover and g_info.get("source") != "local_ocr_snap":
+                    w_cur = max(1, int(getattr(desk, "width", 1366) or 1366))
+                    if not is_txt_click and (float(sample_b01["right"]) - float(sample_b01["left"])) * w_cur > 96.0:
+                        mid_x01 = (float(sample_b01["left"]) + float(sample_b01["right"])) * 0.5
+                        half_42 = 42.0 / float(w_cur)
+                        sample_b01 = normalize_box_01({
+                            "left": mid_x01 - half_42,
+                            "right": mid_x01 + half_42,
+                            "top": sample_b01["top"],
+                            "bottom": sample_b01["bottom"],
+                        }) or sample_b01
+                    cand_cx, cand_cy = _center(sample_b01, desk.width, desk.height)
+                    ok_spot, veto_err = check_destructive_click_veto(
+                        pil_img, cand_cx, cand_cy, str(target or ""), is_text_input=is_txt_click
+                    )
+                    if not ok_spot:
+                        no_change_streak += 1
+                        pending.clear()
+                        _drain_stream()
+                        last_click_xy = (float(cand_cx), float(cand_cy))
+                        outcome = {"changed": False, "vetoed": True, "error": veto_err}
+                        focus_hint = (
+                            f"SAFETY VETO ({veto_err}): Coordinates for '{target}' landed on an unrequested "
+                            "destructive control (e.g. Delete Account / Logout). Re-inspect the screen "
+                            "(check whether the expected button is missing, scrolled, or behind a modal) and re-ground."
+                        )
+                        history.append({"step": step, "action": act, "outcome": outcome})
+                        record(step, act, outcome=outcome, before_path=before_path)
+                        continue
+                if fresh_ground_to_cache and ckey:
+                    _box_cache_put(store, ckey, g_info)
                 if is_hover:
                     if hasattr(desk, "hover_box"):
                         px, py = desk.hover_box(box_01)
@@ -2332,7 +2366,9 @@ def _run_task_inner(
                         desk.click(px, py)
 
                 if not is_hover and is_txt_click and btn_num == 1:
-                    px, py, box_01, probed_reclicked = probe_ibeam_input_focus(desk, box_01, px, py)
+                    px, py, box_01, probed_reclicked = probe_ibeam_input_focus(
+                        desk, box_01, px, py, base_seq=base_seq
+                    )
                     if probed_reclicked and target:
                         _box_cache_put(store, ckey, {**g_info, "box": box_01})
                 last_approx_roi = (box_01["left"], box_01["top"], box_01["right"], box_01["bottom"])
@@ -2357,6 +2393,23 @@ def _run_task_inner(
                 }
             else:
                 px, py = float(act["x"]), float(act["y"])
+                if not is_hover:
+                    ok_spot_xy, veto_err_xy = check_destructive_click_veto(
+                        pil_img, px, py, str(target or ""), is_text_input=is_txt_click
+                    )
+                    if not ok_spot_xy:
+                        no_change_streak += 1
+                        pending.clear()
+                        _drain_stream()
+                        last_click_xy = (float(px), float(py))
+                        outcome = {"changed": False, "vetoed": True, "error": veto_err_xy}
+                        focus_hint = (
+                            f"SAFETY VETO ({veto_err_xy}): Coordinates ({int(round(px))},{int(round(py))}) landed on "
+                            "an unrequested destructive control (e.g. Delete Account / Logout). Re-inspect screen."
+                        )
+                        history.append({"step": step, "action": act, "outcome": outcome})
+                        record(step, act, outcome=outcome, before_path=before_path)
+                        continue
                 if is_hover:
                     if hasattr(desk, "hover"):
                         desk.hover(px, py)
@@ -2379,7 +2432,7 @@ def _run_task_inner(
                         "top": (py - 18.0) / h_d,
                         "bottom": (py + 18.0) / h_d,
                     })
-                    px, py, shifted_b, _ = probe_ibeam_input_focus(desk, seed_b, px, py)
+                    px, py, shifted_b, _ = probe_ibeam_input_focus(desk, seed_b, px, py, base_seq=base_seq)
                     last_approx_roi = (shifted_b["left"], shifted_b["top"], shifted_b["right"], shifted_b["bottom"])
                 if clear_first_click:
                     if hasattr(desk, "clear_focused_input"):

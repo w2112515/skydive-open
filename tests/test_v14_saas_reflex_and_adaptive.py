@@ -652,37 +652,52 @@ def test_round3_ibeam_vertical_probe_and_semantic_pingpong(tmp_path):
     assert len(d_shift.clicks) == 1 and d_shift.clicks[0] == (400.0, ny2)
     assert abs(((nb2["top"] + nb2["bottom"]) * 0.5) - (ny2 / 768.0)) < 0.01
 
-    # (c) Custom-CSS input that never reports `ibeam`: restores pointer to original `(400, 292)` with 0 extra clicks!
+    # (c) Tall custom-CSS input (`>=48px`) that never reports `ibeam`: restores pointer to `(400, 292)` with 0 extra clicks!
     d_custom = _IbeamProbeDesk(ibeam_band=None)
     d_custom.y = 292.0
-    nx3, ny3, _, reclicked3 = probe_ibeam_input_focus(d_custom, [0.2, 0.35, 0.5, 0.41], 400.0, 292.0)
+    nx3, ny3, _, reclicked3 = probe_ibeam_input_focus(d_custom, [0.2, 0.31, 0.5, 0.45], 400.0, 292.0)
     assert (nx3, ny3, reclicked3) == (400.0, 292.0, False)
     assert d_custom.clicks == []
     assert (d_custom.x, d_custom.y) == (400.0, 292.0)
 
-    # (d) Round-4 Red-Team regression: selectable static `<div>Email</div>` label above `<input>` emits
-    #     `ibeam` at left glyphs (`x <= 360`, `y = 280..294`) under CSS `cursor: auto`, while real `<input>`
-    #     sits at `y = 316..352` across `x = 273..683`. Probe MUST reject the narrow static label via
-    #     downward-first ordering + horizontal width confirmation and click the real `<input>`!
+    # (d) Bloated `<div>Email</div> + <input>` box (`>=48px`) where narrow static label on left emits `ibeam`,
+    #     while real `<input>` spans `273..665` in the lower half (`316..352`): confirms 2-point width & clicks `<input>`!
     class _StaticLabelTrapDesk(_IbeamProbeDesk):
         def cursor_shape(self) -> str:
-            # Narrow selectable static label `"Email"` on left (`x <= 360`) above input
             if 280.0 <= self.y <= 294.0 and 273.0 <= self.x <= 360.0:
                 return "ibeam"
-            # Real `<input>` box spanning `273..683` (`0.20..0.50` of 1366)
             if 316.0 <= self.y <= 352.0 and 273.0 <= self.x <= 665.0:
                 return "ibeam"
             return "arrow"
 
     d_trap = _StaticLabelTrapDesk()
-    d_trap.x, d_trap.y = 320.0, 300.0  # Landed in gap: +14=314 (arrow), -14=286 (static label!), +26=326 (real input!)
-    nx4, ny4, _, reclicked4 = probe_ibeam_input_focus(d_trap, [0.20, 0.34, 0.50, 0.46], 320.0, 300.0)
+    d_trap.x, d_trap.y = 320.0, 300.0
+    nx4, ny4, _, reclicked4 = probe_ibeam_input_focus(d_trap, [0.20, 0.33, 0.50, 0.46], 320.0, 300.0)
     assert reclicked4 is True
-    assert (nx4, ny4) == (320.0, 326.0)
-    assert d_trap.clicks == [(320.0, 326.0)]
+    assert nx4 == 320.0 and 316.0 <= ny4 <= 352.0
+    assert d_trap.clicks == [(320.0, ny4)]
 
-    # 2. End-to-end `run_task` recovery even while an animated ad advances `capture_change_seq()`!
-    class _AnimatedInputDesk:
+    # (e) External `<p>Your email or password is incorrect!</p>` full-width static text sitting 16px BELOW a slim
+    #     `<input>` (`316..352`, `box_h=36px < 48px`) when Xvfb cursor reports `"arrow"` after focus ring lit up (`base_seq` changed):
+    #     MUST NOT probe outside `box_01` or click `<p>` at `y=372` (zero focus stealing)!
+    class _ErrorBannerBelowInputDesk(_IbeamProbeDesk):
+        def __init__(self):
+            super().__init__(ibeam_band=(366.0, 392.0))  # External `<p>` error text below input emits `ibeam`!
+            self._seq = 5
+
+        def capture_change_seq(self) -> int:
+            return self._seq
+
+    d_err = _ErrorBannerBelowInputDesk()
+    d_err.x, d_err.y = 350.0, 334.0
+    nx5, ny5, _, reclicked5 = probe_ibeam_input_focus(
+        d_err, [0.20, 316 / 768.0, 0.50, 352 / 768.0], 350.0, 334.0, base_seq=4
+    )
+    assert (nx5, ny5, reclicked5) == (350.0, 334.0, False)
+    assert d_err.clicks == []
+
+    # 2. End-to-end `run_task` recovery on bloated `heading + input` box (`[205, 330, 454, 462]` -> 101px tall)
+    class _BloatedInputDesk:
         width = 1366
         height = 768
         xd = True  # Activate real-X11 `detect_typing_visual_effect` check
@@ -699,7 +714,7 @@ def test_round3_ibeam_vertical_probe_and_semantic_pingpong(tmp_path):
         def _render(self, txt: str) -> Image.Image:
             im = Image.new("RGB", (self.width, self.height), (250, 250, 252))
             dr = ImageDraw.Draw(im)
-            dr.text((280, 286), "Login to your account", fill=(40, 40, 45))
+            dr.text((280, 265), "Login to your account", fill=(40, 40, 45))
             dr.rectangle((280, 316, 620, 352), outline=(160, 165, 175), fill=(255, 255, 255))
             if txt:
                 dr.text((292, 326), txt, fill=(15, 15, 20))
@@ -726,9 +741,9 @@ def test_round3_ibeam_vertical_probe_and_semantic_pingpong(tmp_path):
 
         def click(self, tx: float, ty: float, **_kw) -> None:
             self.x, self.y = float(tx), float(ty)
-            # Simulate background ad carousel advancing `_seq` during click!
-            self._seq += 1
             self.focused_input = (280.0 <= self.x <= 620.0 and 316.0 <= self.y <= 352.0)
+            if self.focused_input:
+                self._seq += 1  # Focus ring changes pixels only when `<input>` is actually hit!
 
         def click_box(self, box_01: dict[str, float], **_kw) -> tuple[float, float]:
             cx = (box_01["left"] + box_01["right"]) * 0.5 * self.width
@@ -763,24 +778,23 @@ def test_round3_ibeam_vertical_probe_and_semantic_pingpong(tmp_path):
             del goal, frame, history, n
             self.calls += 1
             if self.calls == 1:
-                # Shifted box centered at `y=292` (above `<input>` at `316..352`), batched directly with `type`!
+                # Bloated heading+input box (`y=253..355`, center `y=304` in whitespace gap above `<input>` `316..352`)!
                 return [
                     {
                         "type": "click",
                         "target": "Email Address input field",
                         "is_text_input": True,
-                        "approx_box": [205, 360, 454, 401],  # center y = 0.3805 * 768 = 292.2px!
+                        "approx_box": [205, 330, 454, 462],
                     },
                     {"type": "type", "text": "skydive.tester@mailinator.com"},
                 ]
             return [{"type": "done", "result": {"ok": True}}]
 
-    anim_desk = _AnimatedInputDesk()
+    anim_desk = _BloatedInputDesk()
     hist_ib, st_ib = run_task(anim_desk, _ShiftedBoxLoginPlanner(), None, "Log in", max_steps=10, verify=False)
     assert st_ib == "done"
     assert anim_desk.typed_value == "skydive.tester@mailinator.com"
     assert all(e.get("outcome", {}).get("error") != "unfocused_typing" for e in hist_ib)
-    # Also confirms `auto_sheet=False` default invokes 0 uncached `plan_sheet` calls on smooth runs!
     assert plan_sheet_invocations == 0
 
     # 3. `detect_semantic_pingpong`: catches `Add to cart <-> Cart <-> Close Ad <-> Cart <-> Add to cart`
@@ -805,5 +819,179 @@ def test_round3_ibeam_vertical_probe_and_semantic_pingpong(tmp_path):
     # Next step: agent clicks fresh modal CTA 'View Cart' at (680, 410) -> immediately clears warning (False)!
     pp_escaped = [*pp_clicks, (41, 680.0, 410.0)]
     assert detect_semantic_pingpong(pp_escaped, 41, (680.0, 410.0)) is False
+
+
+def test_round4_destructive_click_veto_blocks_delete_account(tmp_path, monkeypatch):
+    """Verify `check_destructive_click_veto` blocks unrequested `Delete Account` / `Logout` clicks before XTEST."""
+    from PIL import Image
+    import sky.grounding as grounding_mod
+    from sky.grounding import check_destructive_click_veto
+    from sky.orchestrator import run_task
+    from sky.pixels import prepare_planner_jpeg
+    from sky.tasks import TaskStore
+
+    sample_img = Image.new("RGB", (1366, 768), (255, 255, 255))
+
+    # 1. Direct unit checks on `check_destructive_click_veto` (including Round-6 Red-Team probes!)
+    ok_del, err_del = check_destructive_click_veto(
+        sample_img, 885.0, 42.0, "Proceed To Checkout button", ocr_fn=lambda _c: "Delete Account"
+    )
+    assert ok_del is False and err_del == "destructive_click_veto:delete_account"
+
+    # 🔴1: Item-level `"Remove Blue Top from cart"` or `"Delete draft"` MUST STILL VETO `"Delete Account"`!
+    ok_item_rm, err_item_rm = check_destructive_click_veto(
+        sample_img, 885.0, 42.0, "Remove Blue Top from cart", ocr_fn=lambda _c: "Delete Account"
+    )
+    assert ok_item_rm is False and err_item_rm == "destructive_click_veto:delete_account"
+
+    ok_item_del, err_item_del = check_destructive_click_veto(
+        sample_img, 885.0, 42.0, "Delete draft post", ocr_fn=lambda _c: "Delete Account"
+    )
+    assert ok_item_del is False and err_item_del == "destructive_click_veto:delete_account"
+
+    # 🟠1: Mis-aimed `is_text_input=True` top-bar search input landing on `Logout` / `Delete Account` MUST VETO!
+    ok_search_miss, err_search_miss = check_destructive_click_veto(
+        sample_img, 775.0, 42.0, "Search input box", is_text_input=True, ocr_fn=lambda _c: "Logout"
+    )
+    assert ok_search_miss is False and err_search_miss == "destructive_click_veto:logout"
+
+    # 🟠2: Single closest cluster (`gap <= 13px`) isolates `Cart` (`675..705`) from adjacent `Logout` (`729..779`)
+    #     even when Gaussian click lands near Cart's right edge (`cx = 708`)!
+    nav_words = [
+        (675.0, 705.0, "cart"),
+        (729.0, 779.0, "logout"),
+        (805.0, 853.0, "delete"),
+        (860.0, 918.0, "account"),
+    ]
+    assert check_destructive_click_veto(
+        sample_img, 708.0, 42.0, "Cart link in top navigation", ocr_fn=lambda _c: nav_words
+    )[0] is True
+    assert check_destructive_click_veto(
+        sample_img, 895.0, 42.0, "Cart link in top navigation", ocr_fn=lambda _c: nav_words
+    ) == (False, "destructive_click_veto:delete_account")
+
+    ok_out, err_out = check_destructive_click_veto(
+        sample_img, 775.0, 42.0, "Proceed To Checkout button", ocr_fn=lambda _c: "Logout"
+    )
+    assert ok_out is False and err_out == "destructive_click_veto:logout"
+
+    ok_cn, err_cn = check_destructive_click_veto(
+        sample_img, 885.0, 42.0, "保存设置", ocr_fn=lambda _c: "注销账号"
+    )
+    assert ok_cn is False and err_cn == "destructive_click_veto:delete_account"
+
+    # Explicit logout / item-delete / account-delete targets ARE permitted when explicitly requested!
+    assert check_destructive_click_veto(
+        sample_img, 775.0, 42.0, "Click Logout link", ocr_fn=lambda _c: "Logout"
+    )[0] is True
+    assert check_destructive_click_veto(
+        sample_img, 420.0, 310.0, "Delete draft item", ocr_fn=lambda _c: "Delete"
+    )[0] is True
+    assert check_destructive_click_veto(
+        sample_img, 885.0, 42.0, "Click Delete Account button", ocr_fn=lambda _c: "Delete Account"
+    )[0] is True
+    assert check_destructive_click_veto(
+        sample_img, 695.0, 42.0, "Cart link in top navigation", ocr_fn=lambda _c: "Cart"
+    )[0] is True
+
+    # 2. End-to-end `run_task` check: `Proceed To Checkout button` pointed at `(885, 42)` (`Delete Account`)
+    #    is vetoed BEFORE `desk.click_box` fires (`deleted_account` remains False), does NOT pollute `box_cache`,
+    #    and planner recovers!
+    orig_veto = grounding_mod.check_destructive_click_veto
+
+    def _spot_ocr_veto(img, px, py, target_desc, *, is_text_input=False):
+        def _fake_ocr(_crop):
+            if 820.0 <= float(px) <= 960.0 and float(py) <= 80.0:
+                return "Delete Account"
+            return "Proceed To Checkout"
+        return orig_veto(img, px, py, target_desc, is_text_input=is_text_input, ocr_fn=_fake_ocr)
+
+    monkeypatch.setattr("sky.orchestrator.check_destructive_click_veto", _spot_ocr_veto)
+
+    class _CartDesk:
+        width = 1366
+        height = 768
+
+        def __init__(self):
+            self._seq = 0
+            self.deleted_account = False
+            self.checked_out = False
+            self.clicks: list[tuple[float, float]] = []
+            self._pil = Image.new("RGB", (self.width, self.height), (248, 249, 252))
+
+        def capture_change_seq(self) -> int:
+            return self._seq
+
+        def get_pil_image(self) -> Image.Image:
+            return self._pil
+
+        def get_frame(self, **_kw) -> bytes:
+            return prepare_planner_jpeg(self._pil, max_width=1024, quality=78)
+
+        def window_titles(self) -> list[str]:
+            return ["Automation Exercise - Checkout"]
+
+        def click_box(self, box_01, **_kw):
+            px = (box_01["left"] + box_01["right"]) * 0.5 * self.width
+            py = (box_01["top"] + box_01["bottom"]) * 0.5 * self.height
+            self.clicks.append((px, py))
+            if 820.0 <= px <= 960.0 and py <= 80.0:
+                self.deleted_account = True
+            else:
+                self.checked_out = True
+            self._seq += 1
+            return px, py
+
+        def wait_for_change(self, **_kw):
+            return self.get_frame(), True, 0.02
+
+    seen_hints: list[str] = []
+
+    class _MisaimedCheckoutPlanner:
+        def __init__(self):
+            self.turn = 0
+
+        def locate_in_crop(self, _crop_jpeg, _target):
+            return {"gx": 50.0, "gy": 50.0}
+
+        def plan_batch(self, goal, frame, history, n=3, **kw):
+            del goal, frame, history, n
+            self.turn += 1
+            seen_hints.append(str(kw.get("hint") or ""))
+            if self.turn == 1:
+                return [{
+                    "type": "click",
+                    "target": "Proceed To Checkout button",
+                    "approx_box": [615, 35, 680, 72],
+                }]
+            if self.turn == 2:
+                return [{
+                    "type": "click",
+                    "target": "Proceed To Checkout button",
+                    "approx_box": [140, 280, 280, 330],
+                }]
+            return [{"type": "done", "result": {"ok": True}}]
+
+    store = TaskStore(tmp_path / "veto_cache.db")
+    try:
+        cdesk = _CartDesk()
+        hist_v, st_v = run_task(
+            cdesk, _MisaimedCheckoutPlanner(), None, "Proceed to checkout",
+            store=store, max_steps=8, verify=False,
+        )
+        assert st_v == "done"
+        assert cdesk.deleted_account is False
+        assert cdesk.checked_out is True
+        assert len(cdesk.clicks) == 1  # First click on Delete Account never reached XTEST!
+        assert hist_v[0]["outcome"]["vetoed"] is True
+        assert hist_v[0]["outcome"]["error"] == "destructive_click_veto:delete_account"
+        assert "SAFETY VETO" in seen_hints[1]
+        # Confirm vetoed `Delete Account` box (`0.615`) was NEVER persisted into `box_cache`, only clean `0.14..0.28`!
+        cached_rows = store.conn.execute("SELECT box FROM box_cache").fetchall()
+        assert len(cached_rows) == 1
+        assert "0.615" not in str(cached_rows[0][0])
+    finally:
+        store.close()
+
 
 

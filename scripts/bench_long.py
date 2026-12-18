@@ -8,6 +8,8 @@ import os
 import secrets
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,11 +23,60 @@ from sky.planner_deepseek import DeepSeekPlanner  # noqa: E402
 from sky.profiles import Profile, ProfileStore  # noqa: E402
 from sky.tasks import TaskStore  # noqa: E402
 
+BENCH_EMAIL = "skydive.tester.978450@mailinator.com"
+BENCH_PASSWORD = "SkyDive2026"
+
 GOAL = (
-    "Log in with Email Address 'skydive.tester.978450@mailinator.com' and Password 'SkyDive2026', click Login. "
+    f"Log in with Email Address '{BENCH_EMAIL}' and Password '{BENCH_PASSWORD}', click Login. "
     "Then open the Products page, search for 'Blue Top', add the first result to the cart, open the Cart page, "
     "and click 'Proceed To Checkout'. The task is done when the Checkout page (address details) is shown."
 )
+
+
+def ensure_bench_account(proxy: str | None = None) -> bool:
+    """Idempotently verify or re-seed the public QA fixture account on `automationexercise.com` before runs."""
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) skydive-bench/1.4"}
+    if proxy and not str(proxy).lower().startswith(("http://", "https://")):
+        return False
+    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        v_data = urllib.parse.urlencode({"email": BENCH_EMAIL, "password": BENCH_PASSWORD}).encode("utf-8")
+        v_req = urllib.request.Request(
+            "https://automationexercise.com/api/verifyLogin", data=v_data, headers=headers, method="POST"
+        )
+        with opener.open(v_req, timeout=12) as resp:
+            v_json = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if int(v_json.get("responseCode") or 0) == 200:
+            return True
+        c_fields = {
+            "name": "SkyDive Tester",
+            "email": BENCH_EMAIL,
+            "password": BENCH_PASSWORD,
+            "title": "Mr",
+            "birth_date": "15",
+            "birth_month": "6",
+            "birth_year": "1995",
+            "firstname": "SkyDive",
+            "lastname": "Tester",
+            "company": "SkyDive Open",
+            "address1": "100 Cloud Ave",
+            "address2": "Suite 200",
+            "country": "United States",
+            "zipcode": "94107",
+            "state": "California",
+            "city": "San Francisco",
+            "mobile_number": "4155550199",
+        }
+        c_data = urllib.parse.urlencode(c_fields).encode("utf-8")
+        c_req = urllib.request.Request(
+            "https://automationexercise.com/api/createAccount", data=c_data, headers=headers, method="POST"
+        )
+        with opener.open(c_req, timeout=12) as c_resp:
+            c_json = json.loads(c_resp.read().decode("utf-8", errors="ignore"))
+        return int(c_json.get("responseCode") or 0) in (200, 201)
+    except Exception:  # noqa: BLE001
+        return False
 
 CONFIGS = {
     # Pure-blood DeepSeek single-core (`low` effort baseline, 5/5 verified)
@@ -51,6 +102,7 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
     prof = Profile(name=name, proxy=proxy, window=(1366, 768), viewport=(1366, 768))
     if proxy:
         preflight_egress_gate(prof)
+    ensure_bench_account(proxy=prof.proxy)
     ps.save(prof)
 
     db = shared_db or (ROOT / ".state" / f"{name}.db")
@@ -89,7 +141,11 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
             max_steps=max_steps, plan_batch=3, store=st, task_id=tid,
             site="automationexercise.com", proxy=prof.proxy,
             result_out=result_out,
-            risk_review=lambda info: True, **run_kw,
+            risk_review=lambda info: not any(
+                bad in str(info.get("target") or "").lower()
+                for bad in ("delete account", "deactivate", "close account", "logout")
+            ),
+            **run_kw,
         )
         in_tok = max(1, p.usage["input_tokens"])
         plan_in_tok = int(p.usage.get("plan_input_tokens", 0) or 0)

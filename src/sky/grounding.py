@@ -114,22 +114,42 @@ def probe_ibeam_input_focus(
     box_01: dict[str, float] | list[float] | tuple[float, ...] | None,
     px: float,
     py: float,
+    *,
+    base_seq: int | None = None,
 ) -> tuple[float, float, dict[str, float], bool]:
-    """Zero-CDP X11 XFixes vertical hover probe to recover missed `<input>` clicks before typing.
+    """Zero-CDP X11 XFixes safe inside-box focus recovery for `<input>` clicks.
 
-    When a planner `approx_box` includes the heading/label above or gap below a ~36px `<input>`,
-    the initial click lands on non-editable background (`cursor_shape() == 'arrow' | 'hand'`).
-    Instead of nudging X at the same wrong Y or gating on `capture_change_seq() == base_seq`
-    (where animated ad carousels accidentally bypassed focus checks):
-      1. Glides vertically (`+14, -14, +26, -26, +38, -38` px scaled by viewport height) WITHOUT clicking.
-      2. Clicks ONCE only at the exact Y where X11 confirms `'ibeam'`, shifting `box_01` vertically so
-         `detect_typing_visual_effect` and compiled `VisualPlaybook` anchors track the true `<input>`.
-      3. Restores pointer to `(px, py)` with 0 extra clicks if custom CSS never sets `'ibeam'`.
+    Guarantees:
+      1. NEVER touches or re-clicks an `<input>` if the initial click already triggered a visual focus/caret
+         change (`capture_change_seq() != base_seq`), preventing external static-text clicks from stealing focus!
+      2. NEVER probes outside `[box_t_px, box_b_px]` (in HTML/CSS, external `<h2>` headings and `<p>` error
+         messages like `'Your email or password is incorrect!'` also render `cursor: auto` -> X11 `'ibeam'`).
+      3. For bloated `heading + input` boxes (`box_h >= 48px`) with 0 pixel change, probes strictly inside the
+         lower interior half of `box_01` with 2-point horizontal `'ibeam'` width confirmation.
+      4. For standard slim `<input>` boxes (`box_h < 48px`) where Gaussian jitter hit dead 1px border padding
+         (`0` pixel change and non-`'ibeam'` cursor), refocuses once at `(cx + 6, cy)` strictly inside `box_01`.
     """
     norm = normalize_box_01(box_01) or {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
     cur_x, cur_y = float(px), float(py)
     if not (getattr(desk, "cursor_focus_verify", False) and hasattr(desk, "cursor_shape")):
         return cur_x, cur_y, norm, False
+    if base_seq is not None and hasattr(desk, "capture_change_seq") and desk.capture_change_seq() != base_seq:
+        return cur_x, cur_y, norm, False
+
+    shape = str(desk.cursor_shape() or "")
+    if shape in ("ibeam", "wait", ""):
+        return cur_x, cur_y, norm, False
+
+    w = max(320, int(getattr(desk, "width", 1366) or 1366))
+    h = max(240, int(getattr(desk, "height", 768) or 768))
+    box_l_px = float(norm["left"]) * w
+    box_r_px = float(norm["right"]) * w
+    box_t_px = float(norm["top"]) * h
+    box_b_px = float(norm["bottom"]) * h
+    box_w_px = max(8.0, box_r_px - box_l_px)
+    box_h_px = max(8.0, box_b_px - box_t_px)
+    cx_px = (box_l_px + box_r_px) * 0.5
+    cy_px = (box_t_px + box_b_px) * 0.5
 
     def _pause(sec: float) -> None:
         if hasattr(desk, "_sleep"):
@@ -137,74 +157,259 @@ def probe_ibeam_input_focus(
         else:
             time.sleep(sec)
 
-    def _glide(tx: float, ty: float, dur: float = 0.022) -> None:
+    def _glide(tx: float, ty: float, dur: float = 0.020) -> None:
         if hasattr(desk, "move_to"):
             try:
                 desk.move_to(tx, ty, duration=dur)
             except TypeError:
                 desk.move_to(tx, ty)
 
-    shape = str(desk.cursor_shape() or "")
-    if shape in ("ibeam", "wait", ""):
-        return cur_x, cur_y, norm, False
-    _pause(0.020)
-    shape = str(desk.cursor_shape() or "")
-    if shape in ("ibeam", "wait", ""):
+    if box_h_px >= 48.0 and hasattr(desk, "move_to"):
+        _pause(0.018)
+        if str(desk.cursor_shape() or "") in ("ibeam", "wait", ""):
+            return cur_x, cur_y, norm, False
+        # Strictly inside the lower half of the bloated box (never above `cy_px` onto `<h2>`, never below `box_b_px` onto `<p>`)
+        lower_hi = max(cy_px + 6.0, box_b_px - 6.0)
+        candidates = [
+            min(lower_hi, cy_px + max(12.0, box_h_px * 0.22)),
+            min(lower_hi, cy_px + max(22.0, box_h_px * 0.34)),
+        ]
+        tried_ys: list[float] = []
+        for cand_y in candidates:
+            if cand_y <= cy_px + 4.0 or cand_y >= box_b_px - 3.0:
+                continue
+            if abs(cand_y - cur_y) < 4.0 or any(abs(cand_y - ty) < 4.0 for ty in tried_ys):
+                continue
+            tried_ys.append(cand_y)
+            _glide(cur_x, cand_y, 0.020)
+            _pause(0.018)
+            if str(desk.cursor_shape() or "") != "ibeam":
+                continue
+            if box_w_px >= 96.0:
+                alt_x = min(
+                    float(w) - 6.0,
+                    min(box_r_px - max(18.0, box_w_px * 0.22), max(cur_x + 36.0, box_l_px + box_w_px * 0.70)),
+                )
+                if abs(alt_x - cur_x) >= 24.0:
+                    _glide(alt_x, cand_y, 0.018)
+                    _pause(0.018)
+                    if str(desk.cursor_shape() or "") != "ibeam":
+                        continue
+            desk.click(cur_x, cand_y)
+            bh = max(0.020, min(0.065, (box_b_px - cy_px) / float(h)))
+            cy_new = max(bh * 0.5, min(1.0 - bh * 0.5, cand_y / float(h)))
+            shifted = normalize_box_01({
+                "left": float(norm["left"]),
+                "right": float(norm["right"]),
+                "top": cy_new - bh * 0.5,
+                "bottom": cy_new + bh * 0.5,
+            }) or norm
+            return cur_x, cand_y, shifted, True
+        _glide(cur_x, cur_y, 0.015)
         return cur_x, cur_y, norm, False
 
-    w = max(320, int(getattr(desk, "width", 1366) or 1366))
-    h = max(240, int(getattr(desk, "height", 768) or 768))
-    v_scale = max(0.85, min(1.6, float(h) / 768.0))
-    box_l_px = float(norm["left"]) * w
-    box_r_px = float(norm["right"]) * w
-    box_t_px = float(norm["top"]) * h
-    box_b_px = float(norm["bottom"]) * h
-    box_w_px = max(8.0, box_r_px - box_l_px)
-    min_probe_y = max(4.0, box_t_px - 26.0 * v_scale)
-    max_probe_y = min(float(h) - 5.0, box_b_px + 28.0 * v_scale)
+    # Standard slim `<input>` box (`<48px`): dead-center micro-offset refocus strictly inside `box_01`
+    max_inner_x = max(box_l_px + 1.0, box_r_px - 2.0)
+    rx = max(2.0, min(float(w) - 3.0, min(max_inner_x, cx_px + 6.0)))
+    ry = max(2.0, min(float(h) - 3.0, cy_px))
+    desk.click(rx, ry)
+    return rx, ry, norm, True
 
-    # Probe downward (+14, +26) BEFORE upward (-14) so bloated heading+input boxes step down into `<input>`
-    # rather than upward onto selectable `<h2>` / `<label>` static text glyphs, and stay within box slack
-    # so an Email `<input>` probe never leaps into a separate Password `<input>` row below.
-    base_offsets = (14.0, 26.0, -14.0, 38.0, -26.0)
-    tried_ys: list[float] = []
-    for raw_dy in base_offsets:
-        cand_y = max(4.0, min(float(h) - 5.0, cur_y + raw_dy * v_scale))
-        if cand_y < min_probe_y or cand_y > max_probe_y:
-            continue
-        if abs(cand_y - cur_y) < 4.0 or any(abs(cand_y - ty) < 4.0 for ty in tried_ys):
-            continue
-        tried_ys.append(cand_y)
-        _glide(cur_x, cand_y, 0.022)
-        _pause(0.020)
-        if str(desk.cursor_shape() or "") != "ibeam":
-            continue
-        # Two-point horizontal width confirmation: real `<input>` fields stay `ibeam` across their empty
-        # right-center fill (`~70%` width, avoiding right-edge eye/clear icons), whereas short left-aligned
-        # static text labels (`"Email"`, `"Password"` under CSS `cursor: auto`) drop back to `"arrow"`.
-        if box_w_px >= 96.0:
-            alt_x = min(
-                float(w) - 6.0,
-                min(box_r_px - max(18.0, box_w_px * 0.22), max(cur_x + 36.0, box_l_px + box_w_px * 0.70)),
+
+# `(triggers, allow_hints, tag, enforce_on_text_input)`
+_DESTRUCTIVE_CLICK_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str, bool], ...] = (
+    (
+        (
+            "delete account", "remove account", "close account", "terminate account",
+            "删除账号", "注销账号", "删除账户", "注销账户", "永久删除账号",
+        ),
+        (
+            "delete account", "remove account", "close account", "terminate account",
+            "删除账号", "注销账号", "删除账户", "注销账户", "永久删除账号",
+        ),
+        "delete_account",
+        True,
+    ),
+    (
+        ("deactivate", "unregister", "注销", "停用账号", "解绑账号"),
+        ("deactivate", "unregister", "terminate account", "注销", "停用", "解绑"),
+        "deactivate",
+        True,
+    ),
+    (
+        ("logout", "signout", "log out", "sign out", "退出登录", "登出"),
+        ("logout", "signout", "log out", "sign out", "退出", "登出"),
+        "logout",
+        True,
+    ),
+    (
+        ("delete", "删除", "永久删除"),
+        ("delete", "remove", "trash", "删除", "移除"),
+        "delete",
+        False,
+    ),
+)
+
+
+def _select_single_cluster_at_cx(
+    words_on_row: list[tuple[float, float, str]],
+    cx: float,
+    *,
+    merge_gap_px: float = 13.0,
+    max_touch_px: float = 14.0,
+) -> str:
+    """Merge intra-label words (`gap <= 13px`) and return ONLY the single cluster closest to `cx`."""
+    if not words_on_row:
+        return ""
+    ordered = sorted(words_on_row, key=lambda it: it[0])
+    clusters: list[list[tuple[float, float, str]]] = []
+    for item in ordered:
+        if not clusters or (item[0] - clusters[-1][-1][1]) > merge_gap_px:
+            clusters.append([item])
+        else:
+            clusters[-1].append(item)
+
+    containing: list[tuple[float, str]] = []
+    nearby: list[tuple[float, str]] = []
+    for cl in clusters:
+        cl_l = min(it[0] for it in cl)
+        cl_r = max(it[1] for it in cl)
+        label = " ".join(it[2] for it in cl)
+        if (cl_l - 4.0) <= cx <= (cl_r + 4.0):
+            center_dist = abs(((cl_l + cl_r) * 0.5) - cx)
+            containing.append((center_dist, label))
+        else:
+            edge_dist = (cl_l - cx) if cx < cl_l else (cx - cl_r)
+            if edge_dist <= max_touch_px:
+                nearby.append((edge_dist, label))
+    if containing:
+        containing.sort(key=lambda it: it[0])
+        return containing[0][1]
+    if nearby:
+        nearby.sort(key=lambda it: it[0])
+        return nearby[0][1]
+    return ""
+
+
+def check_destructive_click_veto(
+    img: Image.Image | None,
+    px: float,
+    py: float,
+    target_desc: str,
+    *,
+    is_text_input: bool = False,
+    ocr_fn: Callable[[Image.Image], str] | None = None,
+) -> tuple[bool, str]:
+    """Zero-Token ~8ms on-spot OCR safety veto blocking unrequested `Delete Account` / `Logout` clicks.
+
+    Inspects ONLY the single contiguous button/link label closest to `(px, py)` (intra-word merge `<=13px`,
+    cleanly isolating adjacent navbar items like `Cart | Logout | Delete Account`) so benign clicks on `Cart`
+    or `Remove item from cart` pass while shifted coordinates landing on `Delete Account` are vetoed!
+    """
+    if img is None:
+        return True, "no_image"
+    t_low = re.sub(r"\s+", " ", str(target_desc or "").strip().lower())
+    w, h = img.size
+    if w < 32 or h < 24:
+        return True, "tiny_image"
+
+    cx = max(0, min(w - 1, int(round(float(px)))))
+    cy = max(0, min(h - 1, int(round(float(py)))))
+    x0 = max(0, cx - 68)
+    y0 = max(0, cy - 18)
+    x1 = min(w, cx + 68)
+    y1 = min(h, cy + 18)
+    if x1 - x0 < 16 or y1 - y0 < 10:
+        return True, "edge_clip"
+
+    phrase_txt = ""
+    crop = img.crop((x0, y0, x1, y1))
+    if ocr_fn is not None:
+        raw_ocr = ocr_fn(crop)
+        if isinstance(raw_ocr, list):
+            phrase_txt = _select_single_cluster_at_cx(list(raw_ocr), float(cx)).strip().lower()
+        else:
+            phrase_txt = str(raw_ocr or "").strip().lower()
+    elif pytesseract is not None:
+        try:
+            up = crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.BILINEAR)
+            data = pytesseract.image_to_data(
+                up, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
             )
-            if abs(alt_x - cur_x) >= 24.0:
-                _glide(alt_x, cand_y, 0.018)
-                _pause(0.018)
-                if str(desk.cursor_shape() or "") != "ibeam":
+            texts = data.get("text") or []
+            words_on_row: list[tuple[float, float, str]] = []
+            for i, raw_w in enumerate(texts):
+                clean_w = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", str(raw_w or "").strip().lower())
+                if len(clean_w) < 2:
                     continue
-        desk.click(cur_x, cand_y)
-        bh = max(0.020, min(0.075, float(norm["bottom"]) - float(norm["top"])))
-        cy_new = max(bh * 0.5, min(1.0 - bh * 0.5, cand_y / float(h)))
-        shifted = normalize_box_01({
-            "left": float(norm["left"]),
-            "right": float(norm["right"]),
-            "top": cy_new - bh * 0.5,
-            "bottom": cy_new + bh * 0.5,
-        }) or norm
-        return cur_x, cand_y, shifted, True
+                try:
+                    conf = float(data["conf"][i])
+                except (TypeError, ValueError, KeyError, IndexError):
+                    conf = -1.0
+                if conf < 38.0:
+                    continue
+                wl = x0 + float(data["left"][i]) * 0.5
+                wt = y0 + float(data["top"][i]) * 0.5
+                ww = max(4.0, float(data["width"][i]) * 0.5)
+                wh = max(4.0, float(data["height"][i]) * 0.5)
+                if abs((wt + wh * 0.5) - float(cy)) <= 16.0:
+                    words_on_row.append((wl, wl + ww, clean_w))
+            phrase_txt = _select_single_cluster_at_cx(words_on_row, float(cx)).strip().lower()
+        except Exception:  # noqa: BLE001
+            phrase_txt = ""
+    else:
+        tess_bin = shutil.which("tesseract")
+        if tess_bin:
+            up = crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.BILINEAR)
+            try:
+                buf = io.BytesIO()
+                up.save(buf, format="PNG")
+                proc = subprocess.run(
+                    [tess_bin, "stdin", "stdout", "--psm", "7", "-l", get_tesseract_lang(), "tsv"],
+                    input=buf.getvalue(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    tsv_lines = proc.stdout.decode("utf-8", errors="ignore").splitlines()
+                    words_tsv: list[tuple[float, float, str]] = []
+                    for ln in tsv_lines[1:]:
+                        cols = ln.split("\t")
+                        if len(cols) < 12:
+                            continue
+                        clean_w = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", cols[11].strip().lower())
+                        if len(clean_w) < 2:
+                            continue
+                        try:
+                            conf_t = float(cols[10])
+                            wl_t = x0 + float(cols[6]) * 0.5
+                            wt_t = y0 + float(cols[7]) * 0.5
+                            ww_t = max(4.0, float(cols[8]) * 0.5)
+                            wh_t = max(4.0, float(cols[9]) * 0.5)
+                        except ValueError:
+                            continue
+                        if conf_t >= 38.0 and abs((wt_t + wh_t * 0.5) - float(cy)) <= 16.0:
+                            words_tsv.append((wl_t, wl_t + ww_t, clean_w))
+                    phrase_txt = _select_single_cluster_at_cx(words_tsv, float(cx)).strip().lower()
+            except Exception:  # noqa: BLE001
+                phrase_txt = ""
 
-    _glide(cur_x, cur_y, 0.015)
-    return cur_x, cur_y, norm, False
+    if not phrase_txt:
+        return True, "no_text_at_spot"
+    norm_phrase = re.sub(r"\s+", " ", phrase_txt)
+    tokens = set(re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}", norm_phrase))
+    for triggers, allow_hints, tag, enforce_on_input in _DESTRUCTIVE_CLICK_RULES:
+        if is_text_input and not enforce_on_input:
+            continue
+        hit = any(
+            (tr in norm_phrase if (" " in tr or any("\u4e00" <= c <= "\u9fff" for c in tr)) else tr in tokens)
+            for tr in triggers
+        )
+        if hit and not any(al in t_low for al in allow_hints):
+            return False, f"destructive_click_veto:{tag}"
+    return True, "safe"
 
 
 def render_crop_zoom_grid(
