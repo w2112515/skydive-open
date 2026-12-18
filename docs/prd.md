@@ -90,7 +90,7 @@ flowchart TD
 
 ## 整体怎么搭的
 
-1. **接单网关、专属总管战役编排与精密控制台（`gateway.py` + `mcp_server.py` + `campaign.py` + `ui.py`）**：对外暴露 REST API、零轮询 MCP Server、防爬虫平滑救急台与多租户战役控制台；对内水合客户记忆拆解一对一参数战役单。
+1. **接单网关、专属总管战役编排、开源无限画布直连桥与精密控制台（`gateway.py` + `mcp_server.py` + `canvas_bridge.py` + `commander.py` + `campaign.py` + `ui.py`）**：对外暴露 REST API、零轮询 MCP Server（含 `MCP App` `ui://skydive/campaign-canvas`）、防爬虫平滑救急台与多租户控制台，通过 `sky_canvas_bridge`（`/canvas` 与 `/api/v1/canvas`）直接对接 `Toonflow` / `TapCanvas` / `@xyflow/react` / `Excalidraw` 等纯 `MIT` 开源无限画布并双向回写分发回执与线索卡片。
 2. **常驻 WAL 账本与错峰脉搏调度器（`tasks.py` + `scheduler.py`）**：SQLite WAL 统一管理租户公平队列（WFQ）、单账号互斥锁、Canary 先遣门禁、`Tenant×Site×ASN` 错峰节律、跨午夜 `pulse_24x7` 巡航与 `usage_ledger` 计量。
 3. **预热哑沙箱池、异步代理桥与只读收码桥（`slot_executor.py` + `proxy.py` + `egress.py` + `mailbox.py` + `notify.py`）**：宿主机跑 `asyncio` HTTP/SOCKS5 代理网关、防注入邮箱 OTP 收码桥与企微/飞书/TG 通知器；容器 `--network=none` 只跑图形与 Chromium/Camoufox（含 `Dockerfile.camoufox` Mac/Win 指纹伪装）。
 4. **物理动力学与硬件光标感知桌面层（`desktop.py` + `pixels.py`）**：120ms 零 PNG BGRA 抓帧脊髓、Minimum-Jerk 动力学弧线鼠标、双模中文输入、剪贴板桥与 X11 `XFixes` 光标形态硬件信号。
@@ -106,7 +106,7 @@ flowchart TD
 | v1.2 | `TR-CSA` 三层脑微技能引擎（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill` / `call_skill` + `CSSV` 三模态防误点 + `CooldownSentinel` 限流退避 + 强制终点验资 + 单号生物力学行为熵）与 Linux 真机五大阻断清零 | 进行中（架构方代码与三轮红队终审已收口，待 Linux 真机复跑验收） | [plans/v1.2-trcsa-and-linux-hardening.md](plans/v1.2-trcsa-and-linux-hardening.md) |
 | v1.3 | 数字员工完整闭环与全频谱操控加固（全频谱手势/High-DPI 定位/原生 `zoom`/`HOST_FACTS`、宿主机 `CredentialVault` 零知识凭据与 TOTP 2FA 盲填 + 巡航封号/掉线哨兵、多图安全上传 + `await_ready` 视频会合 + `sky_artifact_get` 下载回传、`InteractionLedger` 跨天记忆与防同帖扎堆、Cookie WAL 优雅排空 + 无边框 Openbox + `stdio` MCP 内置救急） | 进行中（架构方代码与四轮红队终审已收口，待 Linux 真机验收） | [plans/v1.3-digital-employee-envelope.md](plans/v1.3-digital-employee-envelope.md) |
 | v1.4 | 专属数字军团总管（内置可插拔 `CommanderBackend` [默认 `native_deepseek` + 可选 `DSH/Claude Code`] + 对外 MCP / 含 `ABTestGateNode` 的 `CampaignFlowDAG`）与全球+国内双轨零留存精益闭环（4 大潜伏漏洞与完整 Biba 污点门禁清零 + SQLite 读写分离 + 弹性 `leads` 表、地域分池 `4:1` 代理编组与统一 `credits_ledger` 算力点账本、海外官方 API 直传 vs 国内即发即焚过路、分级双轨原生验活 + 可证伪 `site_packs`、双核 Cookie/经验会话寿命预检与早间按物理手机分组连扫签到台） | 进行中（全部 4 切片代码、三轮零波动回归 `42/42` 与独立红队 `VERDICT: PASS` 已收口，待 Linux 真机与真实平台联调验收 `#23`） | [plans/v1.4-digital-legion-superagent.md](plans/v1.4-digital-legion-superagent.md) |
-| v1.5 | SaaS 三端可视化闭环（基于 `CampaignFlowDAG` 的「战役与分镜无限画布」客户工作台 + 对外官网 + 平台总后台）与 Stripe / 算力点储值双阶自助计费 | 以后 | — |
+| v1.5 | SaaS 商业三端组合与自助计费（直接嵌入纯 `MIT` 开源 AI 无限画布外壳 [`Toonflow` / `TapCanvas` / `@xyflow/react`] 对接 `sky_canvas_bridge`，零自研画布渲染引擎 + 对外官网 + 平台总后台 + Stripe / 算力点储值双阶自助计费） | 以后 | — |
 
 ## 修改记录
 
@@ -120,3 +120,4 @@ flowchart TD
 | 2026-12-17 | 启动 v1.3（数字员工完整闭环与全频谱操控加固，`#18`–`#22`）：吸收前沿 Computer-Use 手势/High-DPI/原生 `zoom`/`HOST_FACTS` 升级，并补齐零知识 `CredentialVault`+TOTP 盲填、多图上传+`await_ready`+`sky_artifact_get`、`InteractionLedger` 跨天防撞帖、Cookie WAL 优雅排空与 `stdio` MCP 内置救急四大闭环基石 | 主人追问关键漏项并确认“按你推荐开始完整优化，先派出子代理优化，然后你来思考” | nate |
 | 2026-12-17 | 拍板启动 v1.4（专属数字军团总管 `#23`）：完成 13 大系统拆解、11 项 `xHigh` 逆向压测及跨会话源码交叉评审（补齐完整 Biba 污点门禁、地域分池 `4:1` 代理精确分桶、分级验活、双核 Cookie+经验会话寿命与 `ABTestGateNode` 自洽约束），转入 `进行中` | 主人审阅后确认“按你推荐优化一下方案，推送” | nate |
 | 2026-12-18 | 将可选 `TypeSafe JEV` 插件槽升级锁定为 `jev-1.16.0`（LTSafe 24 个月稳定承诺 + `262K` 长上下文轨迹防死循环哨兵 + 单次百帖意向批改与完整 `DecisionProvider` 平齐接口，默认仍保持 `none` 零强绑） | 主人确认“同意，都按你推荐，开始执行” | nate |
+| 2026-12-18 | 放弃自研无限画布 UI，新增 `canvas_bridge.py` + `sky_canvas_bridge` + `/canvas` + `MCP App`（直连 `MIT` 开源 `Toonflow`/`TapCanvas`/`@xyflow/react`/`Excalidraw` 并回写战果/线索卡片），`v1.5` 改为直接嵌入纯 `MIT` 开源画布外壳 | 主人拍板“按你推荐同意优化” | nate |

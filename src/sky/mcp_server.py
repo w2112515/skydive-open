@@ -25,6 +25,15 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import requests
 
 from .campaign import plan_and_enqueue_campaign
+from .canvas_bridge import (
+    CANVAS_ECOSYSTEM_CATALOG,
+    CANVAS_MCP_APP_URI,
+    campaign_dag_to_excalidraw,
+    campaign_dag_to_xyflow_graph,
+    canvas_graph_to_campaign_dag,
+    generate_canvas_mcp_configs,
+    render_canvas_mcp_app_html,
+)
 from .checkin import scan_profile_cookie_expiry
 from .commander import (
     CampaignFlowExecutor,
@@ -531,6 +540,29 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "sky_canvas_bridge",
+        "description": (
+            "Bidirectional open-source infinite canvas bridge (`Toonflow` / `TapCanvas` / `@xyflow/react` / "
+            "`Excalidraw`): returns strict `mcpServers` configs, translates canvas storyboard graphs to "
+            "`CampaignFlowDAG`, executes global API + domestic browser distribution, and writes back receipt/lead cards."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["mcp_config", "ecosystem", "import_dag", "execute_canvas", "export_xyflow", "export_excalidraw"],
+                    "default": "mcp_config",
+                },
+                "canvas_graph": {"type": "object"},
+                "dag": {"type": "object"},
+                "execution_result": {"type": "object"},
+                "auto_rewrite_same_platform_scale": {"type": "boolean", "default": False},
+                "include_leads": {"type": "boolean", "default": True},
+            },
+        },
+    },
 ]
 
 
@@ -570,6 +602,48 @@ class SkyMcpDispatcher:
             out["rescue_url"] = r_url
         out["artifacts"] = self.store.list_task_artifacts(tid, tenant_id=out["tenant_id"])
         return out
+
+    def _build_dag_publish_router(self, tenant_id: str, dag_obj: dict[str, Any]):
+        direct_pub = DirectPlatformPublisher(
+            token_resolver=lambda t_id, st_nm, acc_id: (
+                self.engine.credential_vault.resolve_secret(
+                    t_id,
+                    str(acc_id or f"{st_nm}_oauth"),
+                    "oauth_token",
+                    current_site=st_nm,
+                )[0]
+            )
+        )
+
+        def _route_target(tgt: dict[str, Any]) -> dict[str, Any]:
+            ch = str(tgt.get("channel") or "browser_canary_wave")
+            site_t = str(tgt.get("site") or tgt.get("platform") or dag_obj.get("site") or "")
+            prof_t = str(tgt.get("profile") or "")
+            m_url = str(tgt.get("media_url") or "")
+            if ch == "official_api_direct" and m_url and tgt.get("execute_api_direct"):
+                return direct_pub.publish(
+                    tenant_id=tenant_id,
+                    site=site_t,
+                    media_url=m_url,
+                    account_id=str(tgt.get("credential_ref") or prof_t),
+                    title=str(tgt.get("title") or ""),
+                    caption=str(tgt.get("caption") or ""),
+                )
+            if prof_t and tgt.get("goal"):
+                t_params_row = dict(tgt.get("params") or {})
+                if m_url:
+                    t_params_row["media_url"] = m_url
+                tid_enq = self.store.enqueue(
+                    str(tgt["goal"]),
+                    prof_t,
+                    site=site_t,
+                    tenant_id=tenant_id,
+                    task_params=t_params_row or None,
+                )
+                return {"ok": True, "channel": ch, "task_id": tid_enq}
+            return {"ok": True, "channel": ch, "profile": prof_t, "planned": True}
+
+        return _route_target
 
     def call_tool(self, name: str, args: dict[str, Any], *, tenant_id: str = "default") -> dict[str, Any]:
         if name == "sky_profile_upsert":
@@ -936,47 +1010,8 @@ class SkyMcpDispatcher:
             if act == "execute_dag":
                 dag_obj = dict(args.get("dag") or {})
                 dag_obj["tenant_id"] = tenant_id
-                direct_pub = DirectPlatformPublisher(
-                    token_resolver=lambda t_id, st_nm, acc_id: (
-                        self.engine.credential_vault.resolve_secret(
-                            t_id,
-                            str(acc_id or f"{st_nm}_oauth"),
-                            "oauth_token",
-                            current_site=st_nm,
-                        )[0]
-                    )
-                )
-
-                def _route_target(tgt: dict[str, Any]) -> dict[str, Any]:
-                    ch = str(tgt.get("channel") or "browser_canary_wave")
-                    site_t = str(tgt.get("site") or tgt.get("platform") or dag_obj.get("site") or "")
-                    prof_t = str(tgt.get("profile") or "")
-                    m_url = str(tgt.get("media_url") or "")
-                    if ch == "official_api_direct" and m_url and tgt.get("execute_api_direct"):
-                        return direct_pub.publish(
-                            tenant_id=tenant_id,
-                            site=site_t,
-                            media_url=m_url,
-                            account_id=str(tgt.get("credential_ref") or prof_t),
-                            title=str(tgt.get("title") or ""),
-                            caption=str(tgt.get("caption") or ""),
-                        )
-                    if prof_t and tgt.get("goal"):
-                        t_params_row = dict(tgt.get("params") or {})
-                        if m_url:
-                            t_params_row["media_url"] = m_url
-                        tid_enq = self.store.enqueue(
-                            str(tgt["goal"]),
-                            prof_t,
-                            site=site_t,
-                            tenant_id=tenant_id,
-                            task_params=t_params_row or None,
-                        )
-                        return {"ok": True, "channel": ch, "task_id": tid_enq}
-                    return {"ok": True, "channel": ch, "profile": prof_t, "planned": True}
-
                 exec_res = CampaignFlowExecutor(
-                    publish_router=_route_target,
+                    publish_router=self._build_dag_publish_router(tenant_id, dag_obj),
                     auto_rewrite_same_platform_scale=bool(args.get("auto_rewrite_same_platform_scale", False)),
                 ).execute(dag_obj)
                 return exec_res
@@ -1091,6 +1126,60 @@ class SkyMcpDispatcher:
                 )
             raise ValueError(f"unsupported sky_checkin_manage action: {act!r}")
 
+        if name == "sky_canvas_bridge":
+            act = str(args.get("action") or "mcp_config").lower()
+            if act == "ecosystem":
+                return {"ok": True, "catalog": list(CANVAS_ECOSYSTEM_CATALOG)}
+            if act == "mcp_config":
+                return {"ok": True, "configs": generate_canvas_mcp_configs(self.engine.rescue.base_url)}
+            if act == "import_dag":
+                dag_obj = canvas_graph_to_campaign_dag(
+                    dict(args.get("canvas_graph") or {}),
+                    tenant_id=tenant_id,
+                    auto_rewrite_same_platform_scale=bool(args.get("auto_rewrite_same_platform_scale", False)),
+                )
+                return {"ok": True, "dag": dag_obj}
+            if act == "execute_canvas":
+                dag_obj = canvas_graph_to_campaign_dag(
+                    dict(args.get("canvas_graph") or {}),
+                    tenant_id=tenant_id,
+                    auto_rewrite_same_platform_scale=bool(args.get("auto_rewrite_same_platform_scale", False)),
+                )
+                exec_res = CampaignFlowExecutor(
+                    publish_router=self._build_dag_publish_router(tenant_id, dag_obj),
+                    auto_rewrite_same_platform_scale=bool(args.get("auto_rewrite_same_platform_scale", False)),
+                ).execute(dag_obj)
+                top_leads = (
+                    self.store.search_leads(tenant_id, min_score=70, limit=5)
+                    if bool(args.get("include_leads", True)) and hasattr(self.store, "search_leads")
+                    else []
+                )
+                return {
+                    "ok": True,
+                    "execution": exec_res,
+                    "xyflow_writeback": campaign_dag_to_xyflow_graph(dag_obj, execution_result=exec_res, leads=top_leads),
+                    "excalidraw_writeback": campaign_dag_to_excalidraw(dag_obj, execution_result=exec_res, leads=top_leads),
+                }
+            if act in ("export_xyflow", "export_excalidraw"):
+                if args.get("dag"):
+                    dag_obj = dict(args["dag"])
+                    dag_obj["tenant_id"] = tenant_id
+                else:
+                    dag_obj = canvas_graph_to_campaign_dag(
+                        dict(args.get("canvas_graph") or {}),
+                        tenant_id=tenant_id,
+                    )
+                exec_res = args.get("execution_result") if isinstance(args.get("execution_result"), dict) else None
+                top_leads = (
+                    self.store.search_leads(tenant_id, min_score=70, limit=5)
+                    if bool(args.get("include_leads", True)) and hasattr(self.store, "search_leads")
+                    else []
+                )
+                if act == "export_xyflow":
+                    return {"ok": True, "xyflow": campaign_dag_to_xyflow_graph(dag_obj, execution_result=exec_res, leads=top_leads)}
+                return {"ok": True, "excalidraw": campaign_dag_to_excalidraw(dag_obj, execution_result=exec_res, leads=top_leads)}
+            raise ValueError(f"unsupported sky_canvas_bridge action: {act!r}")
+
         raise KeyError(f"Unknown MCP tool: {name!r}")
 
     def handle_jsonrpc(self, req: Any, *, tenant_id: str = "default") -> dict[str, Any] | None:
@@ -1133,13 +1222,56 @@ class SkyMcpDispatcher:
                 "id": req_id,
                 "result": {
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "skydive-open", "version": "1.3.0"},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"listChanged": False},
+                    },
+                    "serverInfo": {"name": "skydive-open", "version": "1.4.0"},
                 },
             }
 
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "resources/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": CANVAS_MCP_APP_URI,
+                            "name": "Skydive Campaign Infinite Canvas Bridge",
+                            "description": "Interactive pan/zoom storyboard-to-swarm canvas & Toonflow/TapCanvas MCP bridge",
+                            "mimeType": "text/html;profile=mcp-app",
+                        }
+                    ]
+                },
+            }
+
+        if method == "resources/read":
+            uri = params.get("uri")
+            if uri != CANVAS_MCP_APP_URI:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Invalid params: unknown resource uri {uri!r}"},
+                }
+            configs = generate_canvas_mcp_configs(self.engine.rescue.base_url)
+            html_app = render_canvas_mcp_app_html({"tenant_id": tenant_id, "configs": configs})
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": CANVAS_MCP_APP_URI,
+                            "mimeType": "text/html;profile=mcp-app",
+                            "text": html_app,
+                        }
+                    ]
+                },
+            }
 
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SCHEMA}}

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .canvas_bridge import generate_canvas_mcp_configs, render_canvas_mcp_app_html
 from .checkin import render_checkin_html
 from .mcp_server import SkyMcpDispatcher
 from .profiles import ProfileStore
@@ -62,19 +63,48 @@ def create_gateway_server(
         def log_message(self, *args):  # noqa: D401
             pass
 
-        def _send(self, code: int, body: bytes | str, ctype: str = "application/json; charset=utf-8") -> None:
+        def _allowed_cors_origin(self) -> str | None:
+            raw_cfg = (os.environ.get("SKY_CANVAS_CORS_ORIGIN") or "").strip()
+            req_orig = (self.headers.get("Origin") or "").strip()
+            if not raw_cfg or not req_orig:
+                return None
+            allowed = {o.strip().rstrip("/") for o in raw_cfg.split(",") if o.strip()}
+            if req_orig.rstrip("/") in allowed:
+                return req_orig.rstrip("/")
+            return None
+
+        def _send(
+            self,
+            code: int,
+            body: bytes | str,
+            ctype: str = "application/json; charset=utf-8",
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             raw = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            cors_orig = self._allowed_cors_origin()
+            if cors_orig:
+                self.send_header("Access-Control-Allow-Origin", cors_orig)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Sky-Api-Key, X-Sky-Token")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.end_headers()
             if raw:
                 try:
                     self.wfile.write(raw)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._send(204, b"", "text/plain; charset=utf-8")
 
         def _json(self, code: int, payload: Any) -> None:
             self._send(code, "" if payload is None else json.dumps(payload, ensure_ascii=False))
@@ -189,6 +219,25 @@ def create_gateway_server(
                 except Exception as exc:  # noqa: BLE001
                     return self._json(500, {"error": str(exc)})
 
+            # Streamable HTTP MCP probe guard
+            if u.path == "/mcp":
+                return self._send(
+                    405,
+                    json.dumps({"error": "Use POST /mcp for Streamable HTTP JSON-RPC"}, ensure_ascii=False),
+                    extra_headers={"Allow": "POST, OPTIONS"},
+                )
+
+            # Open-source infinite canvas direct bridge UI (`/canvas`)
+            if u.path == "/canvas":
+                tid = self._resolve_tenant()
+                if tid is None and (q.get("api_key") or [None])[0]:
+                    rec = store.authenticate_api_key(q["api_key"][0])
+                    tid = str(rec["id"]) if rec else None
+                if tid is None:
+                    return self._json(401, {"error": "Missing or invalid tenant API key"})
+                cfgs = generate_canvas_mcp_configs(engine.rescue.base_url)
+                return self._send(200, render_canvas_mcp_app_html({"tenant_id": tid, "configs": cfgs}), "text/html; charset=utf-8")
+
             # Operator / tenant console
             if u.path in ("/", "/console"):
                 tid = self._resolve_tenant()
@@ -284,6 +333,16 @@ def create_gateway_server(
 
             if u.path == "/api/v1/quotas":
                 return self._json(200, mcp.call_tool("sky_commander_run", {"action": "get_quotas"}, tenant_id=tid))
+
+            if u.path == "/api/v1/canvas":
+                return self._json(
+                    200,
+                    mcp.call_tool(
+                        "sky_canvas_bridge",
+                        {"action": (q.get("action") or ["mcp_config"])[0]},
+                        tenant_id=tid,
+                    ),
+                )
 
             if u.path.startswith("/api/v1/artifacts/"):
                 aid = unquote(u.path.split("/api/v1/artifacts/", 1)[1].strip("/"))
@@ -512,6 +571,8 @@ def create_gateway_server(
                     return self._json(200, mcp.call_tool("sky_leads_manage", body, tenant_id=tid))
                 if u.path == "/api/v1/checkin":
                     return self._json(200, mcp.call_tool("sky_checkin_manage", body, tenant_id=tid))
+                if u.path == "/api/v1/canvas":
+                    return self._json(200, mcp.call_tool("sky_canvas_bridge", body, tenant_id=tid))
             except PermissionError as exc:
                 return self._json(403, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
