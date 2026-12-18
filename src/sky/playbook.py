@@ -23,7 +23,7 @@ from typing import Any, Callable
 from PIL import Image, ImageChops, ImageFilter
 
 from .desktop import sample_box_point
-from .grounding import local_ocr_snap, normalize_box_01
+from .grounding import local_ocr_snap, normalize_box_01, tighten_text_input_box
 from .pixels import dhash_bytes, hamming_distance_hex
 from .skills import (
     _run_crop_ocr,
@@ -984,7 +984,16 @@ def compile_playbook_from_run(
             })
 
         elif kind == "type":
-            txt = _templatize_text(str(act.get("text") or ""), val_to_slot)
+            pre_tmpl = str(act.get("text_template") or "").strip()
+            if _QUOTED_SLOT_RE.fullmatch(f"'{pre_tmpl}'") or (
+                pre_tmpl.startswith("{") and pre_tmpl.endswith("}") and _SLOT_RE.fullmatch(pre_tmpl)
+            ):
+                txt = pre_tmpl
+            else:
+                raw_txt = str(act.get("text") or "")
+                if raw_txt == "<REDACTED>":
+                    return None
+                txt = _templatize_text(raw_txt, val_to_slot)
             t_step: dict[str, Any] = {
                 "step_id": len(compiled_steps) + 1,
                 "op": "type",
@@ -1522,17 +1531,18 @@ class ReflexRunner:
                     recent_file_upload = False
                 if not is_input and hasattr(desk, "expect_visual_jump"):
                     desk.expect_visual_jump(0.8)
+                sample_hit_box = tighten_text_input_box(hit_box) if is_input else hit_box
                 if n_clicks == 2 and btn_num == 1 and hasattr(desk, "double_click_box"):
-                    px, py = desk.double_click_box(hit_box)
+                    px, py = desk.double_click_box(sample_hit_box)
                 elif btn_num == 3 and n_clicks == 1 and hasattr(desk, "right_click_box"):
-                    px, py = desk.right_click_box(hit_box)
+                    px, py = desk.right_click_box(sample_hit_box)
                 elif btn_num != 1 or n_clicks != 1:
                     try:
-                        px, py = desk.click_box(hit_box, button=btn_num, clicks=n_clicks)
+                        px, py = desk.click_box(sample_hit_box, button=btn_num, clicks=n_clicks)
                     except TypeError:
-                        px, py = desk.click_box(hit_box)
+                        px, py = desk.click_box(sample_hit_box)
                 else:
-                    px, py = desk.click_box(hit_box)
+                    px, py = desk.click_box(sample_hit_box)
                 if (
                     is_input
                     and getattr(desk, "cursor_focus_verify", False)

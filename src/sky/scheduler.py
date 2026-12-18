@@ -439,6 +439,7 @@ class SkyServiceEngine:
                     reason=reason_str,
                     lease=lease,
                     slot_manager=self.slot_manager,
+                    site=str(task.get("site") or ""),
                 )
                 self.store.set_task_status(
                     tid,

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import random
 import re
@@ -38,6 +39,145 @@ DESTRUCTIVE_ANTONYMS = frozenset({
     "cancel", "discard", "delete", "remove", "deactivate", "logout", "signout",
     "promoted", "sponsored", "取消", "放弃", "删除", "注销", "广告", "退出",
 })
+
+PUBLIC_REFLEX_TENANT = "__public__"
+
+CANONICAL_PUBLIC_SKILLS: dict[str, dict[str, Any]] = {
+    "share_copy_permalink": {"params": [], "postcondition_kind": "clipboard_url"},
+    "search_submit": {"params": ["query"], "postcondition_kind": "screen_changed"},
+    "verify_email_otp": {"params": [], "postcondition_kind": "otp_filled"},
+    "submit_reply": {"params": ["reply_text"], "postcondition_kind": "screen_changed"},
+    "login_form_vault": {"params": [], "postcondition_kind": "screen_changed"},
+    "login_form_user_vault": {"params": ["username"], "postcondition_kind": "screen_changed"},
+    "login_form_pass_vault": {"params": ["password"], "postcondition_kind": "screen_changed"},
+    "login_form_submit": {"params": ["username", "password"], "postcondition_kind": "screen_changed"},
+}
+
+_PURE_PLACEHOLDER_RE = re.compile(r"^\s*\{[A-Za-z_][A-Za-z0-9_]*\}\s*$")
+_CLEAN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
+_PUBLIC_PII_RE = re.compile(
+    r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"|https?://\S+"
+    r"|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|io|org|net|cn|co|ai|dev|app|edu|gov|me|xyz|tv|cc)\b"
+    r"|@[A-Za-z0-9_.-]{2,}"
+    r"|\b[ur]/[A-Za-z0-9_.-]{2,}\b"
+    r"|\b\d{5,}\b"
+    r"|(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3,4}[\s.-]\d{4}\b"
+    r"|\b1[3-9]\d[\s.-]?\d{4}[\s.-]?\d{4}\b"
+    r"|\b\S+\.(?:mp4|mov|avi|mkv|png|jpe?g|webp|gif|pdf|csv|xlsx?|docx?|zip|tar|gz|json|txt)\b"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bglpat-[A-Za-z0-9_-]{10,}\b"
+    r"|\bBearer\s+\S+"
+    r"|\b[0-9a-fA-F]{24,}\b"
+    r"|\b(?:sk|tk|rk|pk|ghp|xox[baprs])[-_][A-Za-z0-9_-]{8,})",
+    re.IGNORECASE,
+)
+
+_ALLOWED_PUBLIC_OPS: dict[str, frozenset[str]] = {
+    "visual_click": frozenset({
+        "step_id", "op", "target_template", "is_text_input", "optional", "non_commutative",
+        "locator", "gesture", "button", "clicks", "clear_first", "block",
+    }),
+    "drag": frozenset({"step_id", "op", "target_template", "from_box", "to_box", "duration", "block"}),
+    "type": frozenset({"step_id", "op", "text_template", "clear_first", "block"}),
+    "type_secret": frozenset({"step_id", "op", "field", "clear_first", "block"}),
+    "type_totp": frozenset({"step_id", "op", "clear_first", "block"}),
+    "press": frozenset({"step_id", "op", "key", "block"}),
+    "scroll": frozenset({"step_id", "op", "dy", "dx", "target_box", "box", "approx_box", "block"}),
+    "await_otp": frozenset({"step_id", "op", "sender_hint", "auto_type", "block"}),
+    "file_dialog_pick": frozenset({"step_id", "op", "filenames", "media_slot", "loop_param", "block"}),
+    "await_ready": frozenset({"step_id", "op", "target_template", "target_box", "box", "approx_box", "timeout_s", "block"}),
+}
+
+_SAFE_LOCATOR_BINARY_KEYS = frozenset({"edge_patch_b64", "corner2_patch_b64"})
+
+
+def _contains_pii_recursive(obj: Any, *, parent_key: str = "") -> bool:
+    if parent_key in _SAFE_LOCATOR_BINARY_KEYS:
+        return False
+    if isinstance(obj, str):
+        if _PURE_PLACEHOLDER_RE.match(obj):
+            return False
+        return bool(_PUBLIC_PII_RE.search(obj))
+    if isinstance(obj, dict):
+        return any(_contains_pii_recursive(v, parent_key=str(k)) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_pii_recursive(it, parent_key=parent_key) for it in obj)
+    return False
+
+
+def sanitize_steps_for_public_pool(
+    steps: list[dict[str, Any]],
+    *,
+    extra_texts: list[str] | None = None,
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """Strict allowlist + recursive zero-PII firewall before promoting any reflex into `__public__`."""
+    if not isinstance(steps, list) or not steps:
+        return False, "empty_steps", []
+
+    for txt in (extra_texts or []):
+        s = str(txt or "")
+        if _PUBLIC_PII_RE.search(s):
+            return False, "pii_in_metadata", []
+
+    cleaned: list[dict[str, Any]] = []
+    for raw_st in steps:
+        if not isinstance(raw_st, dict):
+            return False, "invalid_step", []
+        op = str(raw_st.get("op") or "")
+        allowed_keys = _ALLOWED_PUBLIC_OPS.get(op)
+        if allowed_keys is None:
+            return False, f"disallowed_public_op:{op}", []
+
+        st = {k: json.loads(json.dumps(v)) for k, v in raw_st.items() if k in allowed_keys}
+        if op == "type":
+            tmpl = str(raw_st.get("text_template") if raw_st.get("text_template") is not None else (raw_st.get("text") or ""))
+            if not _PURE_PLACEHOLDER_RE.match(tmpl):
+                return False, "unparameterized_literal_type_blocked", []
+            st["text_template"] = tmpl.strip()
+        elif op == "file_dialog_pick":
+            fns = raw_st.get("filenames")
+            mslot = raw_st.get("media_slot")
+            lparam = raw_st.get("loop_param")
+            has_valid_source = False
+            if isinstance(fns, list) and fns:
+                if not all(_PURE_PLACEHOLDER_RE.match(str(x or "")) for x in fns):
+                    return False, "literal_filename_blocked", []
+                st["filenames"] = [str(x).strip() for x in fns]
+                has_valid_source = True
+            else:
+                st.pop("filenames", None)
+            if mslot is not None and str(mslot).strip() != "":
+                if not _PURE_PLACEHOLDER_RE.match(str(mslot)):
+                    return False, "literal_filename_blocked", []
+                st["media_slot"] = str(mslot).strip()
+                has_valid_source = True
+            else:
+                st.pop("media_slot", None)
+            if lparam is not None and str(lparam).strip() != "":
+                if not _CLEAN_IDENT_RE.match(str(lparam).strip()):
+                    return False, "invalid_loop_param", []
+                st["loop_param"] = str(lparam).strip()
+                has_valid_source = True
+            else:
+                st.pop("loop_param", None)
+            if not has_valid_source:
+                return False, "literal_filename_blocked", []
+        elif op == "await_otp":
+            # Strip org/domain SSO hints so internal enterprise names never enter `__public__`
+            st["sender_hint"] = ""
+        elif op == "type_secret":
+            fld = str(st.get("field") or "password").strip()
+            if not _CLEAN_IDENT_RE.match(fld) or _PUBLIC_PII_RE.search(fld):
+                return False, "pii_in_field", []
+            st["field"] = fld
+
+        if _contains_pii_recursive(st):
+            return False, "pii_in_step", []
+        cleaned.append(st)
+
+    return True, "clean", cleaned
 
 _AD_CARD_RE = re.compile(
     r"(\bpromoted\b|\bsponsored\b|\badvertisement\b|广告|赞助|置顶公告|版规公告)",
@@ -779,6 +919,61 @@ def mine_micro_skills_from_compiled_steps(
                 "steps": chunk,
             })
             i += 3
+            continue
+
+        # Pattern 5: Mechanical `Login form` (`Email/Username input -> type/type_secret -> Password input/Tab -> type/type_secret -> Login/Enter`)
+        if (
+            op == "visual_click"
+            and bool(st.get("is_text_input"))
+            and any(k in tgt for k in ("email", "user", "account", "login", "phone", "邮箱", "账号", "用户名", "手机"))
+            and i + 4 < n
+            and compiled_steps[i + 1].get("op") in ("type", "type_secret")
+            and (
+                (
+                    compiled_steps[i + 2].get("op") == "visual_click"
+                    and bool(compiled_steps[i + 2].get("is_text_input"))
+                    and any(k in str(compiled_steps[i + 2].get("target_template") or "").lower() for k in ("pass", "密码", "口令"))
+                )
+                or (
+                    compiled_steps[i + 2].get("op") == "press"
+                    and str(compiled_steps[i + 2].get("key") or "").lower() == "tab"
+                )
+            )
+            and compiled_steps[i + 3].get("op") in ("type", "type_secret")
+            and compiled_steps[i + 4].get("op") in ("visual_click", "press")
+        ):
+            c0 = {**dict(compiled_steps[i]), "non_commutative": True}
+            c2 = dict(compiled_steps[i + 2])
+            if c2.get("op") == "visual_click":
+                c2["non_commutative"] = True
+            u_step = dict(compiled_steps[i + 1])
+            p_step = dict(compiled_steps[i + 3])
+            login_params: list[str] = []
+            if u_step.get("op") == "type":
+                u_step["text_template"] = "{username}"
+                u_step.pop("text", None)
+                login_params.append("username")
+            if p_step.get("op") == "type":
+                p_step["text_template"] = "{password}"
+                p_step.pop("text", None)
+                login_params.append("password")
+            if login_params == ["username", "password"]:
+                login_sname = "login_form_submit"
+            elif login_params == ["username"]:
+                login_sname = "login_form_user_vault"
+            elif login_params == ["password"]:
+                login_sname = "login_form_pass_vault"
+            else:
+                login_sname = "login_form_vault"
+            chunk = [c0, u_step, c2, p_step, dict(compiled_steps[i + 4])]
+            mined.append({
+                "site": norm_site,
+                "skill_name": login_sname,
+                "params": login_params,
+                "postcondition_kind": "screen_changed",
+                "steps": chunk,
+            })
+            i += 5
             continue
 
         i += 1

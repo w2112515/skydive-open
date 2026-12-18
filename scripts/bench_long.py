@@ -28,10 +28,16 @@ GOAL = (
 )
 
 CONFIGS = {
-    # Pure-blood DeepSeek single-core (zero JEV!) + Append-Only cache + Crop-and-Zoom; strategist on-demand only on genuine stall
+    # Pure-blood DeepSeek single-core (`low` effort baseline, 5/5 verified)
     "DS": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False),
-    # VSCR Playbook enabled (run 0 compiles playbook, runs 1..N verify zero-Token reflex speedup)
+    # Pure-blood DeepSeek 0-thinking fast mode (`effort="off"` across all routine steps)
+    "DS_OFF": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="off")),
+    # Adaptive cost-performance mode: `effort="off"` on smooth steps, auto-escalating to `low` only on obstacle/stall recovery!
+    "DS_ADAPT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="adaptive")),
+    # VSCR local conditional reflex + `low` effort
     "VSCR": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True),
+    # VSCR local conditional reflex + Adaptive `off/low` effort (highest cost-performance SaaS combo!)
+    "VSCR_ADAPT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True, _planner=dict(reasoning_effort="adaptive")),
     # Optional JEV comparison baselines
     "GJ": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=True, _planner=dict(use_tools=False)),
     "GT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=True, _planner=dict(use_tools=True)),
@@ -65,11 +71,12 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
         )
         d.wait_until_ready(timeout=5.0)
         run_kw = dict(CONFIGS[cfg])
-        plan_kw = run_kw.pop("_planner", {})
+        plan_kw = dict(run_kw.pop("_planner", {}))
         want_jev = run_kw.pop("_use_jev", False)
-        run_kw.setdefault("enable_playbooks", cfg == "VSCR")
+        run_kw.setdefault("enable_playbooks", cfg.startswith("VSCR"))
+        plan_kw.setdefault("reasoning_effort", "low")
 
-        p = DeepSeekPlanner(reasoning_effort="low", **plan_kw)
+        p = DeepSeekPlanner(**plan_kw)
         j = None
         if want_jev and os.environ.get("TYPESAFE_API_KEY"):
             from sky.jev import Jev
@@ -98,6 +105,8 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
             seconds=round(time.time() - t0, 1),
             ds_calls=p.usage["calls"],
             ds_plan_calls=int(p.usage.get("plan_calls", 0) or 0),
+            ds_off_plan_calls=int(p.usage.get("off_plan_calls", 0) or 0),
+            ds_thinking_plan_calls=int(p.usage.get("thinking_plan_calls", 0) or 0),
             ds_helper_calls=int(p.usage.get("helper_calls", 0) or 0),
             ds_in_tok=p.usage["input_tokens"],
             ds_cache_tok=p.usage["cache_read_input_tokens"],
@@ -135,19 +144,20 @@ def main() -> int:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     shared_vscr_db = ROOT / ".state" / "bench_vscr_shared.db"
-    if "VSCR" in cfgs and not args.keep_vscr_db:
+    if any(c.startswith("VSCR") for c in cfgs) and not args.keep_vscr_db:
         for f in shared_vscr_db.parent.glob(shared_vscr_db.name + "*"):
             f.unlink()
     for i in range(args.runs):
         for cfg in cfgs:
-            sdb = shared_vscr_db if cfg == "VSCR" else None
+            sdb = shared_vscr_db if cfg.startswith("VSCR") else None
             rec = run_once(cfg, i, args.proxy, args.max_steps, shared_db=sdb)
             with out.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             print(json.dumps({
                 k: rec.get(k) for k in (
                     "cfg", "run", "status", "steps", "reflex_steps", "playbook_hit",
-                    "seconds", "ds_calls", "ds_plan_calls", "ds_helper_calls",
+                    "seconds", "ds_calls", "ds_plan_calls", "ds_off_plan_calls",
+                    "ds_thinking_plan_calls", "ds_helper_calls",
                     "ds_cache_ratio", "ds_plan_cache_ratio", "ds_billable_tok", "jev_calls", "error",
                 )
             }, ensure_ascii=False), flush=True)

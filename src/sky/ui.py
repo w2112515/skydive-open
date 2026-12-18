@@ -492,8 +492,11 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
     let frameTimer = null;
     let frameInFlight = false;
     let trace = [];
+    let hoverTrail = [];
     let dragging = false;
     let lastTs = 0;
+    let downTs = 0;
+    let lastHoverTs = 0;
 
     const ttlEl = document.getElementById('ttl');
     const msgEl = document.getElementById('live-msg');
@@ -576,14 +579,28 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
       e.preventDefault();
       imgEl.setPointerCapture(e.pointerId);
       dragging = true;
-      lastTs = performance.now();
+      downTs = performance.now();
+      if (lastHoverTs > 0 && (downTs - lastHoverTs) > 1200) {{
+        hoverTrail = [];
+      }}
+      lastTs = downTs;
       const p = toDeskCoords(e);
       trace = [{{ x: p.x, y: p.y, dt_ms: 8, ev: 'down' }}];
     }});
 
     imgEl.addEventListener('pointermove', (e) => {{
-      if (!dragging) return;
       const now = performance.now();
+      if (!dragging) {{
+        if (!nonce) return;
+        const hdt = Math.round(now - lastHoverTs);
+        if (lastHoverTs > 0 && hdt < 14) return;
+        if (lastHoverTs > 0 && hdt > 1200) hoverTrail = [];
+        const hp = toDeskCoords(e);
+        hoverTrail.push({{ x: hp.x, y: hp.y, dt_ms: (lastHoverTs > 0 && hdt <= 1200) ? Math.min(800, Math.max(4, hdt)) : 14, ev: 'move' }});
+        if (hoverTrail.length > 12) hoverTrail.shift();
+        lastHoverTs = now;
+        return;
+      }}
       const dt = Math.max(4, Math.round(now - lastTs));
       if (dt < 10 && trace.length > 1) return;
       lastTs = now;
@@ -594,16 +611,26 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
     imgEl.addEventListener('pointerup', async (e) => {{
       if (!dragging) return;
       dragging = false;
+      const now = performance.now();
       const p = toDeskCoords(e);
-      const dt = Math.max(6, Math.round(performance.now() - lastTs));
+      const dt = Math.max(6, Math.round(now - lastTs));
+      const dwellMs = Math.max(10, Math.round(now - downTs));
+      const dpr = Number(window.devicePixelRatio || 1);
+      const pointerType = String(e.pointerType || 'mouse');
       trace.push({{ x: p.x, y: p.y, dt_ms: dt, ev: 'up' }});
       const moved = Math.hypot(p.x - trace[0].x, p.y - trace[0].y);
       if (moved < 6 && trace.length <= 4) {{
+        const tailDt = Math.min(800, Math.max(8, Math.round(downTs - (lastHoverTs || downTs)) + dwellMs));
+        const approach = hoverTrail.length > 0 ? hoverTrail.concat([{{ x: p.x, y: p.y, dt_ms: tailDt, ev: 'up' }}]).slice(-12) : [];
+        hoverTrail = [];
+        lastHoverTs = 0;
         setStatus(`已点击坐标 (${{p.x}}, ${{p.y}})`);
-        await sendInput({{ kind: 'click', x: p.x, y: p.y }});
+        await sendInput({{ kind: 'click', x: p.x, y: p.y, dwell_ms: dwellMs, dpr, pointer_type: pointerType, approach }});
       }} else {{
+        hoverTrail = [];
+        lastHoverTs = 0;
         setStatus(`已平滑回放滑块轨迹 (${{trace.length}} 采样点)`);
-        await sendInput({{ kind: 'trace', points: trace }});
+        await sendInput({{ kind: 'trace', points: trace, dwell_ms: dwellMs, dpr, pointer_type: pointerType }});
       }}
       trace = [];
     }});
@@ -612,7 +639,7 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
       if (!nonce) return;
       e.preventDefault();
       const p = toDeskCoords(e);
-      sendInput({{ kind: 'scroll', dy: e.deltaY, x: p.x, y: p.y }});
+      sendInput({{ kind: 'scroll', dy: e.deltaY, x: p.x, y: p.y, dpr: Number(window.devicePixelRatio || 1) }});
     }}, {{ passive: false }});
 
     async function submitTextInput() {{

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -28,6 +29,7 @@ from .grounding import (
     create_grounder,
     local_box_cache_key,
     normalize_box_01,
+    tighten_text_input_box,
 )
 from .planner_deepseek import compact_step_line
 from .pixels import (
@@ -52,6 +54,7 @@ from .playbook import (
 from .profiles import BLOCKED_DOWNLOAD_EXTENSIONS, quarantine_dangerous_downloads
 from .site_packs import SitePackRegistry
 from .skills import (
+    PUBLIC_REFLEX_TENANT,
     _run_crop_ocr,
     format_site_atlas_block,
     inspect_post_action_banners,
@@ -74,6 +77,23 @@ _INPUT_HINT_RE = re.compile(
     r"输入框|搜索框|邮箱|密码|标题|正文|评论)",
     re.IGNORECASE,
 )
+
+
+def count_spatial_hotspot_clicks(
+    recent_clicks: list[tuple[int, float, float]],
+    step_no: int,
+    xy: tuple[float, float],
+    *,
+    radius_px: float = 68.0,
+    window_steps: int = 6,
+) -> int:
+    """Count recent clicks within `radius_px` over the last `window_steps` (catches sticky-ad/hover loops)."""
+    px, py = float(xy[0]), float(xy[1])
+    hits = 0
+    for s_idx, qx, qy in recent_clicks:
+        if 0 <= (step_no - int(s_idx)) <= window_steps and math.hypot(px - qx, py - qy) <= radius_px:
+            hits += 1
+    return hits
 
 
 def detect_typing_visual_effect(
@@ -387,15 +407,47 @@ def _action_signature(act: dict) -> str:
     return kind
 
 
+_SENSITIVE_SKILL_ARG_KEYS = frozenset({
+    "password", "passwd", "passcode", "secret", "token", "totp", "otp", "api_key", "apikey",
+})
+
+
 def _sanitize_action_for_log(act: dict) -> dict:
-    """Strip any stray plaintext value keys from `type_secret` / `type_totp` before persistence."""
-    if str(act.get("type") or "") in ("type_secret", "type_totp"):
+    """Strip any stray plaintext secret values from `type_secret` / `type_totp` and `call_skill.args` before persistence."""
+    kind = str(act.get("type") or "")
+    if kind in ("type_secret", "type_totp"):
         return {
             k: v
             for k, v in act.items()
             if k not in ("text", "value", "secret", "password", "code", "totp")
         }
+    if kind == "call_skill" and isinstance(act.get("args"), dict):
+        orig_args: dict[str, Any] = act["args"]
+        if any(str(k).strip().lower() in _SENSITIVE_SKILL_ARG_KEYS for k in orig_args):
+            redacted_args = {
+                k: ("<REDACTED>" if str(k).strip().lower() in _SENSITIVE_SKILL_ARG_KEYS else v)
+                for k, v in orig_args.items()
+            }
+            return {**act, "args": redacted_args}
     return act
+
+
+def _sanitize_substep_for_log(sub_entry: dict, sensitive_val_to_slot: dict[str, str]) -> dict:
+    """Redact executed `call_skill` substeps while preserving `{slot}` `text_template` for `VisualPlaybook` compilation."""
+    act = sub_entry.get("action")
+    if not isinstance(act, dict):
+        return sub_entry
+    clean_act = _sanitize_action_for_log(act)
+    if clean_act.get("type") == "type" and sensitive_val_to_slot:
+        txt = str(clean_act.get("text") or "")
+        if txt in sensitive_val_to_slot:
+            clean_act = {**clean_act, "text": "<REDACTED>"}
+            slot_tmpl = sensitive_val_to_slot[txt]
+            if slot_tmpl:
+                clean_act["text_template"] = slot_tmpl
+    if clean_act is act:
+        return sub_entry
+    return {**sub_entry, "action": clean_act}
 
 
 def run_task(
@@ -484,6 +536,18 @@ def run_task(
 
     desk_mdir = getattr(desk, "media_dir", None)
     eff_media_dir = Path(desk_mdir) if desk_mdir else (Path(media_dir) if media_dir else None)
+    if (
+        store is not None
+        and hasattr(store, "summarize_rescue_motor_telemetry")
+        and isinstance(getattr(desk, "persona", None), dict)
+    ):
+        try:
+            from .rescue import calibrate_biometric_persona
+            tel_sum = store.summarize_rescue_motor_telemetry(tenant_id=tenant_id)
+            if int(tel_sum.get("sample_count", 0)) >= 3:
+                desk.persona = calibrate_biometric_persona(desk.persona, tel_sum)
+        except Exception:  # noqa: BLE001
+            pass
     grounder = create_grounder(planner, jev)
     history: list[dict] = list(initial_history or [])
     step_images: dict[int, Image.Image] = {}
@@ -901,13 +965,16 @@ def _run_task_inner(
         if result_out is not None:
             result_out["reflex_steps"] = len(pb_hist)
         if pb_status == "done":
+            pb_owner_tid = str(existing_pb.get("tenant_id") or tenant_id)
             if store is not None and hasattr(store, "record_playbook_run"):
                 try:
-                    store.record_playbook_run(existing_pb["playbook_id"], hit=True, tenant_id=tenant_id)
+                    store.record_playbook_run(existing_pb["playbook_id"], hit=True, tenant_id=pb_owner_tid)
                 except TypeError:
                     store.record_playbook_run(existing_pb["playbook_id"], hit=True)
             if result_out is not None:
                 result_out["playbook_hit"] = True
+                if pb_owner_tid == PUBLIC_REFLEX_TENANT:
+                    result_out["public_reflex_hit"] = True
             if not result_schema:
                 _persist_task_interaction_if_needed()
                 return history, "done"
@@ -924,13 +991,16 @@ def _run_task_inner(
             # `handoff` -> fall through to DeepSeek Fast Brain armed with `SemanticSOP` + Partial-Step Re-entry!
             playbook_handoff_step = int(pb_meta.get("handoff_step", len(pb_hist)))
             active_sop = str(existing_pb.get("semantic_sop") or "")
-            existing_pb["runs"] = int(existing_pb.get("runs", 0)) + 1
-            existing_pb["fallbacks"] = int(existing_pb.get("fallbacks", 0)) + 1
-            if store is not None and hasattr(store, "record_playbook_run"):
-                try:
-                    store.record_playbook_run(existing_pb["playbook_id"], hit=False, tenant_id=tenant_id)
-                except TypeError:
-                    store.record_playbook_run(existing_pb["playbook_id"], hit=False)
+            pb_owner_tid = str(existing_pb.get("tenant_id") or tenant_id)
+            # Never allow an external tenant's mismatch to degrade or poison a shared `__public__` playbook!
+            if pb_owner_tid == tenant_id:
+                existing_pb["runs"] = int(existing_pb.get("runs", 0)) + 1
+                existing_pb["fallbacks"] = int(existing_pb.get("fallbacks", 0)) + 1
+                if store is not None and hasattr(store, "record_playbook_run"):
+                    try:
+                        store.record_playbook_run(existing_pb["playbook_id"], hit=False, tenant_id=tenant_id)
+                    except TypeError:
+                        store.record_playbook_run(existing_pb["playbook_id"], hit=False)
 
     # ---- Ring 1/2/3: Software Full-Duplex Loop ----------------------------
     pending: list[dict] = []
@@ -964,6 +1034,7 @@ def _run_task_inner(
     verified_address_bar_url: str = ""
     last_strategist_step: int = -99
     strategist_calls: int = 0
+    recent_spatial_clicks: list[tuple[int, float, float]] = []
 
     sheet = None
     if store is not None and task_id is not None and hasattr(store, "get_sheet"):
@@ -1083,7 +1154,11 @@ def _run_task_inner(
         clean_frame_jpeg = prepare_planner_jpeg(pil_img, max_width=1024, quality=planner_jpeg_quality)
 
         step_images[step] = pil_img
-        had_click_stall = (not pending and no_change_streak >= 1 and last_click_xy is not None)
+        had_click_stall = (
+            not pending
+            and last_click_xy is not None
+            and (no_change_streak >= 1 or "SPATIAL LOOP DETECTED" in focus_hint)
+        )
         if had_click_stall and last_click_xy is not None:
             frame_jpeg = overlay_click_reticle_jpeg(
                 pil_img,
@@ -1227,23 +1302,47 @@ def _run_task_inner(
             except Exception:  # noqa: BLE001
                 extra_diff_img = None
 
+        # Adaptive effort escalation: keep smooth routine steps at 0-thinking `effort="off"` (~1s latency),
+        # escalating to `effort="low"` ONLY when recovering from an obstacle, stall, drift, or rejected done!
+        # (`focus_hint` is already populated on the immediate turn after any `playbook_handoff_step`, so once
+        # cleared on subsequent smooth steps, `VSCR_ADAPT` drops right back to `effort="off"`!)
+        is_adaptive_planner = str(getattr(planner, "reasoning_effort", "") or "").lower() == "adaptive"
+        need_thinking_recovery = bool(
+            no_change_streak > 0
+            or repeat_streak > 0
+            or premature_done > 0
+            or bool(focus_hint)
+        )
+        step_effort: str | None = ("low" if need_thinking_recovery else "off") if is_adaptive_planner else None
+
         def _call_fast_brain() -> list[dict]:
             acts_out: list[dict] = []
             if plan_batch > 1 and hasattr(planner, "plan_batch"):
                 try:
-                    acts_out = planner.plan_batch(
-                        goal, planner_input, history, plan_batch,
-                        sheet=sheet, hint=focus_hint, result_schema=result_schema,
-                        tenant_context=tenant_context,
-                        site_atlas=site_atlas_str,
-                        extra_frame=extra_diff_img,
-                    )
+                    if step_effort is not None:
+                        acts_out = planner.plan_batch(
+                            goal, planner_input, history, plan_batch,
+                            sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            tenant_context=tenant_context,
+                            site_atlas=site_atlas_str,
+                            extra_frame=extra_diff_img,
+                            effort=step_effort,
+                        )
+                    else:
+                        acts_out = planner.plan_batch(
+                            goal, planner_input, history, plan_batch,
+                            sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            tenant_context=tenant_context,
+                            site_atlas=site_atlas_str,
+                            extra_frame=extra_diff_img,
+                        )
                 except TypeError:
                     try:
                         acts_out = planner.plan_batch(
                             goal, planner_input, history, plan_batch,
                             sheet=sheet, hint=focus_hint, result_schema=result_schema,
                             tenant_context=tenant_context,
+                            site_atlas=site_atlas_str,
                             extra_frame=extra_diff_img,
                         )
                     except TypeError:
@@ -1251,27 +1350,46 @@ def _run_task_inner(
                             acts_out = planner.plan_batch(
                                 goal, planner_input, history, plan_batch,
                                 sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                                tenant_context=tenant_context,
                                 extra_frame=extra_diff_img,
                             )
                         except TypeError:
-                            acts_out = planner.plan_batch(goal, planner_input, history, plan_batch)
+                            try:
+                                acts_out = planner.plan_batch(
+                                    goal, planner_input, history, plan_batch,
+                                    sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                                    extra_frame=extra_diff_img,
+                                )
+                            except TypeError:
+                                acts_out = planner.plan_batch(goal, planner_input, history, plan_batch)
                 except Exception:  # noqa: BLE001
                     acts_out = []
             if not acts_out:
                 try:
-                    acts_out = [planner.plan(
-                        goal, planner_input, history,
-                        sheet=sheet, hint=focus_hint, result_schema=result_schema,
-                        tenant_context=tenant_context,
-                        site_atlas=site_atlas_str,
-                        extra_frame=extra_diff_img,
-                    )]
+                    if step_effort is not None:
+                        acts_out = [planner.plan(
+                            goal, planner_input, history,
+                            sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            tenant_context=tenant_context,
+                            site_atlas=site_atlas_str,
+                            extra_frame=extra_diff_img,
+                            effort=step_effort,
+                        )]
+                    else:
+                        acts_out = [planner.plan(
+                            goal, planner_input, history,
+                            sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                            tenant_context=tenant_context,
+                            site_atlas=site_atlas_str,
+                            extra_frame=extra_diff_img,
+                        )]
                 except TypeError:
                     try:
                         acts_out = [planner.plan(
                             goal, planner_input, history,
                             sheet=sheet, hint=focus_hint, result_schema=result_schema,
                             tenant_context=tenant_context,
+                            site_atlas=site_atlas_str,
                             extra_frame=extra_diff_img,
                         )]
                     except TypeError:
@@ -1279,15 +1397,23 @@ def _run_task_inner(
                             acts_out = [planner.plan(
                                 goal, planner_input, history,
                                 sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                                tenant_context=tenant_context,
                                 extra_frame=extra_diff_img,
                             )]
                         except TypeError:
-                            acts_out = [planner.plan(goal, planner_input, history)]
+                            try:
+                                acts_out = [planner.plan(
+                                    goal, planner_input, history,
+                                    sheet=sheet, hint=focus_hint, result_schema=result_schema,
+                                    extra_frame=extra_diff_img,
+                                )]
+                            except TypeError:
+                                acts_out = [planner.plan(goal, planner_input, history)]
             return acts_out
 
         freshly_planned = False
         if pending:
-            act = pending.pop(0)
+            raw_act = pending.pop(0)
         elif stream_plan and hasattr(planner, "plan_stream"):
             if stream_q is None:
                 freshly_planned = True
@@ -1295,25 +1421,47 @@ def _run_task_inner(
                 import threading as _threading
                 stream_q = _queue.Queue()
 
-                def _stream_worker(q=stream_q, img=planner_input, hist=list(history), sh=sheet, hi=focus_hint):
+                def _stream_worker(
+                    q=stream_q,
+                    img=planner_input,
+                    hist=list(history),
+                    sh=sheet,
+                    hi=focus_hint,
+                    eff_w=step_effort,
+                    ex_img=extra_diff_img,
+                ):
                     try:
                         try:
-                            it_s = planner.plan_stream(
-                                goal, img, hist, plan_batch, sheet=sh, hint=hi,
-                                result_schema=result_schema, tenant_context=tenant_context,
-                                site_atlas=site_atlas_str,
-                            )
+                            if eff_w is not None:
+                                it_s = planner.plan_stream(
+                                    goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                    result_schema=result_schema, tenant_context=tenant_context,
+                                    site_atlas=site_atlas_str, extra_frame=ex_img, effort=eff_w,
+                                )
+                            else:
+                                it_s = planner.plan_stream(
+                                    goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                    result_schema=result_schema, tenant_context=tenant_context,
+                                    site_atlas=site_atlas_str, extra_frame=ex_img,
+                                )
                         except TypeError:
                             try:
                                 it_s = planner.plan_stream(
                                     goal, img, hist, plan_batch, sheet=sh, hint=hi,
                                     result_schema=result_schema, tenant_context=tenant_context,
+                                    site_atlas=site_atlas_str,
                                 )
                             except TypeError:
-                                it_s = planner.plan_stream(
-                                    goal, img, hist, plan_batch, sheet=sh, hint=hi,
-                                    result_schema=result_schema,
-                                )
+                                try:
+                                    it_s = planner.plan_stream(
+                                        goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                        result_schema=result_schema, tenant_context=tenant_context,
+                                    )
+                                except TypeError:
+                                    it_s = planner.plan_stream(
+                                        goal, img, hist, plan_batch, sheet=sh, hint=hi,
+                                        result_schema=result_schema,
+                                    )
                         for a in it_s:
                             q.put(a)
                     except Exception:  # noqa: BLE001
@@ -1329,23 +1477,23 @@ def _run_task_inner(
             if item is None:
                 stream_q = None
                 freshly_planned = True
-                acts = _call_fast_brain()
-                act = acts[0]
-                pending = list(acts[1:])
+                raw_acts = _call_fast_brain()
+                raw_act = raw_acts[0]
+                pending = list(raw_acts[1:])
             else:
-                act = item
+                raw_act = item
         else:
             freshly_planned = True
-            acts = [_sanitize_action_for_log(a) for a in _call_fast_brain()]
-            act = acts[0]
-            pending = list(acts[1:])
+            raw_acts = _call_fast_brain()
+            raw_act = raw_acts[0]
+            pending = list(raw_acts[1:])
             if store is not None and task_id is not None and hasattr(store, "add_plan"):
                 try:
-                    store.add_plan(task_id, acts)
+                    store.add_plan(task_id, [_sanitize_action_for_log(a) for a in raw_acts])
                 except Exception:  # noqa: BLE001
                     pass
 
-        act = _sanitize_action_for_log(act)
+        act = _sanitize_action_for_log(raw_act)
         focus_hint = ""
         kind = str(act.get("type") or "")
 
@@ -1757,7 +1905,8 @@ def _run_task_inner(
                 want_skills = bool(store is not None and hasattr(store, "upsert_visual_skill") and not reflex_extract_only)
                 if should_compile_pb or want_skills:
                     try:
-                        next_ver = int(existing_pb.get("version", 0)) + 1 if existing_pb else 1
+                        pb_is_own = bool(existing_pb and str(existing_pb.get("tenant_id") or tenant_id) == tenant_id)
+                        next_ver = (int(existing_pb.get("version", 0)) + 1) if pb_is_own else 1
                         pb = compile_playbook_from_run(
                             site or "generic",
                             goal,
@@ -1830,8 +1979,23 @@ def _run_task_inner(
         clicked_xy: tuple[float, float] | None = None
 
         if kind == "call_skill":
-            skill_name = str(act.get("skill") or "").strip()
-            call_args = act.get("args") if isinstance(act.get("args"), dict) else {}
+            skill_name = str(raw_act.get("skill") or "").strip()
+            call_args = raw_act.get("args") if isinstance(raw_act.get("args"), dict) else {}
+            # Prefer named parameter keys over positional `p0`/`p1` so redacted substeps compile clean `{slot}` playbooks
+            ordered_param_items = sorted(
+                pb_params.items(),
+                key=lambda kv: (bool(re.fullmatch(r"p\d+", str(kv[0]))), str(kv[0])),
+            )
+            sensitive_val_to_slot: dict[str, str] = {}
+            for k, v in call_args.items():
+                if str(k).strip().lower() in _SENSITIVE_SKILL_ARG_KEYS and v is not None and str(v) != "":
+                    sv = str(v)
+                    matched_slot = ""
+                    for pk, pv in ordered_param_items:
+                        if str(pv) == sv:
+                            matched_slot = f"{{{pk}}}"
+                            break
+                    sensitive_val_to_slot[sv] = matched_slot
             anchor_b = normalize_box_01(act.get("anchor_box"))
             if anchor_b:
                 last_approx_roi = (anchor_b["left"], anchor_b["top"], anchor_b["right"], anchor_b["bottom"])
@@ -1901,11 +2065,12 @@ def _run_task_inner(
                 prior_replies=sent_replies,
                 shuffle_inputs=True,
             )
+            sk_hist = [_sanitize_substep_for_log(se, sensitive_val_to_slot) for se in sk_hist]
             new_clips = list(sk_meta.get("clipboard_history") or [])
             clipboard_history.extend(new_clips)
             for sub_e in sk_hist:
                 s_txt = (sub_e.get("action") or {}).get("text")
-                if s_txt and len(str(s_txt).strip()) >= 8:
+                if s_txt and s_txt != "<REDACTED>" and len(str(s_txt).strip()) >= 8:
                     all_typed_texts.append(str(s_txt))
                 v_u = (sub_e.get("outcome") or {}).get("verify_url")
                 if v_u:
@@ -1913,16 +2078,18 @@ def _run_task_inner(
             if result_out is not None:
                 result_out["reflex_steps"] = int(result_out.get("reflex_steps", 0)) + len(sk_hist)
             if store is not None and hasattr(store, "record_visual_skill_run") and sk_st in ("done", "handoff"):
-                try:
-                    store.record_visual_skill_run(
-                        site or "generic",
-                        skill_name,
-                        hit=(sk_st == "done"),
-                        variant_index=sk_meta.get("variant_index"),
-                        tenant_id=tenant_id,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                sk_owner_tid = str(sk_rec.get("tenant_id") or tenant_id)
+                if sk_st == "done" or sk_owner_tid == tenant_id:
+                    try:
+                        store.record_visual_skill_run(
+                            site or "generic",
+                            skill_name,
+                            hit=(sk_st == "done"),
+                            variant_index=sk_meta.get("variant_index"),
+                            tenant_id=sk_owner_tid,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
 
             if sk_st == "stopped":
                 return history, "blocked"
@@ -2056,7 +2223,11 @@ def _run_task_inner(
                 if target:
                     wm_t = (desk.window_titles() or [""])[0] if hasattr(desk, "window_titles") else ""
                     ckey = local_box_cache_key(pil_img, str(target), approx_b, window_title=wm_t)
-                    force_reground = (no_change_streak > 0) or (repeat_streak > 0)
+                    prior_hotspot = 0
+                    if approx_b and not is_hover and not is_txt_click:
+                        acx, acy = _center(approx_b, desk.width, desk.height)
+                        prior_hotspot = count_spatial_hotspot_clicks(recent_spatial_clicks, step, (acx, acy))
+                    force_reground = (no_change_streak > 0) or (repeat_streak > 0) or (prior_hotspot >= 2)
                     cached = None if force_reground else _box_cache_get(store, ckey)
                     if cached and cached.get("box"):
                         g_info = {
@@ -2086,6 +2257,7 @@ def _run_task_inner(
                     g_info = {"box": approx_b, "confidence": 0.85, "source": "planner_approx_box"}
 
                 box_01 = g_info.get("box") or {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
+                sample_b01 = tighten_text_input_box(box_01) if (is_txt_click and not is_hover) else box_01
                 if is_hover:
                     if hasattr(desk, "hover_box"):
                         px, py = desk.hover_box(box_01)
@@ -2096,20 +2268,20 @@ def _run_task_inner(
                         else:
                             desk.move_to(px, py)
                 elif n_clicks == 2 and btn_num == 1 and hasattr(desk, "double_click_box"):
-                    px, py = desk.double_click_box(box_01)
+                    px, py = desk.double_click_box(sample_b01)
                 elif btn_num == 3 and n_clicks == 1 and hasattr(desk, "right_click_box"):
-                    px, py = desk.right_click_box(box_01)
+                    px, py = desk.right_click_box(sample_b01)
                 elif hasattr(desk, "click_box"):
                     if btn_num != 1 or n_clicks != 1:
                         try:
-                            px, py = desk.click_box(box_01, button=btn_num, clicks=n_clicks)
+                            px, py = desk.click_box(sample_b01, button=btn_num, clicks=n_clicks)
                         except TypeError:
-                            px, py = sample_box_point(box_01, desk.width, desk.height)
+                            px, py = sample_box_point(sample_b01, desk.width, desk.height)
                             desk.click(px, py, button=btn_num, clicks=n_clicks)
                     else:
-                        px, py = desk.click_box(box_01)
+                        px, py = desk.click_box(sample_b01)
                 else:
-                    px, py = sample_box_point(box_01, desk.width, desk.height)
+                    px, py = sample_box_point(sample_b01, desk.width, desk.height)
                     if btn_num != 1 or n_clicks != 1:
                         desk.click(px, py, button=btn_num, clicks=n_clicks)
                     else:
@@ -2524,10 +2696,18 @@ def _run_task_inner(
                 observed_window_titles.append(after_win_title)
             win_transition = after_win_title[:48]
             changed = True
+            recent_spatial_clicks.clear()
         newly_quarantined = scan_download_firewall_fn()
 
+        hotspot_hits = 0
+        if clicked_xy is not None and kind in ("click", "double_click", "right_click") and not _is_text_input_click(act):
+            recent_spatial_clicks.append((step, clicked_xy[0], clicked_xy[1]))
+            if len(recent_spatial_clicks) > 24:
+                recent_spatial_clicks = recent_spatial_clicks[-24:]
+            hotspot_hits = count_spatial_hotspot_clicks(recent_spatial_clicks, step, clicked_xy)
+
         no_change_streak = 0 if changed else (no_change_streak + 1)
-        if clicked_xy is not None and not changed:
+        if clicked_xy is not None and (not changed or hotspot_hits >= 3):
             last_click_xy = clicked_xy
         elif kind == "type" and not changed and last_input_click_xy is not None:
             last_click_xy = last_input_click_xy
@@ -2540,6 +2720,17 @@ def _run_task_inner(
                 focus_hint = (
                     "Previous clicks produced no screen change. If a promo/ad/cookie modal or confirmation popup "
                     "is visible or intercepting clicks, dismiss or interact with the overlay first (click X/Close/View Cart or press Esc)."
+                )
+        elif hotspot_hits >= 3:
+            pending.clear()
+            _drain_stream()
+            if not focus_hint:
+                hx, hy = int(round(clicked_xy[0])), int(round(clicked_xy[1]))  # type: ignore[index]
+                focus_hint = (
+                    f"SPATIAL LOOP DETECTED: You clicked near ({hx},{hy}) {hotspot_hits} times within the last 6 steps "
+                    "without advancing (card hover or sticky ad banners can fake pixel changes). If a sticky bottom/floating "
+                    "promo banner (e.g. 'BIG SALE') overlaps the target, scroll by dy=280 FIRST to move the target clear of the banner; "
+                    "or if the item was already added, open Cart directly."
                 )
         elif repeat_streak >= 2 and not focus_hint:
             focus_hint = (
@@ -2649,8 +2840,11 @@ def _run_task_inner(
                         result_out["playbook_reentry"] = True
                     if not result_schema:
                         _persist_task_interaction_if_needed()
+                        pb_is_own_re = bool(
+                            existing_pb and str(existing_pb.get("tenant_id") or tenant_id) == tenant_id
+                        )
                         pb_degraded_re = bool(
-                            existing_pb
+                            pb_is_own_re
                             and int(existing_pb.get("runs", 0)) >= 3
                             and (int(existing_pb.get("fallbacks", 0)) / max(1, int(existing_pb.get("runs", 0)))) >= 0.60
                         )
@@ -2661,7 +2855,7 @@ def _run_task_inner(
                             and hasattr(store, "save_playbook")
                         ):
                             try:
-                                next_ver = int(existing_pb.get("version", 0)) + 1
+                                next_ver = (int(existing_pb.get("version", 0)) + 1) if pb_is_own_re else 1
                                 pb_healed = compile_playbook_from_run(
                                     site or "generic",
                                     goal,

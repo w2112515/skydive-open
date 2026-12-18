@@ -12,11 +12,126 @@ Security & UX invariants:
 from __future__ import annotations
 
 import hashlib
+import math
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+MAX_TELEMETRY_PER_RESCUE_SESSION = 32
+
+
+def extract_pointer_kinematics(points: list[dict[str, Any]] | None) -> dict[str, float]:
+    """Compute zero-PII physical kinematics (distance, duration, speed, signed chord curvature) from trace points."""
+    if not isinstance(points, list) or len(points) < 2:
+        return {
+            "distance_px": 0.0,
+            "duration_ms": 0.0,
+            "mean_speed_px_s": 0.0,
+            "peak_speed_px_s": 0.0,
+            "arc_deviation": 0.0,
+            "point_count": float(len(points) if isinstance(points, list) else 1),
+        }
+
+    clean_pts: list[tuple[float, float, float]] = []
+    for raw in points[:600]:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            px = float(raw.get("x", 0.0))
+            py = float(raw.get("y", 0.0))
+            dt = float(raw.get("dt_ms", 10.0))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(dt)):
+            continue
+        clean_pts.append((px, py, max(1.0, min(2000.0, dt))))
+
+    if len(clean_pts) < 2:
+        return {
+            "distance_px": 0.0,
+            "duration_ms": 0.0,
+            "mean_speed_px_s": 0.0,
+            "peak_speed_px_s": 0.0,
+            "arc_deviation": 0.0,
+            "point_count": float(max(1, len(clean_pts))),
+        }
+
+    dist = 0.0
+    dur_ms = 0.0
+    peak_v = 0.0
+    for idx in range(1, len(clean_pts)):
+        x0, y0, _ = clean_pts[idx - 1]
+        x1, y1, dt_ms = clean_pts[idx]
+        seg_d = math.hypot(x1 - x0, y1 - y0)
+        dist += seg_d
+        dur_ms += dt_ms
+        seg_v = seg_d / max(0.002, dt_ms / 1000.0)
+        if seg_v > peak_v:
+            peak_v = seg_v
+
+    mean_v = dist / max(0.005, dur_ms / 1000.0)
+    sx, sy, _ = clean_pts[0]
+    ex, ey, _ = clean_pts[-1]
+    chord_dx = ex - sx
+    chord_dy = ey - sy
+    chord_len = math.hypot(chord_dx, chord_dy)
+    signed_arc = 0.0
+    if chord_len >= 24.0:
+        nx, ny = -chord_dy / chord_len, chord_dx / chord_len
+        max_abs_dev = 0.0
+        for px, py, _ in clean_pts[1:-1]:
+            lat = (px - sx) * nx + (py - sy) * ny
+            if abs(lat) > max_abs_dev:
+                max_abs_dev = abs(lat)
+                signed_arc = lat / chord_len
+    signed_arc = max(-0.65, min(0.65, signed_arc))
+    return {
+        "distance_px": round(dist, 2),
+        "duration_ms": round(dur_ms, 2),
+        "mean_speed_px_s": round(mean_v, 2),
+        "peak_speed_px_s": round(peak_v, 2),
+        "arc_deviation": round(signed_arc, 4),
+        "point_count": float(len(clean_pts)),
+    }
+
+
+def calibrate_biometric_persona(
+    base_persona: dict[str, float],
+    telemetry_summary: dict[str, Any] | None,
+) -> dict[str, float]:
+    """Idempotently blend 70% deterministic per-account persona with 30% human rescue motor prior.
+
+    Preserves unique per-account behavioral diversity (preventing fleet fingerprint collapse even when a
+    `Desktop` instance is reused across multiple tasks) while anchoring curvature, click dwell, pointer
+    velocity, and hardware DPR to observed human operators.
+    """
+    out = dict(base_persona or {})
+    if not isinstance(telemetry_summary, dict) or int(telemetry_summary.get("sample_count", 0)) < 3:
+        return out
+    base_arc = float(out.setdefault("_base_arc_bias", float(out.get("arc_bias", 0.0))))
+    base_dwell = float(out.setdefault("_base_click_dwell_s", float(out.get("click_dwell_s", 0.082))))
+    ikd_seed = float(out.get("ikd_mean_s", 0.068))
+    default_speed = 650.0 + max(0.0, (0.105 - ikd_seed)) * 8500.0
+    base_speed = float(out.setdefault("_base_pointer_speed_px_s", float(out.get("pointer_speed_px_s", default_speed))))
+
+    med_arc = telemetry_summary.get("median_arc_bias")
+    if med_arc is not None:
+        clamped_arc = max(-0.35, min(0.35, float(med_arc)))
+        out["arc_bias"] = round(0.70 * base_arc + 0.30 * clamped_arc, 4)
+    med_dwell = telemetry_summary.get("median_dwell_s")
+    if med_dwell is not None:
+        clamped_dwell = max(0.045, min(0.180, float(med_dwell)))
+        out["click_dwell_s"] = round(0.70 * base_dwell + 0.30 * clamped_dwell, 4)
+    med_speed = telemetry_summary.get("median_speed_px_s")
+    if med_speed is not None:
+        clamped_speed = max(180.0, min(2600.0, float(med_speed)))
+        out["pointer_speed_px_s"] = round(0.70 * base_speed + 0.30 * clamped_speed, 1)
+    med_dpr = telemetry_summary.get("median_dpr")
+    if med_dpr is not None:
+        out["observed_dpr"] = round(max(1.0, min(4.0, float(med_dpr))), 3)
+    return out
 
 _FORBIDDEN_KEY_COMBOS = frozenset({
     "f12", "f11", "f5", "f1", "f3", "f6", "f7", "f10",
@@ -70,6 +185,8 @@ class RescueSession:
     resolution_event: threading.Event = field(default_factory=threading.Event)
     outcome: str = "pending"  # "pending" | "resumed" | "cancelled" | "timeout"
     blocked_keys_count: int = 0
+    telemetry_samples_recorded: int = 0
+    site: str = ""
     created_at: float = field(default_factory=time.time)
 
     @property
@@ -132,6 +249,7 @@ class RescueCoordinator:
         lease: Any,
         slot_manager: Any,
         ttl_seconds: float | None = None,
+        site: str = "",
     ) -> dict[str, Any]:
         """Freeze `lease` to release active slot, issue single-use `tk_...` rescue link, and persist metadata."""
         ttl = float(ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds)
@@ -155,6 +273,7 @@ class RescueCoordinator:
             expires_at=expires_at,
             lease=lease,
             slot_manager=slot_manager,
+            site=str(site or "")[:64],
         )
         with self._lock:
             self._by_hash[th] = sess
@@ -249,25 +368,67 @@ class RescueCoordinator:
         if desk is None:
             raise RuntimeError("Desktop slot unavailable")
 
+        def _record_pointer_telemetry(gesture_kind: str, pts: list[dict[str, Any]] | None) -> None:
+            if (
+                self.store is None
+                or not hasattr(self.store, "record_rescue_motor_sample")
+                or sess.telemetry_samples_recorded >= MAX_TELEMETRY_PER_RESCUE_SESSION
+            ):
+                return
+            try:
+                kin = extract_pointer_kinematics(pts)
+                raw_dpr = float(payload.get("dpr", 1.0) or 1.0)
+                dpr_val = raw_dpr if math.isfinite(raw_dpr) else 1.0
+                raw_dwell = float(payload.get("dwell_ms", 0.0) or 0.0)
+                dwell_val = raw_dwell if math.isfinite(raw_dwell) else 0.0
+                p_type = str(payload.get("pointer_type") or "mouse")[:16]
+                w = int(getattr(sess.lease, "width", getattr(desk, "width", 1366)) or 1366)
+                h = int(getattr(sess.lease, "height", getattr(desk, "height", 768)) or 768)
+                self.store.record_rescue_motor_sample(
+                    tenant_id=sess.tenant_id,
+                    session_tag=sess.token_hash[:12],
+                    site=sess.site,
+                    gesture_kind=gesture_kind,
+                    pointer_type=p_type,
+                    dpr=dpr_val,
+                    viewport_bucket=f"{w}x{h}",
+                    distance_px=kin["distance_px"],
+                    duration_ms=kin["duration_ms"],
+                    mean_speed_px_s=kin["mean_speed_px_s"],
+                    peak_speed_px_s=kin["peak_speed_px_s"],
+                    arc_deviation=kin["arc_deviation"],
+                    dwell_ms=dwell_val,
+                    point_count=int(kin["point_count"]),
+                )
+                sess.telemetry_samples_recorded += 1
+            except Exception:  # noqa: BLE001
+                pass
+
         kind = str(payload.get("kind") or "")
         if kind == "click":
             desk.click(float(payload["x"]), float(payload["y"]), button=int(payload.get("button", 1)))
+            approach = payload.get("approach") if isinstance(payload.get("approach"), list) else None
+            _record_pointer_telemetry("click", approach)
             return {"ok": True}
         if kind == "trace":
             trace = payload.get("points")
             if not isinstance(trace, list):
                 raise ValueError("trace requires points list")
             desk.replay_pointer_trace(trace, button=int(payload.get("button", 1)))
+            _record_pointer_telemetry("drag_trace", trace)
             return {"ok": True, "replayed": len(trace)}
         if kind == "scroll":
+            # Do NOT burn per-session telemetry quota on high-frequency trackpad/wheel scroll ticks!
             desk.scroll(float(payload.get("dy", 240)), x=payload.get("x"), y=payload.get("y"))
             return {"ok": True}
         if kind == "text":
+            # PRIVACY INVARIANT: NEVER persist typed rescue text/passwords/SMS codes into telemetry!
             txt = str(payload.get("text") or "")[:240]
             if txt:
                 desk.type_text(txt)
             return {"ok": True}
         if kind == "key":
+            # PRIVACY INVARIANT: NEVER persist rescue keystrokes into motor telemetry!
             key = str(payload.get("key") or "")
             if is_forbidden_rescue_key(key):
                 sess.blocked_keys_count += 1

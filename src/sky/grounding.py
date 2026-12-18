@@ -80,6 +80,34 @@ def normalize_box_01(box: dict | list | tuple | None) -> dict[str, float] | None
     return {"left": round(l, 4), "top": round(t, 4), "right": round(r, 4), "bottom": round(b, 4)}
 
 
+def tighten_text_input_box(box_01: dict[str, float] | list[float] | tuple[float, ...]) -> dict[str, float]:
+    """Focus click-sampling band inside the vertical core & left-center caret area of a text `<input>`.
+
+    Eliminates slim-input vertical border misses (where Gaussian `0.36 * ry` escapes a 34px-tall input)
+    and avoids right-end show-password / clear-X icons while keeping natural non-identical click spread
+    and leaving `grounded['box']` untouched for dual-corner playbook extraction.
+    """
+    norm = normalize_box_01(box_01)
+    if norm is None:
+        return {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
+    l = float(norm["left"])
+    t = float(norm["top"])
+    r = float(norm["right"])
+    b = float(norm["bottom"])
+    bw = max(0.004, r - l)
+    bh = max(0.004, b - t)
+    cy = (t + b) * 0.5
+    half_v = max(0.002, bh * 0.20)
+    if bw >= 0.08:
+        nl = l + bw * 0.16
+        nr = l + bw * 0.68
+    else:
+        cx = (l + r) * 0.5
+        nl = cx - bw * 0.25
+        nr = cx + bw * 0.25
+    return normalize_box_01({"left": nl, "top": cy - half_v, "right": nr, "bottom": cy + half_v}) or norm
+
+
 def render_crop_zoom_grid(
     img: Image.Image,
     approx_box_01: dict[str, float],

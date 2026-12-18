@@ -1,0 +1,595 @@
+"""Verification suite for SaaS `__public__` reflex pool, zero-PII rescue motor telemetry, spatial ad-loop break, and adaptive off/low effort."""
+from __future__ import annotations
+
+import io
+import sys
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from sky.desktop import derive_biometric_persona
+from sky.grounding import tighten_text_input_box
+from sky.orchestrator import count_spatial_hotspot_clicks, run_task
+from sky.planner_deepseek import DeepSeekPlanner
+from sky.rescue import (
+    MAX_TELEMETRY_PER_RESCUE_SESSION,
+    RescueCoordinator,
+    calibrate_biometric_persona,
+    extract_pointer_kinematics,
+)
+from sky.skills import (
+    PUBLIC_REFLEX_TENANT,
+    mine_micro_skills_from_compiled_steps,
+    sanitize_steps_for_public_pool,
+)
+from sky.tasks import TaskStore
+from sky.ui import render_rescue_html
+
+
+def _png_bytes(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# 1. Narrow-Input Sampling Tightening & Spatial Sticky-Ad Hotspot Loop Break
+# ---------------------------------------------------------------------------
+
+def test_tighten_text_input_box_and_spatial_hotspot_loop_detection():
+    # Wide 320x36 input box [0.10, 0.36, 0.34, 0.41]
+    raw_box = {"left": 0.10, "top": 0.36, "right": 0.34, "bottom": 0.41}
+    tight = tighten_text_input_box(raw_box)
+    # Vertically clamped tightly around center (0.385 +- 0.01) so 36% Gaussian jitter never escapes 34px input border
+    assert abs(((tight["top"] + tight["bottom"]) * 0.5) - 0.385) < 0.002
+    assert (tight["bottom"] - tight["top"]) <= (raw_box["bottom"] - raw_box["top"]) * 0.45
+    # Horizontally shifted away from right-end eye/clear icons (< 0.34) and left border (> 0.10)
+    assert tight["left"] > raw_box["left"] + 0.02
+    assert tight["right"] < raw_box["right"] - 0.05
+
+    # Spatial hotspot loop detector catches interleaved reworded clicks (`Add to cart` / `Close X` / `Add to cart`)
+    recent = [(1, 310.0, 520.0), (2, 1180.0, 700.0), (3, 322.0, 514.0), (4, 305.0, 526.0)]
+    assert count_spatial_hotspot_clicks(recent, 4, (312.0, 518.0)) == 3
+
+    class _HoverAnimDesk:
+        width, height = 1366, 768
+        xd = None
+
+        def __init__(self):
+            self._pil = Image.new("RGB", (1366, 768), (248, 248, 250))
+            self._seq = 1
+            self.scrolled: list[float] = []
+
+        def get_pil_image(self):
+            return self._pil.copy()
+
+        def get_frame(self, **kw):
+            del kw
+            return _png_bytes(self._pil)
+
+        def capture_change_seq(self):
+            return self._seq
+
+        def click_box(self, box, button=1, clicks=1):
+            del button, clicks
+            self._seq += 1  # Hover card animation fakes `changed=True`!
+            return (box["left"] + box["right"]) * 0.5 * self.width, (box["top"] + box["bottom"]) * 0.5 * self.height
+
+        def scroll(self, dy=0.0, **kw):
+            del kw
+            self.scrolled.append(float(dy))
+            self._seq += 1
+
+        def wait_for_change(self, timeout=1.0, since=None, fast_focus=False, fmt="jpeg"):
+            del timeout, fast_focus, fmt
+            return self.get_frame(), (since is None or self._seq != since), 0.05
+
+        def read_clipboard(self):
+            return ""
+
+        def window_titles(self):
+            return ["Automation Exercise - All Products"]
+
+    seen_hints: list[str] = []
+
+    class _RewordingOverlayPlanner:
+        def __init__(self):
+            self.calls = 0
+
+        def plan_batch(self, goal, frame, history, n=3, **kw):
+            del goal, frame, history, n
+            self.calls += 1
+            h = str(kw.get("hint") or "")
+            seen_hints.append(h)
+            if "SPATIAL LOOP DETECTED" in h:
+                return [{"type": "scroll", "dy": 280}, {"type": "done", "result": {"ok": True}}]
+            # Reworded targets + interleaved close click (mirrors VSCR run3 steps 37..40!)
+            variants = [
+                {"type": "click", "target": "Add to cart button under Blue Top card", "approx_box": [200, 650, 290, 690]},
+                {"type": "click", "target": "Close X on bottom promo banner", "approx_box": [920, 910, 960, 950]},
+                {"type": "click", "target": "Add to cart button under first Blue Top result", "approx_box": [205, 652, 292, 692]},
+                {"type": "click", "target": "Add to cart button under orange Blue Top card", "approx_box": [198, 648, 288, 688]},
+            ]
+            return [variants[min(self.calls - 1, len(variants) - 1)]]
+
+        def locate_in_crop(self, crop_jpeg: bytes, target: str):
+            del crop_jpeg, target
+            return {"gx": 50.0, "gy": 50.0}
+
+    desk = _HoverAnimDesk()
+    _, status = run_task(desk, _RewordingOverlayPlanner(), None, "Add Blue Top", max_steps=10, verify=False, auto_sheet=False)
+    assert status == "done"
+    assert desk.scrolled == [280.0]
+    assert any("SPATIAL LOOP DETECTED" in h for h in seen_hints)
+
+
+# ---------------------------------------------------------------------------
+# 2. SaaS `__public__` Reflex Pool, PII Firewall & Login Micro-Skill Mining
+# ---------------------------------------------------------------------------
+
+def test_public_reflex_pool_pii_firewall_maturity_promotion_and_anti_poisoning(tmp_path: Path):
+    # A. Login micro-skill mining from compiled steps
+    compiled_login = [
+        {"op": "visual_click", "target_template": "Email Address input", "is_text_input": True, "locator": {"prior_box": {"left": 0.1, "top": 0.3, "right": 0.3, "bottom": 0.35}}},
+        {"op": "type", "text_template": "{p0}"},
+        {"op": "visual_click", "target_template": "Password input", "is_text_input": True, "locator": {"prior_box": {"left": 0.1, "top": 0.4, "right": 0.3, "bottom": 0.45}}},
+        {"op": "type", "text_template": "{p1}"},
+        {"op": "visual_click", "target_template": "Login CTA", "is_text_input": False, "locator": {"prior_box": {"left": 0.1, "top": 0.5, "right": 0.2, "bottom": 0.55}}},
+    ]
+    mined = mine_micro_skills_from_compiled_steps("automationexercise.com", compiled_login)
+    assert len(mined) == 1
+    assert mined[0]["skill_name"] == "login_form_submit"
+    assert mined[0]["params"] == ["username", "password"]
+
+    # B. Zero-PII firewall blocks unparameterized literals, emails, tokens, and hardcoded filenames
+    ok_clean, reason_clean, cleaned = sanitize_steps_for_public_pool(mined[0]["steps"])
+    assert ok_clean is True and reason_clean == "clean" and len(cleaned) == 5
+
+    ok_lit, reason_lit, _ = sanitize_steps_for_public_pool([
+        {"op": "type", "text_template": "alice@secret-corp.io"},
+    ])
+    assert ok_lit is False and reason_lit == "unparameterized_literal_type_blocked"
+
+    ok_file, reason_file, _ = sanitize_steps_for_public_pool([
+        {"op": "file_dialog_pick", "filenames": ["brand_secret_launch.mp4"]},
+    ])
+    assert ok_file is False and reason_file == "literal_filename_blocked"
+
+    ok_meta, reason_meta, _ = sanitize_steps_for_public_pool(
+        mined[0]["steps"],
+        extra_texts=["Log in as nate@private-tenant.com on dashboard"],
+    )
+    assert ok_meta is False and reason_meta == "pii_in_metadata"
+
+    # C. Multi-tenant isolation on single run -> auto-promotion after 3+ mature hits -> anti-poisoning
+    store = TaskStore(tmp_path / "saas_reflex.db")
+    try:
+        store.upsert_visual_skill("tenant_a", "automationexercise.com", mined[0], viewport=(1366, 768), mined=True)
+        # Single-run (`runs=1`) MUST NOT leak to `tenant_b` yet!
+        assert store.get_visual_skill("automationexercise.com", "login_form_submit", tenant_id="tenant_b") is None
+
+        # Tenant A accumulates mature hits (`runs >= 3`, high Wilson LB) -> auto-promotes to `__public__`!
+        store.record_visual_skill_run("automationexercise.com", "login_form_submit", hit=True, tenant_id="tenant_a")
+        store.record_visual_skill_run("automationexercise.com", "login_form_submit", hit=True, tenant_id="tenant_a")
+        store.record_visual_skill_run("automationexercise.com", "login_form_submit", hit=True, tenant_id="tenant_a")
+
+        pub_sk = store.get_visual_skill("automationexercise.com", "login_form_submit", tenant_id="tenant_b")
+        assert pub_sk is not None
+        assert pub_sk["tenant_id"] == PUBLIC_REFLEX_TENANT
+        assert pub_sk["is_public_reflex"] is True
+        # Appears automatically in `tenant_b`'s promoted `SiteAtlas` skill list!
+        b_skills = store.list_visual_skills("automationexercise.com", tenant_id="tenant_b", promoted_only=True)
+        assert any(s["skill_name"] == "login_form_submit" and s["is_public_reflex"] is True for s in b_skills)
+
+        # Tenant opt-out check: `tenant_private` opting out of `share_public_reflex` refuses promotion
+        store.set_tenant_sharing_prefs("tenant_private", share_public_reflex=False)
+        store.upsert_visual_skill("tenant_private", "xiaohongshu.com", {**mined[0], "site": "xiaohongshu.com"}, mined=False)
+        res_optout = store.promote_visual_skill_to_public("xiaohongshu.com", "login_form_submit", source_tenant_id="tenant_private", min_runs=1, min_wilson_lb=0.1)
+        assert res_optout["promoted"] is False and res_optout["reason"] == "tenant_opted_out"
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Zero-PII Human Rescue Motor Telemetry & 70:30 Persona Calibration
+# ---------------------------------------------------------------------------
+
+def test_zero_pii_rescue_motor_telemetry_and_biometric_persona_calibration(tmp_path: Path):
+    # Render rescue UI HTML and confirm client captures DPR, dwell_ms, and hover approach
+    html = render_rescue_html("tk_demo_123", {"usable": True, "width": 1366, "height": 768, "remaining_seconds": 300})
+    assert "devicePixelRatio" in html
+    assert "dwell_ms" in html
+    assert "hoverTrail" in html
+
+    # Pure physics extractor verifies curved slider trace kinematics
+    arc_trace = [
+        {"x": 100, "y": 300, "dt_ms": 10, "ev": "down"},
+        {"x": 200, "y": 270, "dt_ms": 40, "ev": "move"},
+        {"x": 300, "y": 265, "dt_ms": 45, "ev": "move"},
+        {"x": 400, "y": 300, "dt_ms": 50, "ev": "up"},
+    ]
+    kin = extract_pointer_kinematics(arc_trace)
+    assert kin["distance_px"] > 300.0
+    assert kin["mean_speed_px_s"] > 1000.0
+    assert abs(kin["arc_deviation"]) > 0.05
+
+    store = TaskStore(tmp_path / "telemetry.db")
+    try:
+        class _DummyDesk:
+            width, height = 1366, 768
+
+            def __init__(self):
+                self.typed: list[str] = []
+                self.keys: list[str] = []
+
+            def click(self, x, y, button=1):
+                del x, y, button
+
+            def replay_pointer_trace(self, pts, button=1):
+                del pts, button
+
+            def scroll(self, dy, x=None, y=None):
+                del dy, x, y
+
+            def type_text(self, t):
+                self.typed.append(t)
+
+            def press(self, k):
+                self.keys.append(k)
+
+            def get_frame(self, **kw):
+                del kw
+                return b"jpeg"
+
+        class _DummyLease:
+            width, height = 1366, 768
+            desk = _DummyDesk()
+
+        coord = RescueCoordinator(store=store)
+        created = coord.create_rescue(
+            task_id=7,
+            tenant_id="ten_human",
+            profile_name="acc_1",
+            reason="slider_captcha",
+            lease=_DummyLease(),
+            slot_manager=None,
+            site="xiaohongshu.com",
+        )
+        tok = created["token"]
+        act = coord.activate_stream(tok)
+        nonce = act["stream_nonce"]
+
+        # Record 3 pointer gestures + sensitive text/key inputs
+        for _ in range(3):
+            coord.send_input(tok, nonce, {
+                "kind": "trace",
+                "points": arc_trace,
+                "dpr": 2.0,
+                "dwell_ms": 118.0,
+                "pointer_type": "mouse",
+            })
+        coord.send_input(tok, nonce, {"kind": "text", "text": "MyTopSecretPassword!9988"})
+        coord.send_input(tok, nonce, {"kind": "key", "key": "Enter"})
+
+        # PRIVACY CHECK: SQLite contains ONLY the 3 pointer physics rows and ZERO trace of password/text/keys!
+        raw_dump = str([dict(r) for r in store.conn.execute("SELECT * FROM rescue_motor_telemetry").fetchall()])
+        assert "MyTopSecretPassword" not in raw_dump
+        assert "acc_1" not in raw_dump
+        assert tok not in raw_dump
+
+        summary = store.summarize_rescue_motor_telemetry(tenant_id="ten_other")
+        assert summary["sample_count"] == 3
+        assert summary["median_dpr"] == 2.0
+        assert abs(summary["median_dwell_s"] - 0.118) < 0.002
+
+        # Anti-DoS per-session cap check (`MAX_TELEMETRY_PER_RESCUE_SESSION = 32`)
+        for _ in range(50):
+            coord.send_input(tok, nonce, {"kind": "click", "x": 200, "y": 200, "dpr": 2.0, "dwell_ms": 95})
+        cnt = store.conn.execute("SELECT COUNT(*) FROM rescue_motor_telemetry").fetchone()[0]
+        assert cnt == MAX_TELEMETRY_PER_RESCUE_SESSION
+
+        # 70:30 Persona Calibration preserves distinctness across accounts while anchoring toward human prior
+        p_acc1 = derive_biometric_persona("account_alpha")
+        p_acc2 = derive_biometric_persona("account_beta")
+        cal1 = calibrate_biometric_persona(p_acc1, summary)
+        cal2 = calibrate_biometric_persona(p_acc2, summary)
+        assert cal1["observed_dpr"] == 2.0
+        assert cal1["arc_bias"] != cal2["arc_bias"], "Calibration must preserve per-account biometric uniqueness"
+        assert cal1["ikd_mean_s"] != cal2["ikd_mean_s"]
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. DeepSeek `off` / `adaptive` Reasoning Effort Routing (Anthropic & OpenAI)
+# ---------------------------------------------------------------------------
+
+def test_deepseek_adaptive_effort_runs_off_on_smooth_steps_and_escalates_to_low_on_stall():
+    frame = _png_bytes(Image.new("RGB", (800, 600), (250, 250, 250)))
+    sent_bodies: list[dict[str, Any]] = []
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "content": [{"type": "text", "text": '{"steps":[{"type":"click","target":"Products","approx_box":[200,40,300,80]}]}'}],
+                "usage": {"input_tokens": 800, "cache_read_input_tokens": 1800, "output_tokens": 28},
+            }
+
+    pl = DeepSeekPlanner(api_key="sk-test", protocol="anthropic", reasoning_effort="adaptive")
+    pl.session.post = lambda url, **kw: (sent_bodies.append(kw["json"]) or _Resp())  # type: ignore[method-assign]
+
+    # Turn 1: smooth routine turn (`hint=""`) -> MUST disable thinking (`effort="off"`)!
+    pl.plan_batch("Buy Blue Top", frame, [], hint="")
+    assert sent_bodies[-1]["thinking"] == {"type": "disabled"}
+    assert pl.usage["off_plan_calls"] == 1
+    assert pl.usage["thinking_plan_calls"] == 0
+
+    # Turn 2: obstacle/recovery hint present -> MUST auto-escalate to `effort="low"`!
+    pl.plan_batch("Buy Blue Top", frame, [], hint="Previous clicks produced no screen change; dismiss overlay.")
+    assert sent_bodies[-1]["thinking"] == {"type": "enabled"}
+    assert sent_bodies[-1]["output_config"] == {"effort": "low"}
+    assert pl.usage["off_plan_calls"] == 1
+    assert pl.usage["thinking_plan_calls"] == 1
+
+    # Turn 3: back to smooth execution (`hint=""`) -> immediately drops back to 0-thinking `effort="off"`!
+    pl.plan_batch("Buy Blue Top", frame, [], hint="")
+    assert sent_bodies[-1]["thinking"] == {"type": "disabled"}
+    assert pl.usage["off_plan_calls"] == 2
+    assert pl.usage["thinking_plan_calls"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Red-Team Audit Remediation Regressions (All 8 Security/Privacy/Edge Probes)
+# ---------------------------------------------------------------------------
+
+def test_redteam_audit_remediations_all_eight_probes(tmp_path: Path):
+    import pytest
+    from sky.playbook import ReflexRunner
+
+    store = TaskStore(tmp_path / "redteam_saas.db")
+    try:
+        # 🔴1: `set_tenant_sharing_prefs` MUST NOT forge predictable `prefs::<tid>` API keys or allow `__public__`!
+        store.set_tenant_sharing_prefs("victim_tenant", share_public_reflex=True)
+        assert store.authenticate_api_key("prefs::victim_tenant") is None
+        with pytest.raises(ValueError):
+            store.set_tenant_sharing_prefs(PUBLIC_REFLEX_TENANT, share_public_reflex=True)
+        with pytest.raises(ValueError):
+            store.create_tenant("evil", tenant_id=PUBLIC_REFLEX_TENANT)
+
+        # 🔴2: `file_dialog_pick` keeps `"filenames"` intact for `ReflexRunner.run`, blocks `media_slot` leaks,
+        # blocks `run_code`, formatted phone numbers, bare domains, `@handles`, and clears `await_otp.sender_hint`!
+        ok_pick, _, pick_steps = sanitize_steps_for_public_pool([
+            {"op": "file_dialog_pick", "filenames": ["{video_file}"]},
+            {"op": "await_otp", "sender_hint": "sso.internal-acme.io", "auto_type": True},
+        ])
+        assert ok_pick is True
+        assert pick_steps[0]["filenames"] == ["{video_file}"]
+        assert "filenames_template" not in pick_steps[0]
+        assert pick_steps[1]["sender_hint"] == ""
+
+        assert sanitize_steps_for_public_pool([{"op": "file_dialog_pick", "media_slot": "secret.mp4"}])[0] is False
+        assert sanitize_steps_for_public_pool([{"op": "run_code", "code": "desk.click(1,1)"}])[0] is False
+        assert sanitize_steps_for_public_pool(
+            pick_steps, extra_texts=["Call +1 (415) 555-0199 or ping @private_founder"]
+        )[0] is False
+
+        # 🔴3a: Non-canonical custom skill names CANNOT auto-promote or poison `SITE ATLAS`;
+        # 3-run newcomer CANNOT clobber a 20-hit `__public__` playbook!
+        custom_sk = {
+            "site": "reddit.com",
+            "skill_name": "aa_01_poison_atlas",
+            "params": [],
+            "postcondition_kind": "screen_changed",
+            "steps": [{"op": "press", "key": "Escape"}],
+        }
+        store.upsert_visual_skill("tenant_evil", "reddit.com", custom_sk, mined=False)
+        for _ in range(4):
+            store.record_visual_skill_run("reddit.com", "aa_01_poison_atlas", hit=True, tenant_id="tenant_evil")
+        assert store.get_visual_skill("reddit.com", "aa_01_poison_atlas", tenant_id="tenant_good") is None
+
+        pub_pb = {
+            "playbook_id": "pb_clean",
+            "site": "reddit.com",
+            "intent_sig": "open search for {p0}",
+            "viewport_bucket": "1366x768",
+            "semantic_sop": "Search clean",
+            "version": 1,
+            "steps": [{"op": "type", "text_template": "{p0}"}],
+        }
+        store.save_playbook(pub_pb, tenant_id=PUBLIC_REFLEX_TENANT)
+        for _ in range(15):
+            store.record_playbook_run(store.list_playbooks(tenant_id=PUBLIC_REFLEX_TENANT)[0]["playbook_id"], hit=True, tenant_id=PUBLIC_REFLEX_TENANT)
+
+        store.save_playbook({**pub_pb, "semantic_sop": "Clobber attempt"}, tenant_id="tenant_new")
+        for _ in range(3):
+            store.record_playbook_run(store.list_playbooks(tenant_id="tenant_new")[0]["playbook_id"], hit=True, tenant_id="tenant_new")
+        clobber_res = store.promote_playbook_to_public("reddit.com", "open search for {p0}", source_tenant_id="tenant_new")
+        assert clobber_res["promoted"] is False and clobber_res["reason"] == "existing_public_higher_confidence"
+
+        # 🔴3b: `login_form_submit` marks inputs `non_commutative=True`, separates vault skill names,
+        # and `call_skill` redacts plaintext `password` from SQLite `plans` & `steps`!
+        vault_login = [
+            {"op": "visual_click", "target_template": "Email input", "is_text_input": True, "locator": {"prior_box": {"left": 0.1, "top": 0.3, "right": 0.3, "bottom": 0.35}}},
+            {"op": "type_secret", "field": "username"},
+            {"op": "visual_click", "target_template": "Password input", "is_text_input": True, "locator": {"prior_box": {"left": 0.1, "top": 0.4, "right": 0.3, "bottom": 0.45}}},
+            {"op": "type_secret", "field": "password"},
+            {"op": "press", "key": "Enter"},
+        ]
+        mined_v = mine_micro_skills_from_compiled_steps("portal.test", vault_login)
+        assert mined_v[0]["skill_name"] == "login_form_vault" and mined_v[0]["params"] == []
+        assert mined_v[0]["steps"][0]["non_commutative"] is True
+        assert mined_v[0]["steps"][2]["non_commutative"] is True
+
+        # Execute `call_skill` with a password arg and verify SQLite `plans` & `steps` contain ZERO plaintext password
+        param_sk = {
+            "site": "portal.test",
+            "skill_name": "login_form_pass_vault",
+            "params": ["password"],
+            "postcondition_kind": "screen_changed",
+            "steps": [{"op": "type", "text_template": "{password}"}],
+        }
+        store.upsert_visual_skill("ten_sec", "portal.test", param_sk, mined=False)
+        tid_sec = store.enqueue("Sign in", "p1", site="portal.test", tenant_id="ten_sec")
+
+        class _SkillDesk:
+            width, height = 1366, 768
+            xd = None
+
+            def __init__(self):
+                self._pil = Image.new("RGB", (1366, 768), (245, 245, 245))
+                self._seq = 1
+                self.typed: list[str] = []
+
+            def get_pil_image(self):
+                return self._pil.copy()
+
+            def get_frame(self, **kw):
+                del kw
+                return _png_bytes(self._pil)
+
+            def capture_change_seq(self):
+                return self._seq
+
+            def type_text(self, txt, allow_typo=True):
+                del allow_typo
+                self.typed.append(txt)
+                ImageDraw.Draw(self._pil).rectangle((100, 100, 260, 130), fill=(20, 20, 20))
+                self._seq += 1
+
+            def wait_for_change(self, timeout=1.0, since=None, fast_focus=False, fmt="jpeg"):
+                del timeout, fast_focus, fmt
+                return self.get_frame(), (since is None or self._seq != since), 0.05
+
+            def read_clipboard(self):
+                return ""
+
+            def window_titles(self):
+                return ["Portal"]
+
+        class _SkillCallPlanner:
+            def __init__(self):
+                self.n = 0
+
+            def plan_batch(self, goal, frame, history, n=3, **kw):
+                del goal, frame, history, n, kw
+                self.n += 1
+                if self.n == 1:
+                    return [{"type": "call_skill", "skill": "login_form_pass_vault", "args": {"password": "UltraSecretPass!42"}}]
+                return [{"type": "done", "result": {"ok": True}}]
+
+        sdesk = _SkillDesk()
+        hist_s, st_s = run_task(
+            sdesk, _SkillCallPlanner(), None, "Sign in",
+            store=store, task_id=tid_sec, tenant_id="ten_sec", site="portal.test", verify=False, auto_sheet=False,
+        )
+        assert st_s == "done"
+        assert sdesk.typed == ["UltraSecretPass!42"]
+        plans_dump = str([dict(r) for r in store.conn.execute("SELECT * FROM plans WHERE task_id=?", (tid_sec,)).fetchall()])
+        steps_dump = str([dict(r) for r in store.conn.execute("SELECT * FROM steps WHERE task_id=?", (tid_sec,)).fetchall()])
+        assert "UltraSecretPass!42" not in plans_dump
+        assert "UltraSecretPass!42" not in steps_dump
+        assert "UltraSecretPass!42" not in str(hist_s)
+        assert "<REDACTED>" in plans_dump
+        # Unparameterized redacted password MUST NOT compile `"<REDACTED>"` into a broken playbook!
+        assert store.find_compatible_playbook("portal.test", "sign in", tenant_id="ten_sec", include_public=False) is None
+
+        # Conversely, when password comes from a quoted goal parameter (`'ParameterizedPass!99'`),
+        # compiled playbook preserves `"{p0}"` (never literal `"<REDACTED>"`) while logs remain redacted!
+        tid_sec2 = store.enqueue("Sign in with 'ParameterizedPass!99'", "p2", site="portal.test", tenant_id="ten_sec")
+
+        class _ParamSkillPlanner:
+            def __init__(self):
+                self.n = 0
+
+            def plan_batch(self, goal, frame, history, n=3, **kw):
+                del goal, frame, history, n, kw
+                self.n += 1
+                if self.n == 1:
+                    return [{"type": "call_skill", "skill": "login_form_pass_vault", "args": {"password": "ParameterizedPass!99"}}]
+                return [{"type": "done", "result": {"ok": True}}]
+
+        sdesk2 = _SkillDesk()
+        _, st_s2 = run_task(
+            sdesk2, _ParamSkillPlanner(), None, "Sign in with 'ParameterizedPass!99'",
+            store=store, task_id=tid_sec2, tenant_id="ten_sec", site="portal.test",
+            enable_playbooks=True, verify=False, auto_sheet=False,
+        )
+        assert st_s2 == "done"
+        pb_sec2 = store.find_compatible_playbook("portal.test", "sign in with {p0}", tenant_id="ten_sec", include_public=False)
+        assert pb_sec2 is not None
+        assert pb_sec2["steps"][0]["text_template"] == "{p0}"
+        steps_dump2 = str([dict(r) for r in store.conn.execute("SELECT * FROM steps WHERE task_id=?", (tid_sec2,)).fetchall()])
+        assert "ParameterizedPass!99" not in steps_dump2
+
+        # Round-2 🟠1: `target_box` on `scroll` and `await_ready` survives `sanitize_steps_for_public_pool`!
+        ok_tb, _, tb_steps = sanitize_steps_for_public_pool([
+            {"op": "scroll", "dy": 300, "target_box": {"left": 0.2, "top": 0.2, "right": 0.8, "bottom": 0.8}},
+            {"op": "await_ready", "target_template": "Publish CTA", "target_box": {"left": 0.7, "top": 0.8, "right": 0.9, "bottom": 0.9}},
+        ])
+        assert ok_tb is True
+        assert "target_box" in tb_steps[0] and "target_box" in tb_steps[1]
+
+        # 🔴4: `VSCR_ADAPT` drops back to `effort="off"` on smooth turns after an un-reentered playbook handoff!
+        broken_pb = {
+            "playbook_id": "pb_miss",
+            "site": "shop.example",
+            "intent_sig": "checkout item",
+            "viewport_bucket": "1366x768",
+            "semantic_sop": "Recover and continue",
+            "version": 1,
+            "steps": [{
+                "step_id": 1,
+                "op": "visual_click",
+                "target_template": "Nonexistent missing button",
+                "is_text_input": False,
+                "locator": {"prior_box": {"left": 0.8, "top": 0.8, "right": 0.9, "bottom": 0.9}, "search_roi": {"left": 0.75, "top": 0.75, "right": 0.95, "bottom": 0.95}},
+            }],
+        }
+        store.save_playbook(broken_pb, tenant_id="ten_vscr")
+        seen_efforts: list[str | None] = []
+
+        class _EffortSpyPlanner:
+            reasoning_effort = "adaptive"
+
+            def __init__(self):
+                self.n = 0
+
+            def plan_batch(self, goal, frame, history, n=3, **kw):
+                del goal, frame, history, n
+                self.n += 1
+                seen_efforts.append(kw.get("effort"))
+                if self.n <= 2:
+                    return [{"type": "press", "key": "Tab"}]
+                return [{"type": "done", "result": {"ok": True}}]
+
+        class _TabDesk(_SkillDesk):
+            def press(self, key):
+                del key
+                self._seq += 1
+
+        _, st_va = run_task(
+            _TabDesk(), _EffortSpyPlanner(), None, "Checkout item",
+            store=store, tenant_id="ten_vscr", site="shop.example",
+            enable_playbooks=True, verify=False, auto_sheet=False,
+        )
+        assert st_va == "done"
+        # Turn 1 after handoff escalates to `"low"`, then Turn 2+ immediately drops back to `"off"`!
+        assert seen_efforts[0] == "low"
+        assert seen_efforts[1] == "off"
+
+        # 🟠2: `calibrate_biometric_persona` is 100% idempotent across repeated desktop reuse!
+        base_p = derive_biometric_persona("reused_slot_1")
+        tel_s = {"sample_count": 5, "median_dpr": 2.0, "median_arc_bias": 0.25, "median_dwell_s": 0.12, "median_speed_px_s": 1400.0}
+        once_p = calibrate_biometric_persona(base_p, tel_s)
+        twice_p = calibrate_biometric_persona(once_p, tel_s)
+        assert once_p == twice_p
+    finally:
+        store.close()
+

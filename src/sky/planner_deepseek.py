@@ -378,6 +378,8 @@ class DeepSeekPlanner:
             "cache_read_input_tokens": 0,
             "calls": 0,
             "plan_calls": 0,
+            "off_plan_calls": 0,
+            "thinking_plan_calls": 0,
             "helper_calls": 0,
             "plan_input_tokens": 0,
             "plan_cache_read_tokens": 0,
@@ -524,7 +526,14 @@ class DeepSeekPlanner:
         content_a.append(self._image_block_anthropic(frame))
         return [{"role": "user", "content": content_a}]
 
-    def _record_usage_anthropic(self, u: dict | None, *, add_call: bool = True, call_kind: str = "plan") -> None:
+    def _record_usage_anthropic(
+        self,
+        u: dict | None,
+        *,
+        add_call: bool = True,
+        call_kind: str = "plan",
+        thinking_on: bool | None = None,
+    ) -> None:
         """Record Anthropic Messages usage (`u['input_tokens']` is uncached-only; sum total input tokens)."""
         u = u or {}
         uncached = int(u.get("input_tokens", 0) or 0)
@@ -544,8 +553,19 @@ class DeepSeekPlanner:
                 self.usage["helper_calls"] = int(self.usage.get("helper_calls", 0)) + 1
             else:
                 self.usage["plan_calls"] = int(self.usage.get("plan_calls", 0)) + 1
+                if thinking_on is True:
+                    self.usage["thinking_plan_calls"] = int(self.usage.get("thinking_plan_calls", 0)) + 1
+                elif thinking_on is False:
+                    self.usage["off_plan_calls"] = int(self.usage.get("off_plan_calls", 0)) + 1
 
-    def _record_usage_openai(self, u: dict | None, *, add_call: bool = True, call_kind: str = "plan") -> None:
+    def _record_usage_openai(
+        self,
+        u: dict | None,
+        *,
+        add_call: bool = True,
+        call_kind: str = "plan",
+        thinking_on: bool | None = None,
+    ) -> None:
         u = u or {}
         prompt_tok = int(u.get("prompt_tokens", 0) or 0)
         cached = u.get("prompt_cache_hit_tokens")
@@ -565,9 +585,24 @@ class DeepSeekPlanner:
                 self.usage["helper_calls"] = int(self.usage.get("helper_calls", 0)) + 1
             else:
                 self.usage["plan_calls"] = int(self.usage.get("plan_calls", 0)) + 1
+                if thinking_on is True:
+                    self.usage["thinking_plan_calls"] = int(self.usage.get("thinking_plan_calls", 0)) + 1
+                elif thinking_on is False:
+                    self.usage["off_plan_calls"] = int(self.usage.get("off_plan_calls", 0)) + 1
+
+    def _resolve_plan_effort(self, effort: str | None = None, *, hint: str = "") -> str:
+        """Resolve effective reasoning effort (`adaptive` -> `off` on smooth turns, `low` on recovery hints)."""
+        if effort is not None:
+            return str(effort).lower()
+        base = str(self.reasoning_effort or "low").lower()
+        if base == "adaptive":
+            return "low" if bool(hint and hint.strip()) else "off"
+        return base
 
     def _apply_effort_anthropic(self, body: dict[str, Any], effort: str | None) -> None:
         eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
+        if eff == "adaptive":
+            eff = "off"
         if eff in ("off", "none", "disabled"):
             body["thinking"] = {"type": "disabled"}
         elif eff in ("low", "medium", "high", "max"):
@@ -632,7 +667,10 @@ class DeepSeekPlanner:
         call_kind: str = "plan",
     ) -> str:
         eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
+        if eff == "adaptive":
+            eff = "off"
         thinking_was_on = eff not in ("off", "none", "disabled")
+        track_thinking = thinking_was_on if (call_kind == "plan" and _allow_rescue) else None
         if self.protocol == "openai":
             body_oai: dict[str, Any] = {
                 "model": self.model,
@@ -647,7 +685,7 @@ class DeepSeekPlanner:
             r = self.session.post(OPENAI_API, headers=self._headers_openai(), json=body_oai, timeout=self.timeout)
             r.raise_for_status()
             data = r.json()
-            self._record_usage_openai(data.get("usage"), call_kind=call_kind)
+            self._record_usage_openai(data.get("usage"), call_kind=call_kind, thinking_on=track_thinking)
             choices = data.get("choices") or []
             if not choices:
                 return ""
@@ -683,7 +721,7 @@ class DeepSeekPlanner:
         r = self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(), json=body, timeout=self.timeout)
         r.raise_for_status()
         data = r.json()
-        self._record_usage_anthropic(data.get("usage"), call_kind=call_kind)
+        self._record_usage_anthropic(data.get("usage"), call_kind=call_kind, thinking_on=track_thinking)
         stop_reason = str(data.get("stop_reason") or "").lower()
         blocks = data.get("content", []) or []
         text_out = "\n".join(c.get("text", "") for c in blocks if c.get("type") == "text").strip()
@@ -784,14 +822,16 @@ class DeepSeekPlanner:
             "tools": self._tool_schema(),
             "messages": messages,
         }
-        self._apply_effort_anthropic(body, effort)
+        eff_tool = self._resolve_plan_effort(effort)
+        thinking_tool = eff_tool not in ("off", "none", "disabled")
+        self._apply_effort_anthropic(body, eff_tool)
         try:
             r = self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(), json=body, timeout=self.timeout)
             r.raise_for_status()
             data = r.json()
         except Exception:  # noqa: BLE001
             return None
-        self._record_usage_anthropic(data.get("usage"), call_kind="plan")
+        self._record_usage_anthropic(data.get("usage"), call_kind="plan", thinking_on=thinking_tool)
         for c in data.get("content", []):
             if c.get("type") == "tool_use":
                 inp = c.get("input") or {}
@@ -815,8 +855,10 @@ class DeepSeekPlanner:
         tenant_context: str = "",
         site_atlas: str = "",
         extra_frame: bytes | None = None,
+        effort: str | None = None,
     ) -> dict:
         del recent_plans  # Eliminated redundant recent_plans duplication to keep prefix byte-clean
+        eff_use = self._resolve_plan_effort(effort, hint=hint)
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
             tenant_context=tenant_context,
@@ -825,10 +867,10 @@ class DeepSeekPlanner:
             extra_frame=extra_frame,
         )
         if self.use_tools:
-            tc = self._chat_tool(msgs, 1)
+            tc = self._chat_tool(msgs, 1, effort=eff_use)
             if tc:
                 return tc[0]
-        text = self._chat_messages(msgs)
+        text = self._chat_messages(msgs, effort=eff_use)
         obj = _first_json(text)
         if not isinstance(obj, dict):
             raise ValueError("no JSON object in planner reply: " + text[:200])
@@ -848,8 +890,10 @@ class DeepSeekPlanner:
         tenant_context: str = "",
         site_atlas: str = "",
         extra_frame: bytes | None = None,
+        effort: str | None = None,
     ) -> list[dict]:
         del recent_plans
+        eff_use = self._resolve_plan_effort(effort, hint=hint)
         tail = (
             f"Return ONE JSON object {{\"steps\": [<action>, ...]}} with 1..{n} actions in execution order. "
             "The first action must be grounded in the current screen (include `approx_box` [0..1000] and "
@@ -863,10 +907,10 @@ class DeepSeekPlanner:
             tail_instruction=tail, extra_frame=extra_frame,
         )
         if self.use_tools:
-            tc = self._chat_tool(msgs, n)
+            tc = self._chat_tool(msgs, n, effort=eff_use)
             if tc:
                 return tc
-        text = self._chat_messages(msgs)
+        text = self._chat_messages(msgs, effort=eff_use)
         d = _first_json(text)
         if not isinstance(d, dict):
             return []
@@ -889,13 +933,15 @@ class DeepSeekPlanner:
         tenant_context: str = "",
         site_atlas: str = "",
         extra_frame: bytes | None = None,
+        effort: str | None = None,
     ):
         """Stream actions as NDJSON lines while accurately recording `cache_read_input_tokens`."""
         del recent_plans
+        eff_use = self._resolve_plan_effort(effort, hint=hint)
         if self.protocol == "openai":
             for act in self.plan_batch(goal, frame, history, n=n, sheet=sheet, hint=hint,
                                        result_schema=result_schema, tenant_context=tenant_context,
-                                       site_atlas=site_atlas, extra_frame=extra_frame):
+                                       site_atlas=site_atlas, extra_frame=extra_frame, effort=eff_use):
                 yield act
             return
 
@@ -917,7 +963,8 @@ class DeepSeekPlanner:
             "stream": True,
             "messages": msgs,
         }
-        self._apply_effort_anthropic(body, None)
+        thinking_stream = eff_use not in ("off", "none", "disabled")
+        self._apply_effort_anthropic(body, eff_use)
         counted_call = False
         with self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(),
                                json=body, timeout=self.timeout, stream=True) as r:
@@ -936,7 +983,7 @@ class DeepSeekPlanner:
                 t = ev.get("type")
                 if t == "message_start":
                     u = (ev.get("message") or {}).get("usage") or {}
-                    self._record_usage_anthropic(u, add_call=True)
+                    self._record_usage_anthropic(u, add_call=True, call_kind="plan", thinking_on=thinking_stream)
                     counted_call = True
                 elif t == "message_delta":
                     u = ev.get("usage") or {}
@@ -952,7 +999,7 @@ class DeepSeekPlanner:
                                 a = _first_json(one)
                                 if isinstance(a, dict) and a.get("type"):
                                     if not counted_call:
-                                        self.usage["calls"] += 1
+                                        self._record_usage_anthropic({}, add_call=True, call_kind="plan", thinking_on=thinking_stream)
                                         counted_call = True
                                     yield a
                 elif t == "message_stop":
@@ -962,7 +1009,7 @@ class DeepSeekPlanner:
                 a = _first_json(tail_rem)
                 if isinstance(a, dict) and a.get("type"):
                     if not counted_call:
-                        self.usage["calls"] += 1
+                        self._record_usage_anthropic({}, add_call=True, call_kind="plan", thinking_on=thinking_stream)
                     yield a
 
     def plan_sheet(

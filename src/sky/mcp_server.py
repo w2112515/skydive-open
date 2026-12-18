@@ -970,6 +970,8 @@ class SkyMcpDispatcher:
                     media_accounts_quota=args.get("media_accounts_quota"),
                     proxy_ips_quota=args.get("proxy_ips_quota"),
                     credits_balance=args.get("credits_balance"),
+                    share_public_reflex=args.get("share_public_reflex"),
+                    share_motor_telemetry=args.get("share_motor_telemetry"),
                 )
                 return {"ok": True, "quotas": q}
             if act == "register_proxy":

@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import mimetypes
 import random
 import re
@@ -42,6 +43,8 @@ CREATE TABLE IF NOT EXISTS tenants (
   media_accounts_quota INTEGER NOT NULL DEFAULT 20,
   proxy_ips_quota INTEGER NOT NULL DEFAULT 5,
   credits_balance INTEGER NOT NULL DEFAULT 10000,
+  share_public_reflex INTEGER NOT NULL DEFAULT 1,
+  share_motor_telemetry INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
 
@@ -346,6 +349,29 @@ CREATE TABLE IF NOT EXISTS leads (
   UNIQUE(tenant_id, site, target_key)
 );
 
+CREATE TABLE IF NOT EXISTS rescue_motor_telemetry (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  session_tag TEXT NOT NULL DEFAULT '',
+  site TEXT NOT NULL DEFAULT '',
+  gesture_kind TEXT NOT NULL,
+  pointer_type TEXT NOT NULL DEFAULT 'mouse',
+  dpr REAL NOT NULL DEFAULT 1.0,
+  viewport_bucket TEXT NOT NULL DEFAULT '1366x768',
+  distance_px REAL NOT NULL DEFAULT 0.0,
+  duration_ms REAL NOT NULL DEFAULT 0.0,
+  mean_speed_px_s REAL NOT NULL DEFAULT 0.0,
+  peak_speed_px_s REAL NOT NULL DEFAULT 0.0,
+  arc_deviation REAL NOT NULL DEFAULT 0.0,
+  dwell_ms REAL NOT NULL DEFAULT 0.0,
+  point_count INTEGER NOT NULL DEFAULT 1,
+  contribute_public INTEGER NOT NULL DEFAULT 1,
+  created_ts REAL NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rescue_telemetry_scope ON rescue_motor_telemetry(tenant_id, contribute_public, created_ts DESC);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status_site ON tasks(status, site, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_campaign ON tasks(campaign_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_profile ON tasks(tenant_id, profile, status);
@@ -585,6 +611,8 @@ class TaskStore:
                         ("media_accounts_quota", "INTEGER NOT NULL DEFAULT 20"),
                         ("proxy_ips_quota", "INTEGER NOT NULL DEFAULT 5"),
                         ("credits_balance", "INTEGER NOT NULL DEFAULT 10000"),
+                        ("share_public_reflex", "INTEGER NOT NULL DEFAULT 1"),
+                        ("share_motor_telemetry", "INTEGER NOT NULL DEFAULT 1"),
                     ],
                 )
             if "tasks" in existing_tables:
@@ -695,8 +723,10 @@ class TaskStore:
     # -- multi-tenant auth --------------------------------------------------
     def create_tenant(self, name: str, *, tenant_id: str | None = None,
                       raw_api_key: str | None = None) -> dict[str, str]:
+        from .skills import PUBLIC_REFLEX_TENANT
+
         tid = (tenant_id or f"t_{secrets.token_hex(4)}").strip()
-        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", tid):
+        if tid == PUBLIC_REFLEX_TENANT or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", tid):
             raise ValueError(f"invalid tenant_id: {tenant_id!r} (expected [A-Za-z0-9_.-], 1..64 chars)")
         key = raw_api_key or f"sk_sky_{secrets.token_urlsafe(24)}"
         kh = hash_api_key(key)
@@ -1638,7 +1668,50 @@ class TaskStore:
             pb["fallbacks"] = int(row["fallbacks"])
             return pb
 
+    def get_tenant_sharing_prefs(self, tenant_id: str = "default") -> dict[str, bool]:
+        tid = str(tenant_id or "default")
+        with self._read_ctx() as rc:
+            row = rc.execute(
+                "SELECT share_public_reflex, share_motor_telemetry FROM tenants WHERE id=?",
+                (tid,),
+            ).fetchone()
+        if row is None:
+            return {"share_public_reflex": True, "share_motor_telemetry": True}
+        return {
+            "share_public_reflex": bool(int(row["share_public_reflex"])),
+            "share_motor_telemetry": bool(int(row["share_motor_telemetry"])),
+        }
+
+    def set_tenant_sharing_prefs(
+        self,
+        tenant_id: str,
+        *,
+        share_public_reflex: bool | None = None,
+        share_motor_telemetry: bool | None = None,
+    ) -> dict[str, bool]:
+        from .skills import PUBLIC_REFLEX_TENANT
+
+        raw_tid = (tenant_id or "default").strip()
+        if raw_tid == PUBLIC_REFLEX_TENANT:
+            raise ValueError("reserved public reflex pool tenant cannot be configured as an API tenant")
+        with self._lock:
+            tid = self._ensure_tenant_row_locked(raw_tid)
+            row = self.conn.execute(
+                "SELECT share_public_reflex, share_motor_telemetry FROM tenants WHERE id=?",
+                (tid,),
+            ).fetchone()
+            cur_ref = int(row["share_public_reflex"]) if share_public_reflex is None else int(bool(share_public_reflex))
+            cur_tel = int(row["share_motor_telemetry"]) if share_motor_telemetry is None else int(bool(share_motor_telemetry))
+            self.conn.execute(
+                "UPDATE tenants SET share_public_reflex=?, share_motor_telemetry=? WHERE id=?",
+                (cur_ref, cur_tel, tid),
+            )
+            self.conn.commit()
+        return {"share_public_reflex": bool(cur_ref), "share_motor_telemetry": bool(cur_tel)}
+
     def record_playbook_run(self, playbook_id: str, *, hit: bool, tenant_id: str | None = None) -> None:
+        # Whole-goal `VisualPlaybook`s NEVER auto-promote to `__public__` (their `intent_sig`/`semantic_sop`
+        # can contain proprietary tenant strategy copy); only canonical mechanical `VisualSkill`s auto-promote!
         with self._lock:
             t_clause = " AND tenant_id=?" if tenant_id is not None else ""
             t_args = (_now(), playbook_id, tenant_id) if tenant_id is not None else (_now(), playbook_id)
@@ -1654,26 +1727,36 @@ class TaskStore:
                 )
             self.conn.commit()
 
-    def list_playbooks(self, *, tenant_id: str = "default") -> list[dict]:
+    def list_playbooks(self, *, tenant_id: str = "default", include_public: bool = False) -> list[dict]:
+        from .skills import PUBLIC_REFLEX_TENANT
+
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT playbook_id, tenant_id, site, intent_sig, viewport_bucket, semantic_sop, "
-                "version, runs, hits, fallbacks, updated_at "
-                "FROM visual_playbooks WHERE tenant_id=? ORDER BY hits DESC, updated_at DESC",
-                (tenant_id,),
-            ).fetchall()
+            if include_public and tenant_id != PUBLIC_REFLEX_TENANT:
+                rows = self.conn.execute(
+                    "SELECT playbook_id, tenant_id, site, intent_sig, viewport_bucket, semantic_sop, "
+                    "version, runs, hits, fallbacks, updated_at "
+                    "FROM visual_playbooks WHERE tenant_id IN (?, ?) "
+                    "ORDER BY (tenant_id = ?) DESC, hits DESC, updated_at DESC",
+                    (tenant_id, PUBLIC_REFLEX_TENANT, tenant_id),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT playbook_id, tenant_id, site, intent_sig, viewport_bucket, semantic_sop, "
+                    "version, runs, hits, fallbacks, updated_at "
+                    "FROM visual_playbooks WHERE tenant_id=? ORDER BY hits DESC, updated_at DESC",
+                    (tenant_id,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
-    def find_compatible_playbook(
+    def _find_compatible_playbook_for_scope(
         self,
         site: str,
         intent_sig: str,
         *,
-        tenant_id: str = "default",
+        scope_tenant_id: str,
         viewport_bucket: str | None = None,
     ) -> dict[str, Any] | None:
-        """Resolve exact `(intent_sig, viewport_bucket)` first, then canonical `{p0}` / cross-viewport Landmark match."""
-        exact = self.get_playbook(site, intent_sig, tenant_id=tenant_id, viewport_bucket=viewport_bucket)
+        exact = self.get_playbook(site, intent_sig, tenant_id=scope_tenant_id, viewport_bucket=viewport_bucket)
         if exact is not None:
             return exact
 
@@ -1686,7 +1769,7 @@ class TaskStore:
             rows = self.conn.execute(
                 "SELECT viewport_bucket, version, hits, runs, fallbacks, playbook_json FROM visual_playbooks "
                 "WHERE tenant_id=? AND site=? ORDER BY (viewport_bucket = ?) DESC, hits DESC, updated_at DESC",
-                (tenant_id, norm_site, vb),
+                (scope_tenant_id, norm_site, vb),
             ).fetchall()
         for r in rows:
             try:
@@ -1701,6 +1784,88 @@ class TaskStore:
                 pb["fallbacks"] = int(r["fallbacks"])
                 return pb
         return None
+
+    def find_compatible_playbook(
+        self,
+        site: str,
+        intent_sig: str,
+        *,
+        tenant_id: str = "default",
+        viewport_bucket: str | None = None,
+        include_public: bool = True,
+    ) -> dict[str, Any] | None:
+        """Resolve private tenant playbook first, then fall back to PII-scrubbed `__public__` SaaS reflex pool."""
+        from .skills import PUBLIC_REFLEX_TENANT
+
+        priv = self._find_compatible_playbook_for_scope(
+            site, intent_sig, scope_tenant_id=tenant_id, viewport_bucket=viewport_bucket
+        )
+        if priv is not None:
+            priv["is_public_reflex"] = (tenant_id == PUBLIC_REFLEX_TENANT)
+            return priv
+        if include_public and tenant_id != PUBLIC_REFLEX_TENANT:
+            pub = self._find_compatible_playbook_for_scope(
+                site, intent_sig, scope_tenant_id=PUBLIC_REFLEX_TENANT, viewport_bucket=viewport_bucket
+            )
+            if pub is not None:
+                pub["is_public_reflex"] = True
+                return pub
+        return None
+
+    def promote_playbook_to_public(
+        self,
+        site: str,
+        intent_sig: str,
+        *,
+        source_tenant_id: str = "default",
+        viewport_bucket: str | None = None,
+        min_runs: int = 3,
+        min_hit_ratio: float = 0.70,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Explicitly promote a mature, 100% parameterized & PII-free playbook into `__public__` (anti-clobber guarded)."""
+        from .skills import PUBLIC_REFLEX_TENANT, sanitize_steps_for_public_pool, wilson_lower_bound
+
+        if not force and not self.get_tenant_sharing_prefs(source_tenant_id)["share_public_reflex"]:
+            return {"promoted": False, "reason": "tenant_opted_out"}
+        pb = self._find_compatible_playbook_for_scope(
+            site, intent_sig, scope_tenant_id=source_tenant_id, viewport_bucket=viewport_bucket
+        )
+        if pb is None:
+            return {"promoted": False, "reason": "playbook_not_found"}
+        runs = int(pb.get("runs", 0))
+        hits = int(pb.get("hits", 0))
+        if not force and (runs < int(min_runs) or (hits / max(1, runs)) < float(min_hit_ratio)):
+            return {"promoted": False, "reason": "below_maturity_threshold", "runs": runs, "hits": hits}
+
+        existing_pub = self.get_playbook(
+            str(pb.get("site") or site),
+            str(pb.get("intent_sig") or intent_sig),
+            tenant_id=PUBLIC_REFLEX_TENANT,
+            viewport_bucket=str(pb.get("viewport_bucket") or viewport_bucket or "any"),
+        )
+        if existing_pub is not None and not force:
+            pub_w = wilson_lower_bound(int(existing_pub.get("hits", 0)), int(existing_pub.get("runs", 0)))
+            cand_w = wilson_lower_bound(hits, runs)
+            if pub_w >= cand_w:
+                return {"promoted": False, "reason": "existing_public_higher_confidence", "public_wilson_lb": pub_w}
+
+        ok_clean, reason, clean_steps = sanitize_steps_for_public_pool(
+            list(pb.get("steps") or []),
+            extra_texts=[str(pb.get("intent_sig") or ""), str(pb.get("semantic_sop") or "")],
+        )
+        if not ok_clean:
+            return {"promoted": False, "reason": reason}
+
+        pub_pb = {
+            **pb,
+            "tenant_id": PUBLIC_REFLEX_TENANT,
+            "steps": clean_steps,
+            "mined_skills": [],
+        }
+        pub_pb.pop("is_public_reflex", None)
+        self.save_playbook(pub_pb, tenant_id=PUBLIC_REFLEX_TENANT)
+        return {"promoted": True, "reason": "clean", "site": pb["site"], "intent_sig": pb["intent_sig"]}
 
     # -- TR-CSA Polymorphic Micro-Skills (`GuardedVisualSkill` Registry) ----
     def upsert_visual_skill(
@@ -1811,8 +1976,9 @@ class TaskStore:
         skill_name: str,
         *,
         tenant_id: str = "default",
+        include_public: bool = True,
     ) -> dict[str, Any] | None:
-        from .skills import sanitize_skill_name
+        from .skills import PUBLIC_REFLEX_TENANT, sanitize_skill_name
 
         norm_site = (site or "generic").strip().lower()
         sname = sanitize_skill_name(skill_name)
@@ -1821,9 +1987,17 @@ class TaskStore:
                 "SELECT * FROM visual_skills WHERE tenant_id=? AND site=? AND skill_name=?",
                 (tenant_id, norm_site, sname),
             ).fetchone()
+            is_pub = (tenant_id == PUBLIC_REFLEX_TENANT)
+            if not row and include_public and tenant_id != PUBLIC_REFLEX_TENANT:
+                row = self.conn.execute(
+                    "SELECT * FROM visual_skills WHERE tenant_id=? AND site=? AND skill_name=?",
+                    (PUBLIC_REFLEX_TENANT, norm_site, sname),
+                ).fetchone()
+                is_pub = True
         if not row:
             return None
         d = dict(row)
+        d["is_public_reflex"] = is_pub
         try:
             d["params"] = json.loads(d.get("params_json") or "[]")
         except ValueError:
@@ -1840,31 +2014,138 @@ class TaskStore:
         *,
         tenant_id: str = "default",
         promoted_only: bool = False,
+        include_public: bool = True,
     ) -> list[dict[str, Any]]:
-        from .skills import wilson_lower_bound
+        from .skills import PUBLIC_REFLEX_TENANT, wilson_lower_bound
 
         norm_site = (site or "generic").strip().lower()
         with self._lock:
-            rows = self.conn.execute(
+            priv_rows = self.conn.execute(
                 "SELECT * FROM visual_skills WHERE tenant_id=? AND site=? ORDER BY skill_name ASC",
                 (tenant_id, norm_site),
             ).fetchall()
+            pub_rows = (
+                self.conn.execute(
+                    "SELECT * FROM visual_skills WHERE tenant_id=? AND site=? ORDER BY skill_name ASC",
+                    (PUBLIC_REFLEX_TENANT, norm_site),
+                ).fetchall()
+                if (include_public and tenant_id != PUBLIC_REFLEX_TENANT)
+                else []
+            )
+
+        seen_names: set[str] = set()
         out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["params"] = json.loads(d.get("params_json") or "[]")
-            except ValueError:
-                d["params"] = []
-            try:
-                d["variants"] = json.loads(d.get("variants_json") or "[]")
-            except ValueError:
-                d["variants"] = []
-            d["wilson_lb"] = wilson_lower_bound(int(d.get("hits", 0)), int(d.get("runs", 0)))
-            if promoted_only and (int(d.get("runs", 0)) < 2 or d["wilson_lb"] < 0.40):
-                continue
-            out.append(d)
+        for is_pub, rows_batch in ((tenant_id == PUBLIC_REFLEX_TENANT, priv_rows), (True, pub_rows)):
+            for r in rows_batch:
+                d = dict(r)
+                sname = str(d.get("skill_name") or "")
+                if sname in seen_names:
+                    continue
+                try:
+                    d["params"] = json.loads(d.get("params_json") or "[]")
+                except ValueError:
+                    d["params"] = []
+                try:
+                    d["variants"] = json.loads(d.get("variants_json") or "[]")
+                except ValueError:
+                    d["variants"] = []
+                d["wilson_lb"] = wilson_lower_bound(int(d.get("hits", 0)), int(d.get("runs", 0)))
+                d["is_public_reflex"] = is_pub
+                if promoted_only and (int(d.get("runs", 0)) < 2 or d["wilson_lb"] < 0.40):
+                    continue
+                seen_names.add(sname)
+                out.append(d)
+        out.sort(key=lambda item: str(item.get("skill_name") or ""))
         return out
+
+    def promote_visual_skill_to_public(
+        self,
+        site: str,
+        skill_name: str,
+        *,
+        source_tenant_id: str = "default",
+        min_runs: int = 3,
+        min_wilson_lb: float = 0.42,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Promote a mature, canonical, PII-scrubbed mechanical micro-skill into `__public__` SaaS reflex pool."""
+        from .skills import (
+            CANONICAL_PUBLIC_SKILLS,
+            PUBLIC_REFLEX_TENANT,
+            sanitize_skill_name,
+            sanitize_steps_for_public_pool,
+            wilson_lower_bound,
+        )
+
+        if not force and not self.get_tenant_sharing_prefs(source_tenant_id)["share_public_reflex"]:
+            return {"promoted": False, "reason": "tenant_opted_out"}
+        rec = self.get_visual_skill(site, skill_name, tenant_id=source_tenant_id, include_public=False)
+        if rec is None:
+            return {"promoted": False, "reason": "skill_not_found"}
+
+        sname = sanitize_skill_name(skill_name)
+        canon_spec = CANONICAL_PUBLIC_SKILLS.get(sname)
+        if not force:
+            if canon_spec is None:
+                return {"promoted": False, "reason": "non_canonical_skill_name"}
+            if list(rec.get("params") or []) != list(canon_spec["params"]) or str(rec.get("postcondition_kind") or "") != str(canon_spec["postcondition_kind"]):
+                return {"promoted": False, "reason": "canonical_signature_mismatch"}
+
+        runs = int(rec.get("runs", 0))
+        hits = int(rec.get("hits", 0))
+        w_lb = wilson_lower_bound(hits, runs)
+        if not force and (runs < int(min_runs) or w_lb < float(min_wilson_lb)):
+            return {"promoted": False, "reason": "below_maturity_threshold", "runs": runs, "wilson_lb": w_lb}
+
+        existing_pub_sk = self.get_visual_skill(site, sname, tenant_id=PUBLIC_REFLEX_TENANT, include_public=False)
+        existing_pub_vids = {
+            str(v.get("variant_id") or "") for v in (existing_pub_sk or {}).get("variants", []) if isinstance(v, dict)
+        }
+
+        clean_variants: list[dict[str, Any]] = []
+        skipped_existing = 0
+        last_reject = "no_variants"
+        for var in list(rec.get("variants") or []):
+            v_runs = int(var.get("runs", 0))
+            v_hits = int(var.get("hits", 0))
+            if not force and (v_runs < 1 or (v_hits / max(1, v_runs)) < 0.75):
+                last_reject = "variant_hit_rate_too_low"
+                continue
+            ok_c, reason_c, c_steps = sanitize_steps_for_public_pool(
+                list(var.get("steps") or []),
+                extra_texts=[sname],
+            )
+            if not ok_c:
+                last_reject = reason_c
+                continue
+            vid = str(var.get("variant_id") or "")
+            if vid and vid in existing_pub_vids and not force:
+                skipped_existing += 1
+                continue
+            clean_variants.append({**var, "steps": c_steps})
+
+        if not clean_variants:
+            if skipped_existing > 0:
+                return {"promoted": True, "reason": "already_promoted", "site": site, "skill_name": sname, "variants": 0}
+            return {"promoted": False, "reason": last_reject}
+
+        eff_params = list(canon_spec["params"]) if canon_spec else list(rec.get("params") or [])
+        eff_post = str(canon_spec["postcondition_kind"]) if canon_spec else str(rec.get("postcondition_kind") or "screen_changed")
+        for cv in clean_variants:
+            self.upsert_visual_skill(
+                PUBLIC_REFLEX_TENANT,
+                site,
+                {
+                    "site": site,
+                    "skill_name": sname,
+                    "params": eff_params,
+                    "postcondition_kind": eff_post,
+                    "steps": cv["steps"],
+                },
+                viewport=cv.get("viewport"),
+                mined=False,
+            )
+        return {"promoted": True, "reason": "clean", "site": site, "skill_name": sname, "variants": len(clean_variants)}
 
     def record_visual_skill_run(
         self,
@@ -1875,11 +2156,12 @@ class TaskStore:
         variant_index: int | None = None,
         tenant_id: str = "default",
     ) -> None:
-        from .skills import sanitize_skill_name
+        from .skills import CANONICAL_PUBLIC_SKILLS, PUBLIC_REFLEX_TENANT, sanitize_skill_name, wilson_lower_bound
 
         norm_site = (site or "generic").strip().lower()
         sname = sanitize_skill_name(skill_name)
         now = _now()
+        should_try_promote = False
         with self._lock:
             row = self.conn.execute(
                 "SELECT variants_json, runs, hits FROM visual_skills WHERE tenant_id=? AND site=? AND skill_name=?",
@@ -1897,11 +2179,14 @@ class TaskStore:
                 if hit:
                     v["hits"] = int(v.get("hits", 0)) + 1
                 variants[int(variant_index)] = v
+            new_runs = int(row["runs"]) + 1
+            new_hits = int(row["hits"]) + (1 if hit else 0)
             self.conn.execute(
-                "UPDATE visual_skills SET runs=runs+1, hits=hits+?, variants_json=?, updated_at=? "
+                "UPDATE visual_skills SET runs=?, hits=?, variants_json=?, updated_at=? "
                 "WHERE tenant_id=? AND site=? AND skill_name=?",
                 (
-                    1 if hit else 0,
+                    new_runs,
+                    new_hits,
                     json.dumps(variants, ensure_ascii=False),
                     now,
                     tenant_id,
@@ -1910,6 +2195,157 @@ class TaskStore:
                 ),
             )
             self.conn.commit()
+            if (
+                hit
+                and tenant_id != PUBLIC_REFLEX_TENANT
+                and sname in CANONICAL_PUBLIC_SKILLS
+                and new_runs >= 3
+                and wilson_lower_bound(new_hits, new_runs) >= 0.42
+            ):
+                should_try_promote = True
+        if should_try_promote and self.get_tenant_sharing_prefs(tenant_id)["share_public_reflex"]:
+            try:
+                self.promote_visual_skill_to_public(norm_site, sname, source_tenant_id=tenant_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # -- Zero-PII Human Rescue Motor Telemetry ------------------------------
+    def record_rescue_motor_sample(
+        self,
+        *,
+        tenant_id: str,
+        session_tag: str,
+        site: str,
+        gesture_kind: str,
+        pointer_type: str = "mouse",
+        dpr: float = 1.0,
+        viewport_bucket: str = "1366x768",
+        distance_px: float = 0.0,
+        duration_ms: float = 0.0,
+        mean_speed_px_s: float = 0.0,
+        peak_speed_px_s: float = 0.0,
+        arc_deviation: float = 0.0,
+        dwell_ms: float = 0.0,
+        point_count: int = 1,
+        contribute_public: bool | None = None,
+    ) -> int:
+        """Persist pure physical human pointer kinematics (0 text/keys, 0 coordinates, 0 PII)."""
+        def _finite(val: Any, default: float) -> float:
+            try:
+                f = float(val)
+                return f if math.isfinite(f) else default
+            except (TypeError, ValueError):
+                return default
+
+        tid = str(tenant_id or "default")
+        if contribute_public is None:
+            allow_pub = int(self.get_tenant_sharing_prefs(tid)["share_motor_telemetry"])
+        else:
+            allow_pub = int(bool(contribute_public))
+        g_kind = str(gesture_kind or "click").strip().lower()
+        if g_kind not in ("click", "drag_trace"):
+            g_kind = "click"
+        raw_pt = str(pointer_type or "mouse").strip().lower()
+        p_type = raw_pt if raw_pt in ("mouse", "pen", "touch", "unknown") else "unknown"
+        norm_site = normalize_site_domain(str(site or ""))[:64]
+        safe_dpr = max(0.5, min(5.0, _finite(dpr, 1.0)))
+        safe_dist = max(0.0, min(10000.0, _finite(distance_px, 0.0)))
+        safe_dur = max(0.0, min(60000.0, _finite(duration_ms, 0.0)))
+        safe_mean_v = max(0.0, min(20000.0, _finite(mean_speed_px_s, 0.0)))
+        safe_peak_v = max(0.0, min(40000.0, _finite(peak_speed_px_s, 0.0)))
+        safe_arc = max(-0.85, min(0.85, _finite(arc_deviation, 0.0)))
+        safe_dwell = max(0.0, min(5000.0, _finite(dwell_ms, 0.0)))
+        safe_pts = max(1, min(1000, int(_finite(point_count, 1.0))))
+        now_ts = time.time()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO rescue_motor_telemetry("
+                "tenant_id, session_tag, site, gesture_kind, pointer_type, dpr, viewport_bucket, "
+                "distance_px, duration_ms, mean_speed_px_s, peak_speed_px_s, arc_deviation, dwell_ms, "
+                "point_count, contribute_public, created_ts, created_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    tid,
+                    re.sub(r"[^A-Za-z0-9_-]", "", str(session_tag or ""))[:24],
+                    norm_site,
+                    g_kind,
+                    p_type,
+                    round(safe_dpr, 3),
+                    re.sub(r"[^0-9x]", "", str(viewport_bucket or "1366x768").lower())[:24] or "1366x768",
+                    round(safe_dist, 2),
+                    round(safe_dur, 2),
+                    round(safe_mean_v, 2),
+                    round(safe_peak_v, 2),
+                    round(safe_arc, 4),
+                    round(safe_dwell, 2),
+                    safe_pts,
+                    allow_pub,
+                    now_ts,
+                    _now(),
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def summarize_rescue_motor_telemetry(
+        self,
+        *,
+        tenant_id: str = "default",
+        include_public: bool = True,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Compute anti-flood-capped empirical median human pointer kinetics for calibrating personas."""
+        tid = str(tenant_id or "default")
+        lim = max(1, min(1000, int(limit)))
+        with self._read_ctx() as rc:
+            if include_public:
+                raw_rows = rc.execute(
+                    "SELECT tenant_id, gesture_kind, dpr, mean_speed_px_s, arc_deviation, dwell_ms "
+                    "FROM rescue_motor_telemetry "
+                    "WHERE gesture_kind IN ('click', 'drag_trace') AND (tenant_id=? OR contribute_public=1) "
+                    "ORDER BY (tenant_id = ?) DESC, created_ts DESC LIMIT ?",
+                    (tid, tid, lim * 3),
+                ).fetchall()
+                rows = []
+                ext_counts: dict[str, int] = {}
+                for r in raw_rows:
+                    rtid = str(r["tenant_id"])
+                    if rtid != tid:
+                        if ext_counts.get(rtid, 0) >= 24:
+                            continue
+                        ext_counts[rtid] = ext_counts.get(rtid, 0) + 1
+                    rows.append(r)
+                    if len(rows) >= lim:
+                        break
+            else:
+                rows = rc.execute(
+                    "SELECT tenant_id, gesture_kind, dpr, mean_speed_px_s, arc_deviation, dwell_ms "
+                    "FROM rescue_motor_telemetry "
+                    "WHERE gesture_kind IN ('click', 'drag_trace') AND tenant_id=? "
+                    "ORDER BY created_ts DESC LIMIT ?",
+                    (tid, lim),
+                ).fetchall()
+        if not rows:
+            return {"sample_count": 0}
+
+        def _median(vals: list[float]) -> float:
+            s = sorted(vals)
+            m = len(s) // 2
+            return s[m] if (len(s) % 2 == 1) else 0.5 * (s[m - 1] + s[m])
+
+        dprs = [float(r["dpr"]) for r in rows if float(r["dpr"]) > 0]
+        speeds = [float(r["mean_speed_px_s"]) for r in rows if float(r["mean_speed_px_s"]) > 20.0]
+        arcs = [float(r["arc_deviation"]) for r in rows if abs(float(r["arc_deviation"])) > 1e-4]
+        dwells = [float(r["dwell_ms"]) for r in rows if 15.0 <= float(r["dwell_ms"]) <= 1200.0]
+        if len(speeds) < 2 and len(dwells) < 2:
+            return {"sample_count": 0}
+        return {
+            "sample_count": len(rows),
+            "median_dpr": round(_median(dprs), 3) if dprs else 1.0,
+            "median_speed_px_s": round(_median(speeds), 1) if speeds else None,
+            "median_arc_bias": round(_median(arcs), 4) if arcs else None,
+            "median_dwell_s": round(_median(dwells) / 1000.0, 4) if dwells else None,
+        }
 
     # -- Campaigns & Tenant Account Roster ----------------------------------
     def create_campaign(
@@ -2724,8 +3160,10 @@ class TaskStore:
 
     # -- v1.4 Commercial Quotas, Credits Ledger, 4:1 Region-Locked Proxies & Leads --
     def _ensure_tenant_row_locked(self, tenant_id: str) -> str:
+        from .skills import PUBLIC_REFLEX_TENANT
+
         tid = (tenant_id or "default").strip()
-        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", tid):
+        if tid == PUBLIC_REFLEX_TENANT or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", tid):
             raise ValueError(f"invalid tenant_id: {tenant_id!r}")
         now = _now()
         kh = hash_api_key(f"implicit:{tid}:{secrets.token_hex(8)}")
@@ -2741,7 +3179,8 @@ class TaskStore:
         tid = (tenant_id or "default").strip()
         with self._read_ctx() as rc:
             row = rc.execute(
-                "SELECT id, media_accounts_quota, proxy_ips_quota, credits_balance FROM tenants WHERE id=?",
+                "SELECT id, media_accounts_quota, proxy_ips_quota, credits_balance, "
+                "share_public_reflex, share_motor_telemetry FROM tenants WHERE id=?",
                 (tid,),
             ).fetchone()
             acct_used = int(
@@ -2758,6 +3197,8 @@ class TaskStore:
                 "credits_balance": 10000,
                 "media_accounts_used": acct_used,
                 "proxy_ips_used": px_used,
+                "share_public_reflex": True,
+                "share_motor_telemetry": True,
             }
         return {
             "tenant_id": str(row["id"]),
@@ -2766,6 +3207,8 @@ class TaskStore:
             "credits_balance": int(row["credits_balance"]),
             "media_accounts_used": acct_used,
             "proxy_ips_used": px_used,
+            "share_public_reflex": bool(int(row["share_public_reflex"])),
+            "share_motor_telemetry": bool(int(row["share_motor_telemetry"])),
         }
 
     def configure_tenant_quotas(
@@ -2776,11 +3219,14 @@ class TaskStore:
         proxy_ips_quota: int | None = None,
         credits_balance: int | None = None,
         credits_delta: int | None = None,
+        share_public_reflex: bool | None = None,
+        share_motor_telemetry: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             tid = self._ensure_tenant_row_locked(tenant_id)
             row = self.conn.execute(
-                "SELECT media_accounts_quota, proxy_ips_quota, credits_balance FROM tenants WHERE id=?",
+                "SELECT media_accounts_quota, proxy_ips_quota, credits_balance, "
+                "share_public_reflex, share_motor_telemetry FROM tenants WHERE id=?",
                 (tid,),
             ).fetchone()
             new_acct_q = int(row["media_accounts_quota"]) if media_accounts_quota is None else max(0, int(media_accounts_quota))
@@ -2788,9 +3234,12 @@ class TaskStore:
             new_bal = int(row["credits_balance"]) if credits_balance is None else max(0, int(credits_balance))
             if credits_delta is not None:
                 new_bal = max(0, new_bal + int(credits_delta))
+            new_ref = int(row["share_public_reflex"]) if share_public_reflex is None else int(bool(share_public_reflex))
+            new_tel = int(row["share_motor_telemetry"]) if share_motor_telemetry is None else int(bool(share_motor_telemetry))
             self.conn.execute(
-                "UPDATE tenants SET media_accounts_quota=?, proxy_ips_quota=?, credits_balance=? WHERE id=?",
-                (new_acct_q, new_px_q, new_bal, tid),
+                "UPDATE tenants SET media_accounts_quota=?, proxy_ips_quota=?, credits_balance=?, "
+                "share_public_reflex=?, share_motor_telemetry=? WHERE id=?",
+                (new_acct_q, new_px_q, new_bal, new_ref, new_tel, tid),
             )
             self.conn.commit()
         return self.get_tenant_quotas(tid)
