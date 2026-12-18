@@ -570,3 +570,136 @@ def test_supervisor_round1_redteam_regressions():
         assert st_ok == "done"
         assert p_ok.calls == 1
 
+
+def test_typesafe_jev_1_16_ltsafe_long_context_parity_and_batch_scout(monkeypatch):
+    """Verify LTSafe `jev-1.16.0` pinning, 262K long-context header, full DecisionProvider parity, and batch scout."""
+    from sky.commander import CampaignFlowExecutor, LegionToolbelt, batch_score_buying_intent
+    from sky.jev import DEFAULT_JEV_LTS_MODEL as JEV_DEFAULT_2, Jev
+
+    # 1. Default LTSafe model is pinned to `jev-1.16.0`, overridable via `SKY_JEV_MODEL` / `SKY_TYPESAFE_API_URL`, with SSRF checks
+    monkeypatch.delenv("SKY_JEV_MODEL", raising=False)
+    monkeypatch.delenv("SKY_TYPESAFE_API_URL", raising=False)
+    jp = TypeSafeJevProvider(api_key="jev-k")
+    jc = Jev(api_key="jev-k")
+    assert jp.model == "jev-1.16.0"
+    assert jc.model == JEV_DEFAULT_2 == "jev-1.16.0"
+
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        TypeSafeJevProvider(api_key="jev-k", endpoint_url="http://api.example.com/v1/systemone")
+    with pytest.raises(ValueError, match="metadata"):
+        TypeSafeJevProvider(api_key="jev-k", endpoint_url="https://169.254.169.254/v1/systemone")
+
+    monkeypatch.setenv("SKY_JEV_MODEL", "jev-1.16.0-custom")
+    monkeypatch.setenv("SKY_TYPESAFE_API_URL", "https://api.us.typesafe.ai/v1/systemone")
+    jp_env = TypeSafeJevProvider(api_key="jev-k")
+    assert jp_env.model == "jev-1.16.0-custom"
+    assert jp_env.endpoint_url == "https://api.us.typesafe.ai/v1/systemone"
+
+    # 2. Capture calls across image+text, 262K auto long-context, `inspect_screen`, `locate_in_reticle_crop`, `score`, `audit_long_trajectory`
+    recorded: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]):
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    def _mock_post(url, headers=None, files=None, json=None, timeout=None):  # noqa: A002
+        del timeout
+        import json as _json
+        req_payload = json if json is not None else _json.loads(files["request"][1])
+        recorded.append({
+            "url": url,
+            "headers": dict(headers or {}),
+            "is_multipart": files is not None,
+            "payload": req_payload,
+        })
+        qs = req_payload["questions"]
+        ans: dict[str, Any] = {}
+        for qid, spec in qs.items():
+            if qid == "screen_state":
+                ans[qid] = {"choice": "normal", "confidence": 0.96, "probabilities": {"normal": 0.96, "error": 0.04}}
+            elif qid == "stuck_in_loop":
+                ans[qid] = {"noul": 0.91}
+            elif qid == "milestone_verified":
+                ans[qid] = {"noul": 0.12}
+            elif qid == "recommended_mode":
+                ans[qid] = {"choice": "escalate_strategist", "confidence": 0.89, "probabilities": {"escalate_strategist": 0.89}}
+            elif qid == "present":
+                ans[qid] = {"noul": 0.95}
+            elif qid == "target_box":
+                ans[qid] = {"box": {"left": 0.40, "top": 0.20, "right": 0.60, "bottom": 0.40}, "confidence": 0.90}
+            elif qid.endswith("_qualified"):
+                ans[qid] = {"noul": 0.88}
+            elif qid.endswith("_high_urgency"):
+                ans[qid] = {"noul": 0.90}
+            elif spec.get("type") == "score":
+                ans[qid] = {"score": "high", "confidence": 0.87}
+            else:
+                ans[qid] = {"noul": 0.15}
+        return _FakeResp({"answers": ans, "usage": {"input_tokens": 420, "output_tokens": 0}})
+
+    monkeypatch.delenv("SKY_JEV_MODEL", raising=False)
+    monkeypatch.delenv("SKY_TYPESAFE_API_URL", raising=False)
+    jev = TypeSafeJevProvider(api_key="jev-k")
+    jev.session.post = _mock_post  # type: ignore[method-assign]
+
+    # Auto long-context header when text >= 24k chars, image+text inspect_screen
+    triage = jev.inspect_screen(
+        b"\xff\xd8\xff\xe0jpeg",
+        goal="Complete signup",
+        check_done=True,
+        risk_action_desc="click Submit",
+        text_context="step trace " * 2500,
+    )
+    assert triage["state"]["choice"] == "normal"
+    assert triage["stuck_in_loop_prob"] == 0.91
+    assert recorded[-1]["is_multipart"] is True
+    assert recorded[-1]["headers"].get("TypeSafe-Danger-Zone-Images") == "true"
+    assert recorded[-1]["headers"].get("TypeSafe-Danger-Zone-Long-Context") == "true"
+
+    # Reticle crop localization & rubric scoring
+    loc = jev.locate_in_reticle_crop(b"\xff\xd8\xff\xe0crop", "Submit")
+    assert loc is not None and loc["gx"] == 50.0 and loc["gy"] == 30.0 and loc["confidence"] >= 0.85
+    sc = jev.score(b"\xff\xd8\xff\xe0shot", "Quality?", ["low", "medium", "high"])
+    assert sc["score"] == "high"
+
+    # Text-only `audit_long_trajectory`: NO image header, YES Long-Context header
+    audit = jev.audit_long_trajectory("step 0..40 stuck repeating click", goal="Open drawer")
+    assert audit["stuck_in_loop_prob"] == 0.91
+    assert audit["recommended_mode"] == "escalate_strategist"
+    assert recorded[-1]["is_multipart"] is False
+    assert "TypeSafe-Danger-Zone-Images" not in recorded[-1]["headers"]
+    assert recorded[-1]["headers"].get("TypeSafe-Danger-Zone-Long-Context") == "true"
+
+    # 3. `batch_score_buying_intent` executes 1 single API call for all surviving posts and skips Stage-1 negatives
+    calls_before = jev.usage["calls"]
+    posts = [
+        {"title": "[Hiring] Senior Python Engineer", "body": "We are hiring for our SaaS team"},
+        {"title": "多账号运营总是掉线，求推荐替代工具", "body": "我们团队10个人急需靠谱方案，月底上线"},
+        {"title": "Agency struggling with Reddit bans", "body": "What do you use for warm accounts?"},
+    ]
+    batch_res = batch_score_buying_intent(posts, decision_provider=jev)
+    assert jev.usage["calls"] == calls_before + 1
+    assert batch_res[0]["filtered_reason"] == "hiring_post" and batch_res[0]["intent_score"] == 0
+    assert "p0_qualified" not in recorded[-1]["payload"]["questions"]
+    assert batch_res[1]["jev_calibrated"] is True and batch_res[1]["intent_score"] >= 85
+    assert batch_res[2]["jev_calibrated"] is True and batch_res[2]["qualified"] is True
+
+    # Offline fallback (`decision_provider=None`) still scores deterministically with 0 API calls
+    off_res = batch_score_buying_intent(posts, decision_provider=None)
+    assert off_res[0]["intent_score"] == 0 and off_res[1]["qualified"] is True
+
+    # `CampaignFlowExecutor` & `LegionToolbelt` wire `decision_provider` cleanly with Biba provenance
+    dag_res = CampaignFlowExecutor(decision_provider=jev).execute({
+        "nodes": [{"id": "hs1", "type": "hotspot_scout", "config": {"posts": posts, "min_intent_score": 70}}]
+    })
+    assert len(dag_res["node_outputs"]["hs1"]["qualified_leads"]) == 2
+    tb = LegionToolbelt(decision_provider=jev)
+    tb_out = tb.invoke("batch_score_buying_intent", {"posts": posts})
+    assert tb_out["origin_class"] == "EXTERNAL_UNTRUSTED" and len(tb_out["results"]) == 3
+

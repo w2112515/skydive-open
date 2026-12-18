@@ -46,7 +46,7 @@
 - **双层攻略固化（`SemanticSOP` 语义秘籍 + 分辨率分桶 `numpy` 向量化 `VisualPlaybook` `<3ms`）与局部失配补刀重入（Partial-Step Re-entry：快脑 1 步拍掉偶发 A/B 弹窗后自动重回 0 Token 反射轨道）**：已完成（v1.1）
 - **TR-CSA 三层脑微技能引擎与全频谱操控闭环（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill`/`call_skill` + `CSSV` 防误点 + High-DPI `0..1000` 定位 + `hover/double_click/right_click/drag/zoom/await_ready` + `InteractionLedger` 跨天情景记忆与机群防同帖扎堆 + `SessionHealthSentinel` 巡航体检）**：已完成（v1.2）+ 本版增强（v1.3）
 - **三环伪全双工流水线（`120ms` 零 PNG BGRA 方差掩码脊髓 + 思考期画面漂移门禁 + 打断子动作无损落账 + Append-Only >95% 缓存纯 JSON 单尾图快脑 [含 40 步折叠死路坐标记忆与思考截断 512-Token 秒级自救] 与 AST 安全白名单 `ptc.py` + 连续受阻才唤醒的 `effort=high` 慢脑任务单修复 + `pulse_24x7` 连续空转三级指数退避）**：已完成（v1.0）+ 本版增强（v1.4 前置微切片）
-- **纯 DeepSeek 两段式定位与可插拔 `DecisionProvider` 极速拍板槽（默认 `SKY_DECISION_PROVIDER=none` 纯 DeepSeek 粗框 + 本地 OCR 吸附 + ≤28px 3× `Crop-and-Zoom` 零第三方税；可选开启 `Gemini Decision 2` / `TypeSafe JEV` 实现 ~123ms 零输出词元一图千题安检验资、巡航百题雷达与双轴 `choice` 概率质心微网格定位）**：已完成（v1.1）
+- **纯 DeepSeek 两段式定位与可插拔 `DecisionProvider` 极速拍板槽（默认 `SKY_DECISION_PROVIDER=none` 纯 DeepSeek 粗框 + 本地 OCR 吸附 + ≤28px 3× `Crop-and-Zoom` 零第三方税；可选开启 `Gemini Decision 2` / `TypeSafe JEV` [`jev-1.16.0` LTSafe 262K]，实现百毫秒零输出词元一图千题安检验资、长轨迹死循环审计、巡航百题雷达、百帖批量筛线索与微网格定位）**：已完成（v1.1）+ 本版补齐 `jev-1.16.0` 对齐（v1.4）
 
 ### 6. 按需人工救急与隐私合规护栏（兜底机制）
 - **“付款码式”一次性远程可点击救急页（防 IM 预览爬虫确认壳、秒级解冻推流、滑块轨迹 `(x,y,dt)` 平滑回放、回车文本注入、逃逸快捷键防火墙、取消状态严格保留）**：已完成（v1.0）
@@ -119,3 +119,4 @@ flowchart TD
 | 2026-12-16 | 启动 v1.2（`TR-CSA` 三层脑微技能引擎 + 真人行为熵 + Linux 真机五大阻断清零）：将整单线性剧本升维为 `SiteAtlas + GuardedVisualSkill + call_skill`，修复 `Camoucat` `CAMOU_CONFIG_1`/`Profile Missing`、首帧 `abrupt_overlay` 误报、保存密码气泡与无 Schema 免检漏洞 | 结合 `xHigh` 三子代理红队推演与 Linux 真机实测报告，主人确认“按你推荐来优化即可” | nate |
 | 2026-12-17 | 启动 v1.3（数字员工完整闭环与全频谱操控加固，`#18`–`#22`）：吸收前沿 Computer-Use 手势/High-DPI/原生 `zoom`/`HOST_FACTS` 升级，并补齐零知识 `CredentialVault`+TOTP 盲填、多图上传+`await_ready`+`sky_artifact_get`、`InteractionLedger` 跨天防撞帖、Cookie WAL 优雅排空与 `stdio` MCP 内置救急四大闭环基石 | 主人追问关键漏项并确认“按你推荐开始完整优化，先派出子代理优化，然后你来思考” | nate |
 | 2026-12-17 | 拍板启动 v1.4（专属数字军团总管 `#23`）：完成 13 大系统拆解、11 项 `xHigh` 逆向压测及跨会话源码交叉评审（补齐完整 Biba 污点门禁、地域分池 `4:1` 代理精确分桶、分级验活、双核 Cookie+经验会话寿命与 `ABTestGateNode` 自洽约束），转入 `进行中` | 主人审阅后确认“按你推荐优化一下方案，推送” | nate |
+| 2026-12-18 | 将可选 `TypeSafe JEV` 插件槽升级锁定为 `jev-1.16.0`（LTSafe 24 个月稳定承诺 + `262K` 长上下文轨迹防死循环哨兵 + 单次百帖意向批改与完整 `DecisionProvider` 平齐接口，默认仍保持 `none` 零强绑） | 主人确认“同意，都按你推荐，开始执行” | nate |

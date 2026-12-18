@@ -29,6 +29,7 @@ from .grounding import (
     local_box_cache_key,
     normalize_box_01,
 )
+from .planner_deepseek import compact_step_line
 from .pixels import (
     dhash_bytes,
     diff_crop_pair_jpeg,
@@ -1372,7 +1373,21 @@ def _run_task_inner(
                     if risk_gate and kind in ("click", "double_click", "right_click", "drag", "press", "run_code") and merged_state != "risk_action":
                         detail = act.get("target") or act.get("key") or str(act.get("code") or "")[:80]
                         risk_desc = f"{kind} {detail}".strip()
-                    triage = jev.inspect_screen(frame_jpeg, risk_action_desc=risk_desc)
+                    traj_ctx = ""
+                    if len(history) >= 6:
+                        traj_lines = "\n".join(compact_step_line(e) for e in history[-16:])
+                        traj_ctx = f"Goal: {goal}\nRecent steps:\n{traj_lines}"
+                    try:
+                        triage = jev.inspect_screen(
+                            frame_jpeg,
+                            risk_action_desc=risk_desc,
+                            text_context=traj_ctx,
+                        )
+                    except TypeError:
+                        triage = jev.inspect_screen(frame_jpeg, risk_action_desc=risk_desc)
+                    loop_note = "DECISION SENTINEL: Trajectory shows repeated dead-end loop; change approach or escalate."
+                    if float(triage.get("stuck_in_loop_prob", 0.0) or 0.0) >= 0.85 and loop_note not in (focus_hint or ""):
+                        focus_hint = f"{focus_hint}\n{loop_note}".strip() if focus_hint else loop_note
                     st_ans = triage.get("state") or {}
                     if (
                         st_ans

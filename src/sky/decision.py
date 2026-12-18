@@ -31,9 +31,32 @@ from .pixels import prepare_planner_jpeg
 
 GEMINI_DECISIONS_API = "https://generativelanguage.googleapis.com/v1beta/decisions"
 TYPESAFE_JEV_API = "https://api.typesafe.ai/v1/systemone"
+DEFAULT_JEV_LTS_MODEL = "jev-1.16.0"
+_LONG_CONTEXT_AUTO_CHARS = 24_000
 
 MAX_QUESTIONS_PER_CALL = 1000
 MAX_CHOICE_OPTIONS = 255
+
+
+def _validate_decision_endpoint_url(endpoint_url: str, *, label: str) -> str:
+    clean = str(endpoint_url or "").strip()
+    u = urlparse(clean)
+    host_lower = (u.hostname or "").lower().strip("[]")
+    if u.scheme not in ("https", "http") or not host_lower:
+        raise ValueError(f"invalid {label} endpoint_url: {clean!r}")
+    if host_lower in ("169.254.169.254", "metadata.google.internal", "100.100.100.200", "fd00:ec2::254"):
+        raise ValueError("cloud metadata endpoint_url rejected")
+    try:
+        ip_obj = ipaddress.ip_address(host_lower)
+        chk_ip = ip_obj.ipv4_mapped if getattr(ip_obj, "ipv4_mapped", None) is not None else ip_obj
+        if chk_ip.is_link_local or str(chk_ip).lower() in ("100.100.100.200", "fd00:ec2::254"):
+            raise ValueError("cloud metadata / link-local endpoint_url rejected")
+    except ValueError as exc:
+        if "metadata" in str(exc) or "link-local" in str(exc):
+            raise
+    if u.scheme == "http" and host_lower not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"insecure non-HTTPS {label} endpoint_url rejected")
+    return clean
 
 # 51 ticks across 0..100 (step=2, well within 255-option limit while keeping prompt compact ~500 tokens)
 _GRID_TICKS: tuple[int, ...] = tuple(range(0, 101, 2))
@@ -210,27 +233,12 @@ class GeminiDecision2Provider:
         if not self.api_key:
             raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) not set")
         self.model = model or os.environ.get("SKY_GEMINI_DECISION_MODEL", "gemini-decision-2")
-        self.endpoint_url = (
+        self.endpoint_url = _validate_decision_endpoint_url(
             endpoint_url
             or os.environ.get("SKY_GEMINI_DECISIONS_URL")
-            or GEMINI_DECISIONS_API
-        ).strip()
-        u = urlparse(self.endpoint_url)
-        host_lower = (u.hostname or "").lower().strip("[]")
-        if u.scheme not in ("https", "http") or not host_lower:
-            raise ValueError(f"invalid Gemini Decisions endpoint_url: {self.endpoint_url!r}")
-        if host_lower in ("169.254.169.254", "metadata.google.internal", "100.100.100.200", "fd00:ec2::254"):
-            raise ValueError("cloud metadata endpoint_url rejected")
-        try:
-            ip_obj = ipaddress.ip_address(host_lower)
-            chk_ip = ip_obj.ipv4_mapped if getattr(ip_obj, "ipv4_mapped", None) is not None else ip_obj
-            if chk_ip.is_link_local or str(chk_ip).lower() in ("100.100.100.200", "fd00:ec2::254"):
-                raise ValueError("cloud metadata / link-local endpoint_url rejected")
-        except ValueError as exc:
-            if "metadata" in str(exc) or "link-local" in str(exc):
-                raise
-        if u.scheme == "http" and host_lower not in ("127.0.0.1", "localhost", "::1"):
-            raise ValueError("insecure non-HTTPS Gemini Decisions endpoint_url rejected")
+            or GEMINI_DECISIONS_API,
+            label="Gemini Decisions",
+        )
 
         self.timeout = float(timeout)
         self.default_resolution = default_resolution
@@ -532,8 +540,9 @@ class GeminiDecision2Provider:
         check_done: bool = False,
         proposed_result: Any = None,
         risk_action_desc: str = "",
+        text_context: str = "",
     ) -> dict[str, Any]:
-        """Single-pass ~123ms multi-question triage: screen state + optional goal completion + risk action gate."""
+        """Single-pass ~123ms multi-question triage: screen state + done + risk + optional loop check."""
         questions: dict[str, dict[str, Any]] = {
             "screen_state": {
                 "type": "choice",
@@ -561,7 +570,16 @@ class GeminiDecision2Provider:
                     f"operation, account deletion, logout, or financial payment?"
                 ),
             }
-        data = self.ask(image, questions)
+        ctx_clean = str(text_context or "").strip()
+        if ctx_clean:
+            questions["stuck_in_loop"] = {
+                "type": "noul",
+                "instructions": (
+                    "Based on the recent action trajectory and current screen, is the agent stuck repeating "
+                    "dead-end or oscillating actions without making real progress?"
+                ),
+            }
+        data = self.ask(image, questions, text_context=ctx_clean)
         answers = data.get("answers") or {}
         st_ans = answers.get("screen_state") or {}
         out: dict[str, Any] = {
@@ -575,7 +593,52 @@ class GeminiDecision2Provider:
             out["goal_done_prob"] = max(0.0, min(1.0, _safe_float((answers.get("goal_done") or {}).get("noul"), 0.0)))
         if "is_high_risk" in questions:
             out["risk_prob"] = max(0.0, min(1.0, _safe_float((answers.get("is_high_risk") or {}).get("noul"), 0.0)))
+        if "stuck_in_loop" in questions:
+            out["stuck_in_loop_prob"] = max(
+                0.0, min(1.0, _safe_float((answers.get("stuck_in_loop") or {}).get("noul"), 0.0))
+            )
         return out
+
+    def audit_long_trajectory(
+        self,
+        trajectory_text: str,
+        *,
+        goal: str = "",
+        image: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Single-pass audit over a long-horizon step/log trajectory with optional current screenshot."""
+        ctx = f"GOAL: {goal}\n{str(trajectory_text or '').strip()}".strip() if goal else str(trajectory_text or "").strip()
+        if not ctx and image is None:
+            raise ValueError("audit_long_trajectory requires trajectory_text or image")
+        questions = {
+            "stuck_in_loop": {
+                "type": "noul",
+                "instructions": "Is the agent stuck repeating dead-end or ineffective steps without progress?",
+            },
+            "milestone_verified": {
+                "type": "noul",
+                "instructions": "Has the requested goal or current milestone visibly succeeded in this state?",
+            },
+            "recommended_mode": {
+                "type": "choice",
+                "instructions": "Select the optimal next orchestrator action given this long trajectory.",
+                "criteria": {
+                    "continue_fast": "Continue executing fast brain steps cleanly.",
+                    "escalate_strategist": "Wake slow high-effort strategist to repair the plan/approach.",
+                    "request_human_rescue": "Escalate to human operator for CAPTCHA, login, or destructive gate.",
+                    "complete_done": "Goal is verified complete and ready to close.",
+                },
+            },
+        }
+        data = self.ask(image, questions, text_context=ctx)
+        ans = data.get("answers") or {}
+        rec = ans.get("recommended_mode") or {}
+        return {
+            "stuck_in_loop_prob": max(0.0, min(1.0, _safe_float((ans.get("stuck_in_loop") or {}).get("noul"), 0.0))),
+            "milestone_verified_prob": max(0.0, min(1.0, _safe_float((ans.get("milestone_verified") or {}).get("noul"), 0.0))),
+            "recommended_mode": str(rec.get("choice") or "continue_fast"),
+            "mode_confidence": max(0.0, min(1.0, _safe_float(rec.get("confidence"), 0.0))),
+        }
 
     def evaluate_watch_signals(
         self,
@@ -636,56 +699,129 @@ class GeminiDecision2Provider:
 
 
 class TypeSafeJevProvider:
-    """Backward-compatible TypeSafe SystemOne (`Jev`) adapter conforming to `DecisionProvider`."""
+    """LTSafe `jev-1.16.0` SystemOne (`Jev`) adapter with 262K long-context & full `DecisionProvider` parity."""
 
     provider_name = "typesafe_jev"
 
-    def __init__(self, api_key: str | None = None, model: str = "jev-latest", timeout: float = 60.0):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        timeout: float = 60.0,
+        *,
+        endpoint_url: str | None = None,
+        long_context: bool = False,
+    ):
         self.api_key = api_key or os.environ.get("TYPESAFE_API_KEY")
         if not self.api_key:
             raise RuntimeError("TYPESAFE_API_KEY not set")
-        self.model = model
-        self.timeout = timeout
+        self.model = (model or os.environ.get("SKY_JEV_MODEL") or DEFAULT_JEV_LTS_MODEL).strip()
+        self.endpoint_url = _validate_decision_endpoint_url(
+            endpoint_url or os.environ.get("SKY_TYPESAFE_API_URL") or TYPESAFE_JEV_API,
+            label="TypeSafe JEV",
+        )
+        self.long_context = bool(long_context)
+        self.timeout = float(timeout)
         self.session = _http_session()
         self._usage_lock = threading.Lock()
         self.usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
 
-    def ask(self, image: bytes, questions: dict, *, part: str = "frame", **kwargs) -> dict:
+    def ask(
+        self,
+        image: bytes | None,
+        questions: dict,
+        *,
+        part: str = "frame",
+        text_context: str = "",
+        long_context: bool | None = None,
+        **kwargs,
+    ) -> dict:
         del kwargs
         if not isinstance(questions, dict) or not questions:
             raise ValueError("questions must be a non-empty dict")
-        is_jpeg = len(image) >= 3 and image[:3] == b"\xff\xd8\xff"
+
+        passthrough_answers: dict[str, Any] = {}
+        active_questions: dict[str, dict[str, Any]] = {}
+        for qid, spec in questions.items():
+            if not isinstance(spec, dict):
+                raise ValueError(f"question {qid!r} spec must be a dict")
+            if str(spec.get("type") or "").lower() == "choice":
+                crit = spec.get("criteria")
+                if isinstance(crit, dict) and len(crit) == 1:
+                    only_k = next(iter(crit))
+                    passthrough_answers[qid] = {
+                        "type": "choice",
+                        "choice": only_k,
+                        "probabilities": {only_k: 1.0},
+                        "confidence": 1.0,
+                    }
+                    continue
+            active_questions[qid] = spec
+
+        if not active_questions:
+            return {"answers": passthrough_answers, "usage": {"input_tokens": 0, "output_tokens": 0}}
+
+        _validate_questions_batch(active_questions)
+
+        ctx_clean = str(text_context or "").strip()
+        if image is None and not ctx_clean:
+            raise ValueError("Decision request requires at least an image or non-empty text_context")
+
+        use_long_ctx = self.long_context if long_context is None else bool(long_context)
+        if len(ctx_clean) >= _LONG_CONTEXT_AUTO_CHARS:
+            use_long_ctx = True
+
+        headers: dict[str, str] = {"Authorization": f"Bearer {self.api_key}"}
+        if use_long_ctx:
+            headers["TypeSafe-Danger-Zone-Long-Context"] = "true"
+
+        is_jpeg = bool(image is not None and len(image) >= 3 and image[:3] == b"\xff\xd8\xff")
         fname, fmime = ("frame.jpg", "image/jpeg") if is_jpeg else ("frame.png", "image/png")
 
-        items = list(questions.items())
-        merged_answers: dict[str, Any] = {}
+        items = list(active_questions.items())
+        merged_answers: dict[str, Any] = dict(passthrough_answers)
         total_in = 0
         total_out = 0
         for off in range(0, len(items), MAX_QUESTIONS_PER_CALL):
             chunk_q = dict(items[off:off + MAX_QUESTIONS_PER_CALL])
-            request = {
-                "model": self.model,
-                "state": {"shot": "frame-1"},
-                "assets": {"frame-1": {"type": "image", "part": part}},
-                "questions": chunk_q,
-            }
-            r = self.session.post(
-                TYPESAFE_JEV_API,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "TypeSafe-Danger-Zone-Images": "true",
-                },
-                files={
-                    "request": (None, json.dumps(request), "application/json"),
-                    part: (fname, image, fmime),
-                },
-                timeout=self.timeout,
-            )
+            if image is not None:
+                req_headers = dict(headers)
+                req_headers["TypeSafe-Danger-Zone-Images"] = "true"
+                state_obj: dict[str, Any] = {"shot": "frame-1"}
+                if ctx_clean:
+                    state_obj["context"] = ctx_clean
+                request = {
+                    "model": self.model,
+                    "state": state_obj,
+                    "assets": {"frame-1": {"type": "image", "part": part}},
+                    "questions": chunk_q,
+                }
+                r = self.session.post(
+                    self.endpoint_url,
+                    headers=req_headers,
+                    files={
+                        "request": (None, json.dumps(request), "application/json"),
+                        part: (fname, image, fmime),
+                    },
+                    timeout=self.timeout,
+                )
+            else:
+                request = {
+                    "model": self.model,
+                    "state": ctx_clean,
+                    "questions": chunk_q,
+                }
+                r = self.session.post(
+                    self.endpoint_url,
+                    headers=headers,
+                    json=request,
+                    timeout=self.timeout,
+                )
             r.raise_for_status()
             data = r.json()
             u = data.get("usage") or {}
-            in_tok = int(u.get("input_tokens") or 0)
-            out_tok = int(u.get("output_tokens") or 0)
+            in_tok = int(u.get("input_tokens") or u.get("inputTokenCount") or 0)
+            out_tok = int(u.get("output_tokens") or u.get("outputTokenCount") or 0)
             total_in += in_tok
             total_out += out_tok
             with self._usage_lock:
@@ -697,18 +833,213 @@ class TypeSafeJevProvider:
                 merged_answers.update(ans_map)
         return {"answers": merged_answers, "usage": {"input_tokens": total_in, "output_tokens": total_out}}
 
-    def box(self, image: bytes, instructions: str) -> dict:
-        data = self.ask(image, {"target": {"type": "box", "instructions": instructions}})
+    def box(self, image: bytes, instructions: str, *, text_context: str = "") -> dict:
+        data = self.ask(
+            image,
+            {"target": {"type": "box", "instructions": instructions}},
+            text_context=text_context,
+        )
         return (data.get("answers") or {}).get("target") or {"box": None, "confidence": 0.0}
 
-    def noul(self, image: bytes, instructions: str) -> float:
-        data = self.ask(image, {"q": {"type": "noul", "instructions": instructions}})
+    def noul(self, image: bytes | None, instructions: str, *, text_context: str = "") -> float:
+        data = self.ask(
+            image,
+            {"q": {"type": "noul", "instructions": instructions}},
+            text_context=text_context,
+        )
         ans = (data.get("answers") or {}).get("q") or {}
         return max(0.0, min(1.0, _safe_float(ans.get("noul"), 0.0)))
 
-    def choice(self, image: bytes, instructions: str, criteria: dict) -> dict:
-        data = self.ask(image, {"q": {"type": "choice", "instructions": instructions, "criteria": criteria}})
+    def choice(
+        self,
+        image: bytes | None,
+        instructions: str,
+        criteria: dict[str, str],
+        *,
+        text_context: str = "",
+    ) -> dict[str, Any]:
+        data = self.ask(
+            image,
+            {"q": {"type": "choice", "instructions": instructions, "criteria": criteria}},
+            text_context=text_context,
+        )
+        ans = dict((data.get("answers") or {}).get("q") or {})
+        probs = ans.get("probabilities") if isinstance(ans.get("probabilities"), dict) else {}
+        winner = ans.get("choice")
+        if winner is None and probs:
+            winner = max(probs.items(), key=lambda kv: _safe_float(kv[1], 0.0))[0]
+        conf = ans.get("confidence")
+        if conf is None:
+            conf = _safe_float(probs.get(winner), 0.0) if (winner in probs) else 0.0
+        return {
+            "choice": winner,
+            "confidence": max(0.0, min(1.0, _safe_float(conf, 0.0))),
+            "probabilities": {str(k): _safe_float(v, 0.0) for k, v in probs.items()},
+        }
+
+    def score(
+        self,
+        image: bytes | None,
+        instructions: str,
+        levels: list[str],
+        *,
+        text_context: str = "",
+    ) -> dict[str, Any]:
+        data = self.ask(
+            image,
+            {"q": {"type": "score", "instructions": instructions, "levels": list(levels)}},
+            text_context=text_context,
+        )
         return dict((data.get("answers") or {}).get("q") or {})
+
+    def locate_in_reticle_crop(
+        self,
+        crop_grid_jpeg: bytes,
+        target: str,
+    ) -> dict[str, float] | None:
+        """Single-pass zoomed crop localization via Jev 1.16 `present` (`noul`) + `box`."""
+        questions = {
+            "present": {
+                "type": "noul",
+                "instructions": f"Is the clickable UI element '{target}' visibly present inside this cropped image?",
+            },
+            "target_box": {
+                "type": "box",
+                "instructions": f"Locate the tight bounding box of the clickable UI element: {target}",
+            },
+        }
+        data = self.ask(crop_grid_jpeg, questions)
+        answers = data.get("answers") or {}
+        p_present = _safe_float((answers.get("present") or {}).get("noul"), 0.0)
+        if p_present < 0.35:
+            return None
+        box_ans = answers.get("target_box") or {}
+        b = box_ans.get("box") if isinstance(box_ans, dict) else None
+        if isinstance(b, dict) and all(k in b for k in ("left", "right", "top", "bottom")):
+            gx = max(0.0, min(100.0, ((float(b["left"]) + float(b["right"])) / 2.0) * 100.0))
+            gy = max(0.0, min(100.0, ((float(b["top"]) + float(b["bottom"])) / 2.0) * 100.0))
+            b_conf = max(0.0, min(1.0, _safe_float(box_ans.get("confidence"), 0.8)))
+            joint_conf = round(min(1.0, math.sqrt(max(0.0, b_conf) * max(0.0, p_present)) * min(1.0, p_present + 0.15)), 4)
+            return {"gx": round(gx, 3), "gy": round(gy, 3), "confidence": joint_conf}
+        return None
+
+    def inspect_screen(
+        self,
+        image: bytes,
+        *,
+        goal: str = "",
+        check_done: bool = False,
+        proposed_result: Any = None,
+        risk_action_desc: str = "",
+        text_context: str = "",
+    ) -> dict[str, Any]:
+        """Single-pass multi-question triage: screen state + goal completion + risk + optional loop detection."""
+        questions: dict[str, dict[str, Any]] = {
+            "screen_state": {
+                "type": "choice",
+                "instructions": "Classify the current operational state of this browser/desktop screen.",
+                "criteria": SCREEN_STATE_CRITERIA,
+            }
+        }
+        if check_done and goal:
+            res_note = (
+                f" Proposed extracted result: {json.dumps(proposed_result, ensure_ascii=False)[:400]}"
+                if proposed_result is not None else ""
+            )
+            questions["goal_done"] = {
+                "type": "noul",
+                "instructions": (
+                    f"Does this screenshot visibly confirm that the task goal has been completed without "
+                    f"pending errors or unsolved challenges? Goal: {goal}.{res_note}"
+                ),
+            }
+        if risk_action_desc:
+            questions["is_high_risk"] = {
+                "type": "noul",
+                "instructions": (
+                    f"Would executing '{risk_action_desc}' on this screen trigger an irreversible destructive "
+                    f"operation, account deletion, logout, or financial payment?"
+                ),
+            }
+        ctx_clean = str(text_context or "").strip()
+        if ctx_clean:
+            questions["stuck_in_loop"] = {
+                "type": "noul",
+                "instructions": (
+                    "Based on the recent action trajectory and current screen, is the agent stuck repeating "
+                    "dead-end or oscillating actions without making real progress?"
+                ),
+            }
+        data = self.ask(image, questions, text_context=ctx_clean)
+        answers = data.get("answers") or {}
+        st_ans = answers.get("screen_state") or {}
+        probs = st_ans.get("probabilities") if isinstance(st_ans.get("probabilities"), dict) else {}
+        choice_val = st_ans.get("choice") or "normal"
+        conf_val = st_ans.get("confidence")
+        if conf_val is None and isinstance(probs, dict):
+            conf_val = _safe_float(probs.get(choice_val), 0.0)
+        out: dict[str, Any] = {
+            "state": {
+                "choice": choice_val,
+                "confidence": max(0.0, min(1.0, _safe_float(conf_val, 0.0))),
+                "probabilities": probs,
+            }
+        }
+        if "goal_done" in questions:
+            out["goal_done_prob"] = max(0.0, min(1.0, _safe_float((answers.get("goal_done") or {}).get("noul"), 0.0)))
+        if "is_high_risk" in questions:
+            out["risk_prob"] = max(0.0, min(1.0, _safe_float((answers.get("is_high_risk") or {}).get("noul"), 0.0)))
+        if "stuck_in_loop" in questions:
+            out["stuck_in_loop_prob"] = max(
+                0.0, min(1.0, _safe_float((answers.get("stuck_in_loop") or {}).get("noul"), 0.0))
+            )
+        return out
+
+    def audit_long_trajectory(
+        self,
+        trajectory_text: str,
+        *,
+        goal: str = "",
+        image: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Single-pass audit over a long-horizon trajectory (`262K` opt-in long-context via `jev-1.16.0`)."""
+        ctx = f"GOAL: {goal}\n{str(trajectory_text or '').strip()}".strip() if goal else str(trajectory_text or "").strip()
+        if not ctx and image is None:
+            raise ValueError("audit_long_trajectory requires trajectory_text or image")
+        questions = {
+            "stuck_in_loop": {
+                "type": "noul",
+                "instructions": "Is the agent stuck repeating dead-end or ineffective steps without progress?",
+            },
+            "milestone_verified": {
+                "type": "noul",
+                "instructions": "Has the requested goal or current milestone visibly succeeded in this state?",
+            },
+            "recommended_mode": {
+                "type": "choice",
+                "instructions": "Select the optimal next orchestrator action given this long trajectory.",
+                "criteria": {
+                    "continue_fast": "Continue executing fast brain steps cleanly.",
+                    "escalate_strategist": "Wake slow high-effort strategist to repair the plan/approach.",
+                    "request_human_rescue": "Escalate to human operator for CAPTCHA, login, or destructive gate.",
+                    "complete_done": "Goal is verified complete and ready to close.",
+                },
+            },
+        }
+        data = self.ask(image, questions, text_context=ctx, long_context=True)
+        ans = data.get("answers") or {}
+        rec = ans.get("recommended_mode") or {}
+        rec_probs = rec.get("probabilities") if isinstance(rec.get("probabilities"), dict) else {}
+        rec_choice = str(rec.get("choice") or "continue_fast")
+        rec_conf = rec.get("confidence")
+        if rec_conf is None and isinstance(rec_probs, dict):
+            rec_conf = _safe_float(rec_probs.get(rec_choice), 0.0)
+        return {
+            "stuck_in_loop_prob": max(0.0, min(1.0, _safe_float((ans.get("stuck_in_loop") or {}).get("noul"), 0.0))),
+            "milestone_verified_prob": max(0.0, min(1.0, _safe_float((ans.get("milestone_verified") or {}).get("noul"), 0.0))),
+            "recommended_mode": rec_choice,
+            "mode_confidence": max(0.0, min(1.0, _safe_float(rec_conf, 0.0))),
+        }
 
     def evaluate_watch_signals(
         self,
@@ -718,7 +1049,6 @@ class TypeSafeJevProvider:
         threshold: float = 0.65,
         site: str = "",
     ) -> dict[str, Any]:
-        del site
         clean_sigs = [str(s).strip() for s in (signals or []) if str(s).strip()]
         if not clean_sigs:
             return {
@@ -737,7 +1067,8 @@ class TypeSafeJevProvider:
         }
         for i, s in enumerate(clean_sigs):
             questions[f"sig_{i}"] = {"type": "noul", "instructions": s}
-        data = self.ask(image, questions)
+        ctx = f"Target site feed screenshot: {site}" if site else ""
+        data = self.ask(image, questions, text_context=ctx)
         answers = data.get("answers") or {}
         st_ans = answers.get("__screen_state__") or {}
         matched = []

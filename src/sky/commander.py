@@ -322,6 +322,92 @@ def score_buying_intent(
     }
 
 
+def batch_score_buying_intent(
+    posts: list[dict[str, Any]],
+    *,
+    target_keywords: list[str] | None = None,
+    negative_terms: list[str] | None = None,
+    decision_provider: Any = None,
+) -> list[dict[str, Any]]:
+    """Score N posts offline via Stage-1 filter + optional single-pass `DecisionProvider` (`jev-1.16.0` / Gemini)."""
+    if not isinstance(posts, list):
+        raise TypeError("posts must be a list")
+
+    baseline = [
+        score_buying_intent(p, target_keywords=target_keywords, negative_terms=negative_terms)
+        for p in posts
+    ]
+    if decision_provider is None or not hasattr(decision_provider, "ask"):
+        return baseline
+
+    survivor_idxs = [i for i, r in enumerate(baseline) if not r.get("filtered_reason")]
+    if not survivor_idxs:
+        return baseline
+
+    # 2 questions per post -> up to 450 posts safely within MAX_QUESTIONS_PER_CALL (1,000)
+    chunk_size = 250
+    for off in range(0, len(survivor_idxs), chunk_size):
+        chunk = survivor_idxs[off:off + chunk_size]
+        lines: list[str] = []
+        questions: dict[str, dict[str, Any]] = {}
+        for idx in chunk:
+            p = posts[idx]
+            title = str(p.get("title") or "").strip()[:180]
+            body = str(p.get("body") or p.get("text") or p.get("content") or "").strip()[:420]
+            lines.append(f"[POST {idx}] title={title} | body={body}")
+            questions[f"p{idx}_qualified"] = {
+                "type": "noul",
+                "instructions": (
+                    f"Does [POST {idx}] clearly show a real buyer persona describing an operational pain "
+                    f"and actively seeking tool/vendor recommendations?"
+                ),
+            }
+            questions[f"p{idx}_high_urgency"] = {
+                "type": "noul",
+                "instructions": (
+                    f"Does [POST {idx}] express urgent purchase timing, explicit budget, or active competitor switching?"
+                ),
+            }
+        digest = "\n".join(lines)
+        try:
+            resp = decision_provider.ask(
+                None,
+                questions,
+                text_context=digest,
+                long_context=(len(digest) >= 24_000),
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        answers = resp.get("answers") or {} if isinstance(resp, dict) else {}
+        for idx in chunk:
+            q_ans = answers.get(f"p{idx}_qualified") or {}
+            u_ans = answers.get(f"p{idx}_high_urgency") or {}
+            raw_q = q_ans.get("noul")
+            if raw_q is None:
+                continue
+            p_qual = max(0.0, min(1.0, float(raw_q)))
+            raw_u = u_ans.get("noul")
+            p_urg = max(0.0, min(1.0, float(raw_u if raw_u is not None else 0.0)))
+            cal_score = max(0, min(100, int(round(p_qual * 78.0 + p_urg * 22.0))))
+            base_score = int(baseline[idx]["intent_score"])
+            final_score = max(base_score, cal_score) if p_qual >= 0.60 else min(base_score, 59)
+            qual = bool(p_qual >= 0.60)
+            reasons = list(baseline[idx]["reasons"])
+            if "decision_provider_calibrated" not in reasons:
+                reasons.append("decision_provider_calibrated")
+            baseline[idx] = {
+                "intent_score": final_score,
+                "qualified": qual,
+                "reasons": reasons,
+                "high_priority": bool(qual and final_score >= 85),
+                "filtered_reason": "",
+                "jev_calibrated": True,
+                "qualified_prob": round(p_qual, 4),
+                "urgency_prob": round(p_urg, 4),
+            }
+    return baseline
+
+
 def evaluate_promo_policy(community_rules_text: str, site: str = "") -> dict[str, Any]:
     """Detect strict anti-promotion community rules and return public-reply policy."""
     text = str(community_rules_text or "").strip()
@@ -1069,10 +1155,12 @@ class CampaignFlowExecutor:
         *,
         publish_router: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         media_provider: MediaGenProvider | None = None,
+        decision_provider: Any = None,
         auto_rewrite_same_platform_scale: bool = False,
     ) -> None:
         self.publish_router = publish_router
         self.media_provider = media_provider
+        self.decision_provider = decision_provider
         self.auto_rewrite_same_platform_scale = auto_rewrite_same_platform_scale
 
     @staticmethod
@@ -1116,13 +1204,14 @@ class CampaignFlowExecutor:
                 keywords = cfg.get("target_keywords")
                 neg_terms = cfg.get("negative_terms")
                 min_score = int(cfg.get("min_intent_score", 60))
+                scored_rows = batch_score_buying_intent(
+                    list(posts),
+                    target_keywords=keywords,
+                    negative_terms=neg_terms,
+                    decision_provider=self.decision_provider,
+                )
                 scored: list[dict[str, Any]] = []
-                for p in posts:
-                    res = score_buying_intent(
-                        p,
-                        target_keywords=keywords,
-                        negative_terms=neg_terms,
-                    )
+                for p, res in zip(posts, scored_rows):
                     if res["qualified"] and res["intent_score"] >= min_score:
                         scored.append({"post": p, "intent": res})
                 out = {"total_scanned": len(posts), "qualified_leads": scored}
@@ -1325,11 +1414,16 @@ class LegionToolbelt:
         brand_md: str = "",
         media_provider: MediaGenProvider | None = None,
         dag_executor: CampaignFlowExecutor | None = None,
+        decision_provider: Any = None,
     ) -> None:
         self.mandate = mandate or LegionMandate()
         self.brand_md = str(brand_md or "")[: self.mandate.max_brand_chars]
         self.media_provider = media_provider
-        self.dag_executor = dag_executor or CampaignFlowExecutor(media_provider=media_provider)
+        self.decision_provider = decision_provider
+        self.dag_executor = dag_executor or CampaignFlowExecutor(
+            media_provider=media_provider,
+            decision_provider=decision_provider,
+        )
         self.audit_log: list[dict[str, Any]] = []
         self.human_questions: list[dict[str, Any]] = []
         self.observe_queue: list[dict[str, Any]] = []
@@ -1411,6 +1505,15 @@ class LegionToolbelt:
             # Tag any scouted external output with EXTERNAL_UNTRUSTED provenance
             res["origin_class"] = "EXTERNAL_UNTRUSTED"
             return res
+
+        if tname == "batch_score_buying_intent":
+            res_list = batch_score_buying_intent(
+                list(params.get("posts") or []),
+                target_keywords=params.get("target_keywords"),
+                negative_terms=params.get("negative_terms"),
+                decision_provider=self.decision_provider,
+            )
+            return {"results": res_list, "origin_class": "EXTERNAL_UNTRUSTED"}
 
         if tname == "evaluate_promo_policy":
             res_p = evaluate_promo_policy(
