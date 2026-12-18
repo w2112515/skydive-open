@@ -487,6 +487,41 @@ class DualTierSlotManager:
                 spawned += 1
         return spawned
 
+    @staticmethod
+    def _resolve_container_user_and_chown(*paths: Path) -> str:
+        """Keep Docker slots non-root (`10001:10001` `skyuser`) even when the host daemon runs as `root` (`0:0`)."""
+        if not hasattr(os, "getuid") or not hasattr(os, "getgid"):
+            return "10001:10001"
+        uid = os.getuid()
+        gid = os.getgid()
+        if uid != 0:
+            return f"{uid}:{gid}"
+        target_uid, target_gid = 10001, 10001
+        for p in paths:
+            if p is None or not p.exists():
+                continue
+            try:
+                os.chown(p, target_uid, target_gid)
+            except OSError:
+                pass
+            if p.is_dir():
+                for cur_r, dirs, files in os.walk(p):
+                    try:
+                        os.chown(cur_r, target_uid, target_gid)
+                    except OSError:
+                        pass
+                    for d in dirs:
+                        try:
+                            os.chown(os.path.join(cur_r, d), target_uid, target_gid)
+                        except OSError:
+                            pass
+                    for f in files:
+                        try:
+                            os.chown(os.path.join(cur_r, f), target_uid, target_gid)
+                        except OSError:
+                            pass
+        return f"{target_uid}:{target_gid}"
+
     def _spawn_one_warm_standby(self, *, width: int = 1366, height: int = 768) -> dict[str, Any]:
         warm_id = f"warm-{secrets.token_hex(4)}"
         disp_num = self._alloc_display_num()
@@ -503,7 +538,11 @@ class DualTierSlotManager:
         host_link = self.host_x11_dir / f"X{disp_num}"
         xsock = x11_dir / f"X{disp_num}"
         cname = f"sky-{warm_id}"
-        uid_gid = f"{os.getuid()}:{os.getgid()}"
+        uid_gid = self._resolve_container_user_and_chown(x11_dir, ws_dir)
+        try:
+            os.chmod(proxy_dir, 0o755)
+        except OSError:
+            pass
         mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "1536m")
         swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "2048m")
         tmpfs_size = os.environ.get("SKY_SLOT_TMPFS_SIZE", "384m")
@@ -519,6 +558,8 @@ class DualTierSlotManager:
             "--memory", mem_limit,
             "--memory-swap", swap_limit,
             "-e", "HOME=/tmp/skyhome",
+            "-e", "XDG_CACHE_HOME=/tmp/skyhome/.cache",
+            "-e", "XDG_CONFIG_HOME=/tmp/skyhome/.config",
             "-e", "XDG_DOWNLOAD_DIR=/workspace/media",
             "-e", f"SKY_WIDTH={width}",
             "-e", f"SKY_HEIGHT={height}",
@@ -671,12 +712,15 @@ class DualTierSlotManager:
                 if (profile.browser_engine or "chromium").lower() == "chromium":
                     ensure_chromium_clean_prefs(staged_bdir)
                 cam_cfg = self._prepare_camoufox_prefs(staged_bdir, profile, in_container_proxy)
+                self._resolve_container_user_and_chown(warm_item["x11_dir"], staged_bdir, staged_mdir)
 
                 browser_cmd = self._container_browser_cmd(
                     profile, in_container_proxy, url, restore_session=restore_session
                 )
                 exec_env = [
                     "-e", "HOME=/tmp/skyhome",
+                    "-e", "XDG_CACHE_HOME=/tmp/skyhome/.cache",
+                    "-e", "XDG_CONFIG_HOME=/tmp/skyhome/.config",
                     "-e", "XDG_DOWNLOAD_DIR=/workspace/media",
                     "-e", f"DISPLAY=:{lease.display_num}",
                     "-e", f"TZ={profile.timezone_id or 'UTC'}",
@@ -747,6 +791,8 @@ class DualTierSlotManager:
 
             env_flags = [
                 "-e", "HOME=/tmp/skyhome",
+                "-e", "XDG_CACHE_HOME=/tmp/skyhome/.cache",
+                "-e", "XDG_CONFIG_HOME=/tmp/skyhome/.config",
                 "-e", "XDG_DOWNLOAD_DIR=/workspace/media",
                 "-e", f"SKY_WIDTH={lease.width}",
                 "-e", f"SKY_HEIGHT={lease.height}",
@@ -762,7 +808,11 @@ class DualTierSlotManager:
                     "-e", "NO_PROXY=localhost,127.0.0.1",
                 ]
 
-            uid_gid = f"{os.getuid()}:{os.getgid()}"
+            uid_gid = self._resolve_container_user_and_chown(x11_dir, bdir, mdir)
+            try:
+                os.chmod(proxy_dir, 0o755)
+            except OSError:
+                pass
             mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "1536m")
             swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "2048m")
             cmd = [

@@ -994,4 +994,45 @@ def test_round4_destructive_click_veto_blocks_delete_account(tmp_path, monkeypat
         store.close()
 
 
+def test_round5_camoufox_docker_xdg_cache_webgl_ua_and_direct_proxy_ssrf_guard(tmp_path: Path, monkeypatch):
+    import asyncio
+    import json
+    import pytest
+    from sky.desktop import configure_camoufox_profile_dir
+    from sky.proxy import _open_direct_validated, _parse_upstream
+    from sky.slot_executor import DualTierSlotManager
+
+    # 1. `configure_camoufox_profile_dir` emits consistent C++ HTTP + JS User-Agent, dual WebGL keys, and X11 GLX prefs
+    mac_dir = tmp_path / "mac_prof"
+    mac_json, _ = configure_camoufox_profile_dir(mac_dir, width=1440, height=900, os_fingerprint="macos")
+    mac_cfg = json.loads(mac_json)
+    assert "Macintosh; Intel Mac OS X 10.15" in mac_cfg["navigator.userAgent"]
+    assert mac_cfg["headers.User-Agent"] == mac_cfg["navigator.userAgent"]
+    assert mac_cfg["webGl:vendor"] == "Apple Inc." and mac_cfg["webgl:renderer"] == "Apple M2"
+    mac_ujs = (mac_dir / "user.js").read_text(encoding="utf-8")
+    assert '"webgl.force-enabled", true' in mac_ujs
+    assert '"gfx.x11-egl.force-disabled", true' in mac_ujs
+
+    win_dir = tmp_path / "win_prof"
+    win_json, _ = configure_camoufox_profile_dir(win_dir, width=1536, height=864, os_fingerprint="windows")
+    win_cfg = json.loads(win_json)
+    assert "Windows NT 10.0; Win64; x64" in win_cfg["navigator.userAgent"]
+    assert "Direct3D11" in win_cfg["webGl:renderer"] and "Direct3D11" in win_cfg["webgl:renderer"]
+
+    # 2. `Dockerfile.camoufox` & `DualTierSlotManager` keep `XDG_CACHE_HOME=/tmp/skyhome/.cache` writable for non-root `10001`
+    df_cam = (Path(__file__).resolve().parents[1] / "Dockerfile.camoufox").read_text(encoding="utf-8")
+    assert "ENV XDG_CACHE_HOME=/tmp/skyhome/.cache" in df_cam
+    monkeypatch.setattr("os.getuid", lambda: 0, raising=False)
+    monkeypatch.setattr("os.getgid", lambda: 0, raising=False)
+    monkeypatch.setattr("os.chown", lambda *_a, **_kw: None, raising=False)
+    assert DualTierSlotManager._resolve_container_user_and_chown(mac_dir) == "10001:10001"
+
+    # 3. `direct://` proxy upstream parses cleanly while blocking loopback/private DNS-rebinding SSRF
+    assert _parse_upstream("direct://")[0] == "direct"
+    monkeypatch.delenv("SKY_PROXY_ALLOW_LOCALHOST", raising=False)
+    with pytest.raises(PermissionError):
+        asyncio.run(_open_direct_validated("127.0.0.1", 80, connect_timeout=1.0))
+
+
+
 

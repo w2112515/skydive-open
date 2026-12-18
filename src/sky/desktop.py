@@ -280,35 +280,52 @@ def configure_camoufox_profile_dir(
     bpath = Path(bdir)
     bpath.mkdir(parents=True, exist_ok=True)
     os_fp = (os_fingerprint or "macos").lower()
+    gecko_ver = os.environ.get("SKY_CAMOUFOX_RV_VERSION", "159.0").strip() or "159.0"
     if os_fp == "windows":
+        nav_ua = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{gecko_ver}) Gecko/20100101 Firefox/{gecko_ver}"
+        nav_app_ver = "5.0 (Windows)"
         nav_platform = "Win32"
         nav_oscpu = "Windows NT 10.0; Win64; x64"
         webgl_vendor = "Google Inc. (Intel)"
         webgl_renderer = "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"
     elif os_fp == "linux":
+        nav_ua = f"Mozilla/5.0 (X11; Linux x86_64; rv:{gecko_ver}) Gecko/20100101 Firefox/{gecko_ver}"
+        nav_app_ver = "5.0 (X11)"
         nav_platform = "Linux x86_64"
         nav_oscpu = "Linux x86_64"
         webgl_vendor = "Intel"
         webgl_renderer = "Mesa Intel(R) UHD Graphics (TGL GT2)"
     else:
         os_fp = "macos"
+        nav_ua = f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{gecko_ver}) Gecko/20100101 Firefox/{gecko_ver}"
+        nav_app_ver = "5.0 (Macintosh)"
         nav_platform = "MacIntel"
         nav_oscpu = "Intel Mac OS X 10.15"
         webgl_vendor = "Apple Inc."
         webgl_renderer = "Apple M2"
 
     loc = locale or "en-US"
+    lang_primary = loc.split("-")[0]
     cam_config = {
+        "navigator.userAgent": nav_ua,
+        "headers.User-Agent": nav_ua,
+        "navigator.appVersion": nav_app_ver,
         "navigator.platform": nav_platform,
         "navigator.oscpu": nav_oscpu,
+        "navigator.language": loc,
+        "headers.Accept-Language": f"{loc},{lang_primary};q=0.9",
         "navigator.hardwareConcurrency": 8,
         "screen.width": int(width),
         "screen.height": int(height),
         "screen.availWidth": int(width),
         "screen.availHeight": max(400, int(height) - 28),
+        "window.outerWidth": int(width),
+        "window.outerHeight": int(height),
         "webGl:vendor": webgl_vendor,
         "webGl:renderer": webgl_renderer,
-        "locale:language": loc.split("-")[0],
+        "webgl:vendor": webgl_vendor,
+        "webgl:renderer": webgl_renderer,
+        "locale:language": lang_primary,
         "locale:region": (loc.split("-")[1] if "-" in loc else "US"),
         "timezone": timezone_id or "America/New_York",
     }
@@ -331,9 +348,13 @@ def configure_camoufox_profile_dir(
         "application/vnd.ms-excel,image/png,image/jpeg,image/webp,video/mp4"
     )
     existing_lines.extend([
+        f'user_pref("general.useragent.override", "{nav_ua}"); {marker}',
         f'user_pref("general.platform.override", "{nav_platform}"); {marker}',
         f'user_pref("general.oscpu.override", "{nav_oscpu}"); {marker}',
         f'user_pref("privacy.resistFingerprinting", false); {marker}',
+        f'user_pref("webgl.disabled", false); {marker}',
+        f'user_pref("webgl.force-enabled", true); {marker}',
+        f'user_pref("gfx.x11-egl.force-disabled", true); {marker}',
         f'user_pref("browser.download.folderList", 2); {marker}',
         f'user_pref("browser.download.dir", "{dl_escaped}"); {marker}',
         f'user_pref("browser.download.useDownloadDir", true); {marker}',

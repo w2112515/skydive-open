@@ -1203,7 +1203,8 @@ def test_docker_x11_display_warm_pool_camoufox_flags_and_wcag_contrast(tmp_path:
         assert desktop_displays[-1] == f":{lease.display_num}"
         assert (host_x11 / f"X{lease.display_num}").is_symlink()
         assert any(c[:3] == ["docker", "exec", "-d"] for c in docker_calls)
-        assert f"--user={os.getuid()}:{os.getgid()}" in " ".join(docker_calls[0]) or f"{os.getuid()}:{os.getgid()}" in docker_calls[0]
+        expected_ug = "10001:10001" if os.getuid() == 0 else f"{os.getuid()}:{os.getgid()}"
+        assert f"--user={expected_ug}" in " ".join(docker_calls[0]) or expected_ug in docker_calls[0]
 
         # Simulate browser updating Cookies inside warm workspace, then release -> synced back to persistent dir!
         assert lease.staged_workspace is not None

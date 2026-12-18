@@ -82,15 +82,47 @@ def _shannon_entropy(text: str) -> float:
 
 
 def _parse_upstream(url: str) -> tuple[str, str, int, str | None, str | None]:
-    u = urlparse(url)
+    raw = (url or "").strip()
+    if raw.lower() in ("direct", "direct://"):
+        return "direct", "", 0, None, None
+    u = urlparse(raw)
     scheme = (u.scheme or "").lower()
     if scheme not in ("http", "https", "socks5", "socks5h"):
-        raise ValueError(f"Proxy gateway expects http(s):// or socks5:// upstream, got {url!r}")
+        raise ValueError(f"Proxy gateway expects direct://, http(s)://, or socks5:// upstream, got {url!r}")
     if not u.hostname or not u.port:
         raise ValueError(f"Proxy upstream needs host:port, got {url!r}")
     user = unquote(u.username) if u.username is not None else None
     pw = unquote(u.password) if u.password is not None else None
     return scheme, u.hostname, int(u.port), user, pw
+
+
+async def _open_direct_validated(
+    dest_host: str,
+    dest_port: int,
+    connect_timeout: float = 15.0,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open direct host egress connection while blocking DNS rebinding to loopback/private/metadata IPs."""
+    allow_local = os.environ.get("SKY_PROXY_ALLOW_LOCALHOST") == "1"
+    loop = asyncio.get_running_loop()
+    infos = await asyncio.wait_for(
+        loop.getaddrinfo(dest_host, int(dest_port), type=socket.SOCK_STREAM),
+        timeout=connect_timeout,
+    )
+    if not infos:
+        raise ConnectionError(f"DNS lookup returned no addresses for {dest_host!r}")
+    safe_ip: str | None = None
+    for _fam, _stype, _proto, _canon, sockaddr in infos:
+        cand_ip = str(sockaddr[0])
+        is_meta, is_priv = _is_metadata_or_internal_ip(cand_ip)
+        if (is_meta or is_priv) and not allow_local:
+            raise PermissionError(f"Direct proxy SSRF blocked private/internal IP {cand_ip} for {dest_host!r}")
+        if safe_ip is None:
+            safe_ip = cand_ip
+    assert safe_ip is not None
+    return await asyncio.wait_for(
+        asyncio.open_connection(safe_ip, int(dest_port)),
+        timeout=connect_timeout,
+    )
 
 
 async def _pipe_stream(
@@ -529,11 +561,16 @@ class LocalProxyBridge:
                 return
             self._record_domain(dest_host)
 
-            if self.scheme in ("socks5", "socks5h"):
-                u_reader, u_writer = await _open_socks5_tunnel(
-                    self.up_host, self.up_port, self._user, self._pw,
-                    dest_host, dest_port, connect_timeout=self.connect_timeout,
-                )
+            if self.scheme in ("direct", "socks5", "socks5h"):
+                if self.scheme == "direct":
+                    u_reader, u_writer = await _open_direct_validated(
+                        dest_host, dest_port, connect_timeout=self.connect_timeout
+                    )
+                else:
+                    u_reader, u_writer = await _open_socks5_tunnel(
+                        self.up_host, self.up_port, self._user, self._pw,
+                        dest_host, dest_port, connect_timeout=self.connect_timeout,
+                    )
                 self._active_writers.add(u_writer)
                 if method == "CONNECT":
                     c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")

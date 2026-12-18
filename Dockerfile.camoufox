@@ -8,9 +8,10 @@
 #     purged after extracting `/opt/camoufox` (zero CDP/Playwright!).
 FROM debian:bookworm-slim
 
-ENV XDG_CACHE_HOME=/opt/cache
+ENV XDG_CACHE_HOME=/tmp/skyhome/.cache
 
-RUN apt-get update \
+RUN export XDG_CACHE_HOME=/opt/cache \
+ && apt-get update \
  && apt-get install -y --no-install-recommends \
       tini \
       xvfb \

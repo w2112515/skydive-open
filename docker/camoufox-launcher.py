@@ -111,7 +111,12 @@ def main() -> None:
     if str(home) == "/tmp":
         home = pathlib.Path("/tmp/skyhome")
         os.environ["HOME"] = str(home)
-    (home / ".cache").mkdir(parents=True, exist_ok=True)
+    cache_dir = home / ".cache"
+    config_dir = home / ".config"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["XDG_CACHE_HOME"] = str(cache_dir)
+    os.environ["XDG_CONFIG_HOME"] = str(config_dir)
     os.environ.setdefault("MOZ_LEGACY_PROFILES", "1")
     os.environ.setdefault("MOZ_DISABLE_AUTO_SAFE_MODE", "1")
 
