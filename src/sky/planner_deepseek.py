@@ -72,7 +72,7 @@ Allowed actions:
 {"type":"right_click","target":"<element to context-click>","approx_box":[left,top,right,bottom],"screen_state":"normal"}
 {"type":"drag","target":"<drag description>","from_box":[left,top,right,bottom],"to_box":[left,top,right,bottom],"screen_state":"normal"}
 {"type":"type","text":"<UTF-8 text (Chinese/Emoji/English all supported) into focused field>","clear_first":false,"screen_state":"normal"}
-  - Set `"clear_first":true` when replacing pre-filled input text so values never concatenate!
+  - Set `"clear_first":true` ONLY when the input visibly already contains text to overwrite; leave `false` on empty/placeholder fields so Ctrl+A never selects page text!
 {"type":"type_secret","field":"<username | password | custom_secret_key>","clear_first":false,"screen_state":"login_form"}
   - Blindly type a host-vaulted credential into the currently focused input field (0 plaintext in prompt/clipboard). Click the input field with `"is_text_input":true` first!
 {"type":"type_totp","clear_first":false,"screen_state":"normal"}
@@ -101,6 +101,7 @@ Rules:
 - Never emit a `wait` action; the local 120ms spindle automatically detects UI settle.
 - If `screen_state` is `"captcha_or_2fa"` (CAPTCHA, slider puzzle, QR login wall, SMS challenge), do NOT guess or click randomly; emit `{"type":"reset","screen_state":"captcha_or_2fa"}` so a human rescue link can solve it. (Exception: if `totp` is listed in BOUND CREDENTIAL VAULT for an Authenticator 6-digit code box, click the input and use `type_totp`; for email OTP codes when a mailbox is bound, focus the code field and use `await_otp` first.)
 - When extracting exact post/item URLs not fully visible in pixels, click Share -> Copy Link (or `ctrl+l` then `ctrl+c`); the runtime appends `[clipboard=...]` to your step log. Never invent URLs!
+- If a modal, confirmation popup (e.g. "Added!" -> "View Cart" / "Continue Shopping"), cookie banner, or ad/promo overlay (e.g. sale banner) is visible or blocks background clicks (`changed=False`), interact with or dismiss the overlay (click X/Close/View Cart or press `Esc`) BEFORE retrying background links.
 - Never log out, delete accounts, or submit payments unless explicitly instructed.
 - When a TASK SHEET is active, focus strictly on the current milestone before advancing.
 """
@@ -376,6 +377,10 @@ class DeepSeekPlanner:
             "output_tokens": 0,
             "cache_read_input_tokens": 0,
             "calls": 0,
+            "plan_calls": 0,
+            "helper_calls": 0,
+            "plan_input_tokens": 0,
+            "plan_cache_read_tokens": 0,
             "truncated_rescues": 0,
         }
         self.use_tools = (os.environ.get("SKY_USE_TOOLS", "0") == "1") if use_tools is None else use_tools
@@ -519,20 +524,28 @@ class DeepSeekPlanner:
         content_a.append(self._image_block_anthropic(frame))
         return [{"role": "user", "content": content_a}]
 
-    def _record_usage_anthropic(self, u: dict | None, *, add_call: bool = True) -> None:
+    def _record_usage_anthropic(self, u: dict | None, *, add_call: bool = True, call_kind: str = "plan") -> None:
         """Record Anthropic Messages usage (`u['input_tokens']` is uncached-only; sum total input tokens)."""
         u = u or {}
         uncached = int(u.get("input_tokens", 0) or 0)
         cache_read = int(u.get("cache_read_input_tokens", 0) or 0)
         cache_create = int(u.get("cache_creation_input_tokens", 0) or 0)
+        tot_in = uncached + cache_read + cache_create
         self.usage["uncached_input_tokens"] = int(self.usage.get("uncached_input_tokens", 0)) + uncached
-        self.usage["input_tokens"] += uncached + cache_read + cache_create
+        self.usage["input_tokens"] += tot_in
         self.usage["output_tokens"] += int(u.get("output_tokens", 0) or 0)
         self.usage["cache_read_input_tokens"] += cache_read
+        if call_kind == "plan":
+            self.usage["plan_input_tokens"] = int(self.usage.get("plan_input_tokens", 0)) + tot_in
+            self.usage["plan_cache_read_tokens"] = int(self.usage.get("plan_cache_read_tokens", 0)) + cache_read
         if add_call:
             self.usage["calls"] += 1
+            if call_kind == "helper":
+                self.usage["helper_calls"] = int(self.usage.get("helper_calls", 0)) + 1
+            else:
+                self.usage["plan_calls"] = int(self.usage.get("plan_calls", 0)) + 1
 
-    def _record_usage_openai(self, u: dict | None, *, add_call: bool = True) -> None:
+    def _record_usage_openai(self, u: dict | None, *, add_call: bool = True, call_kind: str = "plan") -> None:
         u = u or {}
         prompt_tok = int(u.get("prompt_tokens", 0) or 0)
         cached = u.get("prompt_cache_hit_tokens")
@@ -543,8 +556,15 @@ class DeepSeekPlanner:
         self.usage["uncached_input_tokens"] = int(self.usage.get("uncached_input_tokens", 0)) + max(0, prompt_tok - cached_i)
         self.usage["output_tokens"] += int(u.get("completion_tokens", 0) or 0)
         self.usage["cache_read_input_tokens"] += cached_i
+        if call_kind == "plan":
+            self.usage["plan_input_tokens"] = int(self.usage.get("plan_input_tokens", 0)) + prompt_tok
+            self.usage["plan_cache_read_tokens"] = int(self.usage.get("plan_cache_read_tokens", 0)) + cached_i
         if add_call:
             self.usage["calls"] += 1
+            if call_kind == "helper":
+                self.usage["helper_calls"] = int(self.usage.get("helper_calls", 0)) + 1
+            else:
+                self.usage["plan_calls"] = int(self.usage.get("plan_calls", 0)) + 1
 
     def _apply_effort_anthropic(self, body: dict[str, Any], effort: str | None) -> None:
         eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
@@ -609,6 +629,7 @@ class DeepSeekPlanner:
         max_tokens: int = 8192,
         expect_json: bool = True,
         _allow_rescue: bool = True,
+        call_kind: str = "plan",
     ) -> str:
         eff = (effort if effort is not None else (self.reasoning_effort or "")).lower()
         thinking_was_on = eff not in ("off", "none", "disabled")
@@ -626,7 +647,7 @@ class DeepSeekPlanner:
             r = self.session.post(OPENAI_API, headers=self._headers_openai(), json=body_oai, timeout=self.timeout)
             r.raise_for_status()
             data = r.json()
-            self._record_usage_openai(data.get("usage"))
+            self._record_usage_openai(data.get("usage"), call_kind=call_kind)
             choices = data.get("choices") or []
             if not choices:
                 return ""
@@ -662,7 +683,7 @@ class DeepSeekPlanner:
         r = self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(), json=body, timeout=self.timeout)
         r.raise_for_status()
         data = r.json()
-        self._record_usage_anthropic(data.get("usage"))
+        self._record_usage_anthropic(data.get("usage"), call_kind=call_kind)
         stop_reason = str(data.get("stop_reason") or "").lower()
         blocks = data.get("content", []) or []
         text_out = "\n".join(c.get("text", "") for c in blocks if c.get("type") == "text").strip()
@@ -695,7 +716,7 @@ class DeepSeekPlanner:
             msgs = [
                 {"role": "user", "content": [{"type": "text", "text": text}, self._image_block_anthropic(frame)]},
             ]
-        return self._chat_messages(msgs, effort=effort, max_tokens=max_tokens)
+        return self._chat_messages(msgs, effort=effort, max_tokens=max_tokens, call_kind="helper")
 
     def _tool_schema(self) -> list[dict]:
         return [{
@@ -770,7 +791,7 @@ class DeepSeekPlanner:
             data = r.json()
         except Exception:  # noqa: BLE001
             return None
-        self._record_usage_anthropic(data.get("usage"))
+        self._record_usage_anthropic(data.get("usage"), call_kind="plan")
         for c in data.get("content", []):
             if c.get("type") == "tool_use":
                 inp = c.get("input") or {}

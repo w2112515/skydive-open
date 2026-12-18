@@ -28,10 +28,10 @@ GOAL = (
 )
 
 CONFIGS = {
-    # Pure-blood DeepSeek single-core (zero JEV!) + Append-Only >95% cache + Crop-and-Zoom
-    "DS": dict(use_sheet=False, auto_sheet=True, on_demand_sheet=True, multi_frame=1, _use_jev=False),
+    # Pure-blood DeepSeek single-core (zero JEV!) + Append-Only cache + Crop-and-Zoom; strategist on-demand only on genuine stall
+    "DS": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False),
     # VSCR Playbook enabled (run 0 compiles playbook, runs 1..N verify zero-Token reflex speedup)
-    "VSCR": dict(use_sheet=False, auto_sheet=True, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True),
+    "VSCR": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True),
     # Optional JEV comparison baselines
     "GJ": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=True, _planner=dict(use_tools=False)),
     "GT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=True, _planner=dict(use_tools=True)),
@@ -85,6 +85,11 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
             risk_review=lambda info: True, **run_kw,
         )
         in_tok = max(1, p.usage["input_tokens"])
+        plan_in_tok = int(p.usage.get("plan_input_tokens", 0) or 0)
+        plan_cache_tok = int(p.usage.get("plan_cache_read_tokens", 0) or 0)
+        uncached_tok = int(p.usage.get("uncached_input_tokens", 0) or 0)
+        out_tok = int(p.usage.get("output_tokens", 0) or 0)
+        billable_tok = int(round(uncached_tok + 0.1 * p.usage["cache_read_input_tokens"] + out_tok))
         rec.update(
             status=status,
             steps=len(h),
@@ -92,10 +97,14 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
             playbook_hit=result_out.get("playbook_hit", False),
             seconds=round(time.time() - t0, 1),
             ds_calls=p.usage["calls"],
+            ds_plan_calls=int(p.usage.get("plan_calls", 0) or 0),
+            ds_helper_calls=int(p.usage.get("helper_calls", 0) or 0),
             ds_in_tok=p.usage["input_tokens"],
             ds_cache_tok=p.usage["cache_read_input_tokens"],
-            ds_uncached_tok=p.usage.get("uncached_input_tokens", 0),
+            ds_uncached_tok=uncached_tok,
+            ds_billable_tok=billable_tok,
             ds_cache_ratio=round(p.usage["cache_read_input_tokens"] / in_tok, 3) if p.usage["calls"] else 1.0,
+            ds_plan_cache_ratio=round(plan_cache_tok / max(1, plan_in_tok), 3) if plan_in_tok else 1.0,
             jev_calls=j.usage["calls"] if j else 0,
         )
         sheet = st.get_sheet(tid)
@@ -120,11 +129,15 @@ def main() -> int:
     ap.add_argument("--proxy", default=None)
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--out", default=str(ROOT / "docs" / "bench-results.jsonl"))
+    ap.add_argument("--keep-vscr-db", action="store_true", help="Keep existing bench_vscr_shared.db instead of cold-starting run 0")
     args = ap.parse_args()
     cfgs = [c.strip().upper() for c in args.configs.split(",") if c.strip()]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     shared_vscr_db = ROOT / ".state" / "bench_vscr_shared.db"
+    if "VSCR" in cfgs and not args.keep_vscr_db:
+        for f in shared_vscr_db.parent.glob(shared_vscr_db.name + "*"):
+            f.unlink()
     for i in range(args.runs):
         for cfg in cfgs:
             sdb = shared_vscr_db if cfg == "VSCR" else None
@@ -134,7 +147,8 @@ def main() -> int:
             print(json.dumps({
                 k: rec.get(k) for k in (
                     "cfg", "run", "status", "steps", "reflex_steps", "playbook_hit",
-                    "seconds", "ds_calls", "ds_cache_ratio", "jev_calls", "error",
+                    "seconds", "ds_calls", "ds_plan_calls", "ds_helper_calls",
+                    "ds_cache_ratio", "ds_plan_cache_ratio", "ds_billable_tok", "jev_calls", "error",
                 )
             }, ensure_ascii=False), flush=True)
     return 0

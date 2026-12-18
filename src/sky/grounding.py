@@ -166,7 +166,11 @@ def extract_label_keywords(target_desc: str) -> list[str]:
     quoted = re.findall(r"['\"`“”]([^'\"`“”]{2,64})['\"`“”]", target_desc)
     source = " ".join(quoted) if quoted else target_desc
     tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}", source)
-    stop = {"button", "btn", "click", "input", "field", "text", "with", "placeholder", "visible", "icon", "the", "box"}
+    stop = {
+        "button", "btn", "click", "input", "field", "text", "with", "placeholder", "visible", "icon",
+        "the", "box", "under", "above", "below", "inside", "section", "form", "area", "page",
+        "your", "into", "from", "for", "and",
+    }
     return [t.lower() for t in tokens if t.lower() not in stop]
 
 
@@ -174,8 +178,11 @@ def local_ocr_snap(
     img: Image.Image,
     approx_box_01: dict[str, float] | None,
     target_desc: str,
+    *,
+    pad_x: int = 36,
+    pad_y: int = 24,
 ) -> dict[str, float] | None:
-    """Zero-Token ~15ms local ROI OCR snap with word-boundary & destructive-antonym veto."""
+    """Zero-Token ~15ms local ROI OCR snap with phrase-level scoring, center-proximity ranking, and antonym veto."""
     if pytesseract is None or not target_desc:
         return None
     kw = extract_label_keywords(target_desc)
@@ -184,11 +191,30 @@ def local_ocr_snap(
     kw_set = set(kw)
 
     w, h = img.size
+    ax_px = w * 0.5
+    ay_px = h * 0.5
+    bw_ref = float(w)
+    bh_ref = float(h)
+    max_dx = float(w)
+    max_dy = float(h)
     if approx_box_01:
-        x0 = max(0, int(approx_box_01["left"] * w) - 90)
-        y0 = max(0, int(approx_box_01["top"] * h) - 60)
-        x1 = min(w, int(approx_box_01["right"] * w) + 90)
-        y1 = min(h, int(approx_box_01["bottom"] * h) + 60)
+        bx0 = int(approx_box_01["left"] * w)
+        by0 = int(approx_box_01["top"] * h)
+        bx1 = int(approx_box_01["right"] * w)
+        by1 = int(approx_box_01["bottom"] * h)
+        ax_px = (bx0 + bx1) * 0.5
+        ay_px = (by0 + by1) * 0.5
+        bw_ref = max(32.0, float(bx1 - bx0))
+        bh_ref = max(24.0, float(by1 - by0))
+        eff_px = max(0, int(pad_x))
+        eff_py = max(0, int(pad_y))
+        x0 = max(0, bx0 - eff_px)
+        y0 = max(0, by0 - eff_py)
+        x1 = min(w, bx1 + eff_px)
+        y1 = min(h, by1 + eff_py)
+        # Hard drift ceiling prevents an OCR snap from jumping onto headings/cards outside the planner's target area
+        max_dx = bw_ref * 0.5 + max(eff_px, bw_ref * 0.25)
+        max_dy = bh_ref * 0.5 + max(eff_py, bh_ref * 0.35)
     else:
         x0, y0, x1, y1 = 0, 0, w, h
     if x1 - x0 < 24 or y1 - y0 < 16:
@@ -202,42 +228,102 @@ def local_ocr_snap(
     except Exception:  # noqa: BLE001
         return None
 
-    best_score = 0
-    best_box = None
-    n = len(data.get("text", []))
+    texts = data.get("text") or []
+    n = len(texts)
+    if n == 0:
+        return None
+    blocks = data.get("block_num")
+    pars = data.get("par_num")
+    lines = data.get("line_num")
+    has_line_meta = (
+        isinstance(blocks, list)
+        and isinstance(pars, list)
+        and isinstance(lines, list)
+        and len(blocks) == n
+        and len(pars) == n
+        and len(lines) == n
+    )
+
+    line_groups: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
     for i in range(n):
-        raw_txt = (data["text"][i] or "").strip().lower()
+        raw_txt = (texts[i] or "").strip().lower()
         txt = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", raw_txt)
         if len(txt) < 2:
             continue
         try:
             conf = float(data["conf"][i])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError, IndexError):
             conf = -1.0
         if conf < 40.0:
             continue
-        # Hard-veto destructive/ad antonyms unless explicitly requested in target keywords!
         if txt in _OCR_DESTRUCTIVE_ANTONYMS and txt not in kw_set:
             continue
         is_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
+        matched_kws: set[str] = set()
         hits = 0
         for k in kw:
             if k == txt:
                 hits += 3
+                matched_kws.add(k)
             elif is_cjk and len(k) >= 2 and (k in txt or (len(txt) >= 2 and txt in k)):
                 hits += 1
-        if hits > best_score:
-            best_score = hits
-            l = x0 + int(data["left"][i])
-            t = y0 + int(data["top"][i])
-            rw = max(8, int(data["width"][i]))
-            rh = max(8, int(data["height"][i]))
-            best_box = {
-                "left": round(l / w, 4),
-                "top": round(t / h, 4),
-                "right": round(min(w, l + rw) / w, 4),
-                "bottom": round(min(h, t + rh) / h, 4),
-            }
+                matched_kws.add(k)
+        if hits <= 0:
+            continue
+        l = x0 + int(data["left"][i])
+        t = y0 + int(data["top"][i])
+        rw = max(8, int(data["width"][i]))
+        rh = max(8, int(data["height"][i]))
+        gkey = (int(blocks[i]), int(pars[i]), int(lines[i])) if has_line_meta else (0, 0, i)
+        line_groups.setdefault(gkey, []).append({
+            "l": l,
+            "t": t,
+            "r": min(w, l + rw),
+            "b": min(h, t + rh),
+            "hits": hits,
+            "kws": matched_kws,
+        })
+
+    best_rank: tuple[int, int, float] | None = None
+    best_box: dict[str, float] | None = None
+    for items in line_groups.values():
+        items.sort(key=lambda it: it["l"])
+        # Cluster horizontally nearby matched tokens on the same OCR line into a phrase bounding box
+        clusters: list[list[dict[str, Any]]] = []
+        for it in items:
+            if not clusters:
+                clusters.append([it])
+                continue
+            prev = clusters[-1][-1]
+            gap = it["l"] - prev["r"]
+            if gap <= max(64, int(bw_ref * 0.45)):
+                clusters[-1].append(it)
+            else:
+                clusters.append([it])
+        for cl in clusters:
+            cl_l = min(it["l"] for it in cl)
+            cl_t = min(it["t"] for it in cl)
+            cl_r = max(it["r"] for it in cl)
+            cl_b = max(it["b"] for it in cl)
+            cx = (cl_l + cl_r) * 0.5
+            cy = (cl_t + cl_b) * 0.5
+            if approx_box_01 and (abs(cx - ax_px) > max_dx or abs(cy - ay_px) > max_dy):
+                continue
+            distinct_kws: set[str] = set()
+            total_hits = 0
+            for it in cl:
+                distinct_kws.update(it["kws"])
+                total_hits += int(it["hits"])
+            dist_norm = ((cx - ax_px) / bw_ref) ** 2 + ((cy - ay_px) / bh_ref) ** 2
+            rank = (len(distinct_kws), total_hits, -dist_norm)
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
+                best_box = {
+                    "left": round(cl_l / w, 4),
+                    "top": round(cl_t / h, 4),
+                    "right": round(cl_r / w, 4),
+                    "bottom": round(cl_b / h, 4),
+                }
     return best_box
 
 
@@ -318,15 +404,19 @@ class DeepSeekGrounder:
         *,
         approx_box: dict | list | None = None,
         retry_mode: bool = False,
+        is_text_input: bool = False,
     ) -> dict[str, Any]:
         w, h = img.size
         norm_approx = normalize_box_01(approx_box)
 
-        # Tier 1: 0-Token ~15ms local ROI OCR snap when target has visible text
-        snapped = local_ocr_snap(img, norm_approx, target)
-        if snapped and not retry_mode:
-            self.usage["local_ocr_hits"] += 1
-            return {"box": snapped, "confidence": 0.92, "source": "local_ocr_snap"}
+        # Tier 1: 0-Token ~15ms local ROI OCR snap for labeled buttons/links.
+        # NEVER OCR-snap text inputs (`is_text_input=True`): placeholders are faint gray while nearby
+        # headings/labels (`<h2>Login to your account</h2>`) are high-contrast and hijack focus outside `<input>`!
+        if not is_text_input and not retry_mode:
+            snapped = local_ocr_snap(img, norm_approx, target)
+            if snapped:
+                self.usage["local_ocr_hits"] += 1
+                return {"box": snapped, "confidence": 0.92, "source": "local_ocr_snap"}
 
         # Determine whether Crop-and-Zoom 3x micro-grid refinement is needed
         need_zoom = retry_mode or (norm_approx is None)
@@ -433,16 +523,18 @@ class DecisionGrounder:
         *,
         approx_box: dict | list | None = None,
         retry_mode: bool = False,
+        is_text_input: bool = False,
     ) -> dict[str, Any]:
         w, h = img.size
         norm_approx = normalize_box_01(approx_box)
 
         # Path A: `Gemini Decision 2` dual-axis `choice` reticle grounding (~123ms, 0 output tokens!)
         if hasattr(self.decision, "locate_in_reticle_crop"):
-            snapped = local_ocr_snap(img, norm_approx, target)
-            if snapped and not retry_mode:
-                self.fallback.usage["local_ocr_hits"] += 1
-                return {"box": snapped, "confidence": 0.92, "source": "local_ocr_snap"}
+            if not is_text_input and not retry_mode:
+                snapped = local_ocr_snap(img, norm_approx, target)
+                if snapped:
+                    self.fallback.usage["local_ocr_hits"] += 1
+                    return {"box": snapped, "confidence": 0.92, "source": "local_ocr_snap"}
 
             if norm_approx is not None and not retry_mode:
                 bw_px = (norm_approx["right"] - norm_approx["left"]) * w
@@ -479,7 +571,9 @@ class DecisionGrounder:
                         return {"box": b, "confidence": conf, "source": "decision_reticle_box"}
             except Exception:  # noqa: BLE001
                 pass
-            return self.fallback.locate_target(img, target, approx_box=approx_box, retry_mode=retry_mode)
+            return self.fallback.locate_target(
+                img, target, approx_box=approx_box, retry_mode=retry_mode, is_text_input=is_text_input
+            )
 
         # Path B: Legacy `TypeSafe JEV` native `.box()` grounding
         buf = io.BytesIO()
@@ -495,7 +589,9 @@ class DecisionGrounder:
                 return {"box": b, "confidence": conf, "source": "jev"}
         except Exception:  # noqa: BLE001
             pass
-        return self.fallback.locate_target(img, target, approx_box=approx_box, retry_mode=retry_mode)
+        return self.fallback.locate_target(
+            img, target, approx_box=approx_box, retry_mode=retry_mode, is_text_input=is_text_input
+        )
 
     def verify_done(
         self,

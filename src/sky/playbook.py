@@ -1256,10 +1256,11 @@ class ReflexRunner:
                     if _cssv_accept(hit_box):
                         return hit_box, "reflex_edge_ncc", score, target_txt
 
-        # Anchor 2: Local ROI OCR snap + CSSV Chroma/Disabled Gate
-        snapped = local_ocr_snap(img, roi, target_txt)
-        if snapped and _cssv_accept(snapped):
-            return snapped, "reflex_roi_ocr", 0.92, target_txt
+        # Anchor 2: Local ROI OCR snap + CSSV Chroma/Disabled Gate (skip for text inputs so headings never hijack focus)
+        if not bool(st.get("is_text_input")):
+            snapped = local_ocr_snap(img, roi, target_txt, pad_x=0, pad_y=0)
+            if snapped and _cssv_accept(snapped):
+                return snapped, "reflex_roi_ocr", 0.92, target_txt
 
         if has_dynamic_target and loc.get("edge_patch_b64") and edge_roi:
             score, center = match_edge_patch_ncc(img, loc["edge_patch_b64"], edge_roi, patch_w=pw, patch_h=ph)

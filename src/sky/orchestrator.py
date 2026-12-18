@@ -20,7 +20,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from .candidates import ocr_text_for_verification
 from .desktop import Desktop, sample_box_point
@@ -74,6 +74,62 @@ _INPUT_HINT_RE = re.compile(
     r"输入框|搜索框|邮箱|密码|标题|正文|评论)",
     re.IGNORECASE,
 )
+
+
+def detect_typing_visual_effect(
+    before_pil: Image.Image | None,
+    after_pil: Image.Image | None,
+    *,
+    roi: tuple[float, float, float, float] | None = None,
+    pixel_delta_threshold: int = 18,
+    min_changed_pixels: int = 16,
+) -> dict[str, Any]:
+    """Native-resolution pixel verification for `type` actions (catches unfocused blind typing in <1ms).
+
+    Sparse 64x40 capture grids can miss short 8-char text inside a 34px-tall `<input>`, while
+    `fast_focus=True` blindly forces `changed=True` even when typing lands on an unfocused page.
+    Comparing native luma pixels via C-speed `ImageChops.difference` + `.histogram()` catches both
+    unfocused blind typing (0 visible glyphs) and accidental whole-page `Ctrl+A` selection floods!
+    """
+    if before_pil is None or after_pil is None:
+        return {"typed_visible": True, "roi_changed_px": 0, "whole_page_selected": False}
+    try:
+        im_a = before_pil.convert("L")
+        im_b = after_pil.convert("L")
+        if im_a.size != im_b.size:
+            im_b = im_b.resize(im_a.size, Image.Resampling.BILINEAR)
+        w, h = im_a.size
+        if w <= 0 or h <= 0:
+            return {"typed_visible": True, "roi_changed_px": 0, "whole_page_selected": False}
+        diff_full = ImageChops.difference(im_a, im_b)
+        full_hist = diff_full.histogram()
+        full_changed_px = sum(full_hist[pixel_delta_threshold + 1:])
+        full_changed_ratio = full_changed_px / float(max(1, w * h))
+        whole_page_selected = full_changed_ratio >= 0.20
+
+        if roi is not None:
+            l, t, r, b = roi
+            if max(abs(l), abs(t), abs(r), abs(b)) > 1.5:
+                l, t, r, b = l / 1000.0, t / 1000.0, r / 1000.0, b / 1000.0
+            x0 = max(0, int(l * w) - 48)
+            y0 = max(0, int(t * h) - 32)
+            x1 = min(w, int(r * w) + 48)
+            y1 = min(h, int(b * h) + 32)
+            if x1 - x0 >= 16 and y1 - y0 >= 12:
+                roi_hist = diff_full.crop((x0, y0, x1, y1)).histogram()
+                roi_changed_px = sum(roi_hist[pixel_delta_threshold + 1:])
+                return {
+                    "typed_visible": (roi_changed_px >= min_changed_pixels) and not whole_page_selected,
+                    "roi_changed_px": int(roi_changed_px),
+                    "whole_page_selected": whole_page_selected,
+                }
+        return {
+            "typed_visible": (full_changed_px >= min_changed_pixels) and not whole_page_selected,
+            "roi_changed_px": int(full_changed_px),
+            "whole_page_selected": whole_page_selected,
+        }
+    except Exception:  # noqa: BLE001
+        return {"typed_visible": True, "roi_changed_px": 0, "whole_page_selected": False}
 
 
 def detect_planning_window_drift(
@@ -901,10 +957,13 @@ def _run_task_inner(
     last_frame_jpeg: bytes | None = None
     last_approx_roi: tuple[float, float, float, float] | None = None
     last_click_xy: tuple[float, float] | None = None
+    last_input_click_xy: tuple[float, float] | None = None
     pending_zoom_frame: bytes | None = None
     input_focused: bool = False
     address_bar_armed: bool = False
     verified_address_bar_url: str = ""
+    last_strategist_step: int = -99
+    strategist_calls: int = 0
 
     sheet = None
     if store is not None and task_id is not None and hasattr(store, "get_sheet"):
@@ -1065,12 +1124,13 @@ def _run_task_inner(
                     }
                 return history, "blocked"
 
-        # ---- Ring 3: Slow Strategist (ONLY on genuine stuck/loop streaks, never blind 25s startup block!)
+        # ---- Ring 3: Slow Strategist (ONLY on genuine stuck/loop streaks with cooldown; never wipe streaks!)
+        strategist_ready = (step - last_strategist_step) >= 6 and strategist_calls < 3
         need_strategist = (
-            on_demand_sheet and hasattr(planner, "plan_sheet") and (
-                no_change_streak >= 2
-                or repeat_streak >= 2
-                or (sheet is not None and checkpoint_steps_elapsed >= 6)
+            on_demand_sheet and strategist_ready and hasattr(planner, "plan_sheet") and (
+                no_change_streak >= 3
+                or repeat_streak >= 3
+                or (sheet is not None and checkpoint_steps_elapsed >= 12)
                 or (auto_sheet and sheet is None and step >= auto_sheet_after)
             )
         )
@@ -1087,14 +1147,14 @@ def _run_task_inner(
                 try:
                     cps = planner.plan_sheet(
                         goal, frame_jpeg, done_context=done_ctx,
-                        high_effort=(no_change_streak >= 2 or repeat_streak >= 2),
+                        high_effort=(no_change_streak >= 3 or repeat_streak >= 3),
                         stuck_reason=stuck_why,
                         tenant_context=tenant_context,
                     )
                 except TypeError:
                     cps = planner.plan_sheet(
                         goal, frame_jpeg, done_context=done_ctx,
-                        high_effort=(no_change_streak >= 2 or repeat_streak >= 2),
+                        high_effort=(no_change_streak >= 3 or repeat_streak >= 3),
                         stuck_reason=stuck_why,
                     )
                 if cps and cps.get("checkpoints"):
@@ -1103,8 +1163,8 @@ def _run_task_inner(
                         store.set_sheet(task_id, sheet)
                     if cps.get("escape_hint"):
                         focus_hint = cps["escape_hint"]
-                no_change_streak = 0
-                repeat_streak = 0
+                last_strategist_step = step
+                strategist_calls += 1
                 checkpoint_steps_elapsed = 0
                 pending.clear()
                 _drain_stream()
@@ -1996,7 +2056,8 @@ def _run_task_inner(
                 if target:
                     wm_t = (desk.window_titles() or [""])[0] if hasattr(desk, "window_titles") else ""
                     ckey = local_box_cache_key(pil_img, str(target), approx_b, window_title=wm_t)
-                    cached = None if no_change_streak > 0 else _box_cache_get(store, ckey)
+                    force_reground = (no_change_streak > 0) or (repeat_streak > 0)
+                    cached = None if force_reground else _box_cache_get(store, ckey)
                     if cached and cached.get("box"):
                         g_info = {
                             "box": normalize_box_01(cached["box"]),
@@ -2004,12 +2065,21 @@ def _run_task_inner(
                             "source": "dhash_box_cache",
                         }
                     else:
-                        g_info = grounder.locate_target(
-                            pil_img,
-                            str(target),
-                            approx_box=approx_b,
-                            retry_mode=(no_change_streak > 0),
-                        )
+                        try:
+                            g_info = grounder.locate_target(
+                                pil_img,
+                                str(target),
+                                approx_box=approx_b,
+                                retry_mode=force_reground,
+                                is_text_input=is_txt_click,
+                            )
+                        except TypeError:
+                            g_info = grounder.locate_target(
+                                pil_img,
+                                str(target),
+                                approx_box=approx_b,
+                                retry_mode=force_reground,
+                            )
                         if g_info.get("box") and float(g_info.get("confidence", 0)) >= ground_low_conf:
                             _box_cache_put(store, ckey, g_info)
                 else:
@@ -2066,6 +2136,8 @@ def _run_task_inner(
                         desk.press("BackSpace")
                 if not is_hover:
                     clicked_xy = (float(px), float(py))
+                    if is_txt_click:
+                        last_input_click_xy = (float(px), float(py))
                 grounded = {
                     "target": str(target or ""),
                     "box": box_01,
@@ -2097,6 +2169,8 @@ def _run_task_inner(
                         desk.press("BackSpace")
                 if not is_hover:
                     clicked_xy = (float(px), float(py))
+                    if is_txt_click:
+                        last_input_click_xy = (float(px), float(py))
                 grounded = {"x": round(px, 1), "y": round(py, 1), "source": "direct_xy"}
         elif kind == "drag":
             input_focused = False
@@ -2255,6 +2329,8 @@ def _run_task_inner(
                 address_bar_armed = False
             if key.lower() == "tab":
                 input_focused = True
+                last_approx_roi = None
+                last_input_click_xy = None
             elif key.lower() in ("enter", "return", "escape", "esc"):
                 input_focused = False
             if key.lower() in ("enter", "return") and hasattr(desk, "expect_visual_jump"):
@@ -2391,8 +2467,9 @@ def _run_task_inner(
                 changed = True
 
         # Capture newly copied X11 clipboard content (zero-CDP exact URL extraction!)
+        # Exclude `type` clipboard-paste self-writes from falsely marking unfocused typing as `changed=True`.
         new_clip = ""
-        if hasattr(desk, "read_clipboard"):
+        if kind not in ("type", "type_secret", "type_totp") and hasattr(desk, "read_clipboard"):
             cur_clip = desk.read_clipboard()
             if cur_clip and cur_clip != prev_clip:
                 new_clip = cur_clip.strip()[:500]
@@ -2406,6 +2483,34 @@ def _run_task_inner(
                 ):
                     verified_address_bar_url = new_clip
                     address_bar_armed = False
+
+        # Native-resolution typing verification: catch unfocused blind typing & whole-page Ctrl+A floods!
+        typing_effect_info: dict[str, Any] | None = None
+        if kind == "type" and str(act.get("text") or "").strip() and hasattr(desk, "get_pil_image"):
+            spindle_raw_changed = (
+                base_seq is not None
+                and hasattr(desk, "capture_change_seq")
+                and desk.capture_change_seq() != base_seq
+            )
+            is_real_x11_desk = getattr(desk, "xd", None) is not None
+            if is_real_x11_desk or not spindle_raw_changed:
+                after_type_pil = desk.get_pil_image()
+                typing_effect_info = detect_typing_visual_effect(
+                    pil_img, after_type_pil, roi=last_approx_roi
+                )
+                if not typing_effect_info["typed_visible"]:
+                    changed = False
+                    input_focused = False
+                    if typing_effect_info["whole_page_selected"]:
+                        focus_hint = (
+                            "WARNING: Previous typing/clear_first selected page text because the input box was NOT focused. "
+                            "Click directly inside the input rectangle (NOT its heading/label), and do NOT set clear_first=true on an empty field."
+                        )
+                    else:
+                        focus_hint = (
+                            "Previous typing produced no visible characters inside the input box (field was NOT focused). "
+                            "Re-click inside the input rectangle (NOT its label/heading) before typing; leave clear_first=false on empty fields."
+                        )
 
         if rc_res is not None and (rc_res.get("ok") or int(rc_res.get("actions") or 0) > 0):
             changed = True
@@ -2424,11 +2529,23 @@ def _run_task_inner(
         no_change_streak = 0 if changed else (no_change_streak + 1)
         if clicked_xy is not None and not changed:
             last_click_xy = clicked_xy
+        elif kind == "type" and not changed and last_input_click_xy is not None:
+            last_click_xy = last_input_click_xy
         else:
             last_click_xy = None
         if not changed and kind != "wait":
             pending.clear()
             _drain_stream()
+            if not focus_hint and no_change_streak >= 2 and kind in ("click", "double_click", "right_click"):
+                focus_hint = (
+                    "Previous clicks produced no screen change. If a promo/ad/cookie modal or confirmation popup "
+                    "is visible or intercepting clicks, dismiss or interact with the overlay first (click X/Close/View Cart or press Esc)."
+                )
+        elif repeat_streak >= 2 and not focus_hint:
+            focus_hint = (
+                "You repeated the same action without progressing. Check for an open modal/popup/ad overlay "
+                "(e.g. 'Added!' modal -> 'View Cart', or a promo banner) and handle or dismiss it before retrying background links."
+            )
 
         last_pil = pil_img
         last_frame_jpeg = clean_frame_jpeg
@@ -2441,6 +2558,13 @@ def _run_task_inner(
             "no_change_streak": no_change_streak,
             "latency_ms": latency_ms,
         }
+        if typing_effect_info is not None and not typing_effect_info["typed_visible"]:
+            outcome["error"] = (
+                "unfocused_whole_page_select"
+                if typing_effect_info.get("whole_page_selected")
+                else "unfocused_typing"
+            )
+            outcome["roi_changed_px"] = int(typing_effect_info.get("roi_changed_px", 0))
         if new_clip:
             outcome["clipboard"] = new_clip
         if win_transition:
@@ -2580,7 +2704,7 @@ def _run_task_inner(
                     "Dismiss any remaining obstacle or advance toward the goal."
                 ).strip()
 
-        if no_change_streak >= max(4, no_change_limit + 1):
+        if no_change_streak >= max(6, no_change_limit + 3):
             return history, "blocked"
 
     del last_pil
