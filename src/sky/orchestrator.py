@@ -29,6 +29,7 @@ from .grounding import (
     create_grounder,
     local_box_cache_key,
     normalize_box_01,
+    probe_ibeam_input_focus,
     tighten_text_input_box,
 )
 from .planner_deepseek import compact_step_line
@@ -94,6 +95,48 @@ def count_spatial_hotspot_clicks(
         if 0 <= (step_no - int(s_idx)) <= window_steps and math.hypot(px - qx, py - qy) <= radius_px:
             hits += 1
     return hits
+
+
+def detect_semantic_pingpong(
+    recent_clicks: list[tuple[int, float, float]],
+    step_no: int,
+    xy: tuple[float, float],
+    *,
+    cluster_radius_px: float = 48.0,
+    window_steps: int = 8,
+    min_clusters: int = 2,
+    min_hits_per_cluster: int = 2,
+) -> bool:
+    """Detect same-page `A <-> B` button ping-pong loops across distant screen coordinates.
+
+    Catches patterns like `Add to cart <-> Top-nav Cart <-> Close Ad <-> Top-nav Cart <-> Add to cart`
+    where each click triggers hover/overlay `changed=True` at locations >300px apart (evading single-spot
+    `count_spatial_hotspot_clicks` and consecutive `repeat_streak`). Only returns True when >=2 distinct
+    spatial clusters each have >=2 clicks within `window_steps` AND the latest click `xy` belongs to one
+    of those repeated clusters (so a fresh escape click on a modal CTA immediately clears the warning).
+    """
+    clusters: list[list[float]] = []  # [mean_x, mean_y, count]
+    for s_idx, qx, qy in recent_clicks:
+        if not (0 <= (step_no - int(s_idx)) <= window_steps):
+            continue
+        fx, fy = float(qx), float(qy)
+        placed = False
+        for c in clusters:
+            if math.hypot(fx - c[0], fy - c[1]) <= cluster_radius_px:
+                n_old = c[2]
+                c[0] = (c[0] * n_old + fx) / (n_old + 1.0)
+                c[1] = (c[1] * n_old + fy) / (n_old + 1.0)
+                c[2] = n_old + 1.0
+                placed = True
+                break
+        if not placed:
+            clusters.append([fx, fy, 1.0])
+
+    repeated = [c for c in clusters if int(c[2]) >= min_hits_per_cluster]
+    if len(repeated) < min_clusters:
+        return False
+    px, py = float(xy[0]), float(xy[1])
+    return any(math.hypot(px - c[0], py - c[1]) <= cluster_radius_px for c in repeated)
 
 
 def detect_typing_visual_effect(
@@ -502,7 +545,7 @@ def run_task(
     dry_run: bool = False,
     review_all: bool = False,
     use_sheet: bool = False,
-    auto_sheet: bool = True,
+    auto_sheet: bool = False,
     auto_sheet_after: int = 8,
     monitor_sheet: bool = False,
     monitor_interval: int = 3,
@@ -1765,6 +1808,7 @@ def _run_task_inner(
             if sheet is not None:
                 sheet = sheet_advance(sheet, cid)
                 checkpoint_steps_elapsed = 0
+                recent_spatial_clicks.clear()
                 if store is not None and task_id is not None and hasattr(store, "set_sheet"):
                     try:
                         store.set_sheet(task_id, sheet)
@@ -2287,18 +2331,11 @@ def _run_task_inner(
                     else:
                         desk.click(px, py)
 
-                if (
-                    not is_hover
-                    and fast_focus
-                    and getattr(desk, "cursor_focus_verify", False)
-                    and hasattr(desk, "cursor_shape")
-                    and (base_seq is None or desk.capture_change_seq() == base_seq)
-                    and desk.cursor_shape() not in ("ibeam", "wait", "")
-                ):
-                    cx_px, cy_px = _center(box_01, desk.width, desk.height)
-                    px = max(2.0, min(desk.width - 3.0, cx_px + 6.0))
-                    py = max(2.0, min(desk.height - 3.0, cy_px))
-                    desk.click(px, py)
+                if not is_hover and is_txt_click and btn_num == 1:
+                    px, py, box_01, probed_reclicked = probe_ibeam_input_focus(desk, box_01, px, py)
+                    if probed_reclicked and target:
+                        _box_cache_put(store, ckey, {**g_info, "box": box_01})
+                last_approx_roi = (box_01["left"], box_01["top"], box_01["right"], box_01["bottom"])
 
                 if clear_first_click:
                     if hasattr(desk, "clear_focused_input"):
@@ -2333,6 +2370,17 @@ def _run_task_inner(
                     desk.click(px, py, button=btn_num, clicks=n_clicks)
                 else:
                     desk.click(px, py)
+                if not is_hover and is_txt_click and btn_num == 1:
+                    w_d = max(1, int(getattr(desk, "width", 1366) or 1366))
+                    h_d = max(1, int(getattr(desk, "height", 768) or 768))
+                    seed_b = normalize_box_01({
+                        "left": (px - 60.0) / w_d,
+                        "right": (px + 60.0) / w_d,
+                        "top": (py - 18.0) / h_d,
+                        "bottom": (py + 18.0) / h_d,
+                    })
+                    px, py, shifted_b, _ = probe_ibeam_input_focus(desk, seed_b, px, py)
+                    last_approx_roi = (shifted_b["left"], shifted_b["top"], shifted_b["right"], shifted_b["bottom"])
                 if clear_first_click:
                     if hasattr(desk, "clear_focused_input"):
                         desk.clear_focused_input()
@@ -2700,14 +2748,16 @@ def _run_task_inner(
         newly_quarantined = scan_download_firewall_fn()
 
         hotspot_hits = 0
+        pingpong_hits = False
         if clicked_xy is not None and kind in ("click", "double_click", "right_click") and not _is_text_input_click(act):
             recent_spatial_clicks.append((step, clicked_xy[0], clicked_xy[1]))
             if len(recent_spatial_clicks) > 24:
                 recent_spatial_clicks = recent_spatial_clicks[-24:]
             hotspot_hits = count_spatial_hotspot_clicks(recent_spatial_clicks, step, clicked_xy)
+            pingpong_hits = detect_semantic_pingpong(recent_spatial_clicks, step, clicked_xy)
 
         no_change_streak = 0 if changed else (no_change_streak + 1)
-        if clicked_xy is not None and (not changed or hotspot_hits >= 3):
+        if clicked_xy is not None and (not changed or hotspot_hits >= 3 or pingpong_hits):
             last_click_xy = clicked_xy
         elif kind == "type" and not changed and last_input_click_xy is not None:
             last_click_xy = last_input_click_xy
@@ -2731,6 +2781,15 @@ def _run_task_inner(
                     "without advancing (card hover or sticky ad banners can fake pixel changes). If a sticky bottom/floating "
                     "promo banner (e.g. 'BIG SALE') overlaps the target, scroll by dy=280 FIRST to move the target clear of the banner; "
                     "or if the item was already added, open Cart directly."
+                )
+        elif pingpong_hits:
+            pending.clear()
+            _drain_stream()
+            if not focus_hint:
+                focus_hint = (
+                    "PING-PONG LOOP DETECTED: You are alternating between buttons on the same page without navigating forward. "
+                    "Check for an open confirmation modal (e.g. 'Added!' popup -> click 'View Cart' or 'Continue Shopping' inside the modal), "
+                    "dismiss blocking ad/cookie overlays, or scroll targets clear of sticky banners."
                 )
         elif repeat_streak >= 2 and not focus_hint:
             focus_hint = (

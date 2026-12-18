@@ -260,6 +260,7 @@ def main() -> int:
                 dry_run=(profile.mode == "guide"),
                 review_all=(profile.mode == "review"),
                 use_sheet=os.environ.get("SKY_USE_SHEET", "0") == "1",
+                auto_sheet=os.environ.get("SKY_AUTO_SHEET", "0") == "1",
                 policy=policy,
                 media_dir=prof_media_dir,
             )

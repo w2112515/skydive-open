@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from typing import Any, Callable
 
 from PIL import Image, ImageDraw
@@ -106,6 +107,104 @@ def tighten_text_input_box(box_01: dict[str, float] | list[float] | tuple[float,
         nl = cx - bw * 0.25
         nr = cx + bw * 0.25
     return normalize_box_01({"left": nl, "top": cy - half_v, "right": nr, "bottom": cy + half_v}) or norm
+
+
+def probe_ibeam_input_focus(
+    desk: Any,
+    box_01: dict[str, float] | list[float] | tuple[float, ...] | None,
+    px: float,
+    py: float,
+) -> tuple[float, float, dict[str, float], bool]:
+    """Zero-CDP X11 XFixes vertical hover probe to recover missed `<input>` clicks before typing.
+
+    When a planner `approx_box` includes the heading/label above or gap below a ~36px `<input>`,
+    the initial click lands on non-editable background (`cursor_shape() == 'arrow' | 'hand'`).
+    Instead of nudging X at the same wrong Y or gating on `capture_change_seq() == base_seq`
+    (where animated ad carousels accidentally bypassed focus checks):
+      1. Glides vertically (`+14, -14, +26, -26, +38, -38` px scaled by viewport height) WITHOUT clicking.
+      2. Clicks ONCE only at the exact Y where X11 confirms `'ibeam'`, shifting `box_01` vertically so
+         `detect_typing_visual_effect` and compiled `VisualPlaybook` anchors track the true `<input>`.
+      3. Restores pointer to `(px, py)` with 0 extra clicks if custom CSS never sets `'ibeam'`.
+    """
+    norm = normalize_box_01(box_01) or {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
+    cur_x, cur_y = float(px), float(py)
+    if not (getattr(desk, "cursor_focus_verify", False) and hasattr(desk, "cursor_shape")):
+        return cur_x, cur_y, norm, False
+
+    def _pause(sec: float) -> None:
+        if hasattr(desk, "_sleep"):
+            desk._sleep(sec)
+        else:
+            time.sleep(sec)
+
+    def _glide(tx: float, ty: float, dur: float = 0.022) -> None:
+        if hasattr(desk, "move_to"):
+            try:
+                desk.move_to(tx, ty, duration=dur)
+            except TypeError:
+                desk.move_to(tx, ty)
+
+    shape = str(desk.cursor_shape() or "")
+    if shape in ("ibeam", "wait", ""):
+        return cur_x, cur_y, norm, False
+    _pause(0.020)
+    shape = str(desk.cursor_shape() or "")
+    if shape in ("ibeam", "wait", ""):
+        return cur_x, cur_y, norm, False
+
+    w = max(320, int(getattr(desk, "width", 1366) or 1366))
+    h = max(240, int(getattr(desk, "height", 768) or 768))
+    v_scale = max(0.85, min(1.6, float(h) / 768.0))
+    box_l_px = float(norm["left"]) * w
+    box_r_px = float(norm["right"]) * w
+    box_t_px = float(norm["top"]) * h
+    box_b_px = float(norm["bottom"]) * h
+    box_w_px = max(8.0, box_r_px - box_l_px)
+    min_probe_y = max(4.0, box_t_px - 26.0 * v_scale)
+    max_probe_y = min(float(h) - 5.0, box_b_px + 28.0 * v_scale)
+
+    # Probe downward (+14, +26) BEFORE upward (-14) so bloated heading+input boxes step down into `<input>`
+    # rather than upward onto selectable `<h2>` / `<label>` static text glyphs, and stay within box slack
+    # so an Email `<input>` probe never leaps into a separate Password `<input>` row below.
+    base_offsets = (14.0, 26.0, -14.0, 38.0, -26.0)
+    tried_ys: list[float] = []
+    for raw_dy in base_offsets:
+        cand_y = max(4.0, min(float(h) - 5.0, cur_y + raw_dy * v_scale))
+        if cand_y < min_probe_y or cand_y > max_probe_y:
+            continue
+        if abs(cand_y - cur_y) < 4.0 or any(abs(cand_y - ty) < 4.0 for ty in tried_ys):
+            continue
+        tried_ys.append(cand_y)
+        _glide(cur_x, cand_y, 0.022)
+        _pause(0.020)
+        if str(desk.cursor_shape() or "") != "ibeam":
+            continue
+        # Two-point horizontal width confirmation: real `<input>` fields stay `ibeam` across their empty
+        # right-center fill (`~70%` width, avoiding right-edge eye/clear icons), whereas short left-aligned
+        # static text labels (`"Email"`, `"Password"` under CSS `cursor: auto`) drop back to `"arrow"`.
+        if box_w_px >= 96.0:
+            alt_x = min(
+                float(w) - 6.0,
+                min(box_r_px - max(18.0, box_w_px * 0.22), max(cur_x + 36.0, box_l_px + box_w_px * 0.70)),
+            )
+            if abs(alt_x - cur_x) >= 24.0:
+                _glide(alt_x, cand_y, 0.018)
+                _pause(0.018)
+                if str(desk.cursor_shape() or "") != "ibeam":
+                    continue
+        desk.click(cur_x, cand_y)
+        bh = max(0.020, min(0.075, float(norm["bottom"]) - float(norm["top"])))
+        cy_new = max(bh * 0.5, min(1.0 - bh * 0.5, cand_y / float(h)))
+        shifted = normalize_box_01({
+            "left": float(norm["left"]),
+            "right": float(norm["right"]),
+            "top": cy_new - bh * 0.5,
+            "bottom": cy_new + bh * 0.5,
+        }) or norm
+        return cur_x, cand_y, shifted, True
+
+    _glide(cur_x, cur_y, 0.015)
+    return cur_x, cur_y, norm, False
 
 
 def render_crop_zoom_grid(

@@ -593,3 +593,217 @@ def test_redteam_audit_remediations_all_eight_probes(tmp_path: Path):
     finally:
         store.close()
 
+
+def test_round3_ibeam_vertical_probe_and_semantic_pingpong(tmp_path):
+    """Verify X11 `probe_ibeam_input_focus` vertical hover recovery, `detect_semantic_pingpong`, & `auto_sheet=False` default."""
+    from PIL import Image, ImageDraw
+    from sky.grounding import probe_ibeam_input_focus
+    from sky.orchestrator import detect_semantic_pingpong, run_task
+    from sky.pixels import prepare_planner_jpeg
+
+    # 1. Direct unit tests for `probe_ibeam_input_focus`
+    class _IbeamProbeDesk:
+        width = 1366
+        height = 768
+        cursor_focus_verify = True
+
+        def __init__(self, *, ibeam_band: tuple[float, float] | None = (314.0, 346.0)):
+            self.ibeam_band = ibeam_band
+            self.x = 400.0
+            self.y = 290.0
+            self.moves: list[tuple[float, float]] = []
+            self.clicks: list[tuple[float, float]] = []
+
+        def _sleep(self, _sec: float) -> None:
+            return None
+
+        def move_to(self, tx: float, ty: float, duration: float | None = None) -> None:
+            del duration
+            self.x, self.y = float(tx), float(ty)
+            self.moves.append((self.x, self.y))
+
+        def click(self, tx: float, ty: float, **_kw) -> None:
+            self.x, self.y = float(tx), float(ty)
+            self.clicks.append((self.x, self.y))
+
+        def cursor_shape(self) -> str:
+            if self.ibeam_band is not None and self.ibeam_band[0] <= self.y <= self.ibeam_band[1]:
+                return "ibeam"
+            if self.y < 280.0:
+                return "hand"
+            return "arrow"
+
+    # (a) Already inside `<input>` (`ibeam`): 0 extra moves, 0 extra clicks
+    d_ok = _IbeamProbeDesk(ibeam_band=(314.0, 346.0))
+    d_ok.y = 328.0
+    nx, ny, nb, reclicked = probe_ibeam_input_focus(d_ok, [0.2, 0.40, 0.5, 0.45], 400.0, 328.0)
+    assert (nx, ny, reclicked) == (400.0, 328.0, False)
+    assert d_ok.moves == [] and d_ok.clicks == []
+
+    # (b) Bloated label+input box landed at `y=292` (`arrow`), real `<input>` sits +26px below (`314..346`),
+    #     and a link sits above (`y<280` -> `hand`). Probe glides without clicking `hand`, finds `ibeam` at `y=318`,
+    #     clicks ONCE, and shifts `box_01` vertically onto the real `<input>`!
+    d_shift = _IbeamProbeDesk(ibeam_band=(314.0, 346.0))
+    d_shift.y = 292.0
+    nx2, ny2, nb2, reclicked2 = probe_ibeam_input_focus(d_shift, [0.2, 0.31, 0.5, 0.45], 400.0, 292.0)
+    assert reclicked2 is True
+    assert nx2 == 400.0
+    assert 314.0 <= ny2 <= 346.0
+    assert len(d_shift.clicks) == 1 and d_shift.clicks[0] == (400.0, ny2)
+    assert abs(((nb2["top"] + nb2["bottom"]) * 0.5) - (ny2 / 768.0)) < 0.01
+
+    # (c) Custom-CSS input that never reports `ibeam`: restores pointer to original `(400, 292)` with 0 extra clicks!
+    d_custom = _IbeamProbeDesk(ibeam_band=None)
+    d_custom.y = 292.0
+    nx3, ny3, _, reclicked3 = probe_ibeam_input_focus(d_custom, [0.2, 0.35, 0.5, 0.41], 400.0, 292.0)
+    assert (nx3, ny3, reclicked3) == (400.0, 292.0, False)
+    assert d_custom.clicks == []
+    assert (d_custom.x, d_custom.y) == (400.0, 292.0)
+
+    # (d) Round-4 Red-Team regression: selectable static `<div>Email</div>` label above `<input>` emits
+    #     `ibeam` at left glyphs (`x <= 360`, `y = 280..294`) under CSS `cursor: auto`, while real `<input>`
+    #     sits at `y = 316..352` across `x = 273..683`. Probe MUST reject the narrow static label via
+    #     downward-first ordering + horizontal width confirmation and click the real `<input>`!
+    class _StaticLabelTrapDesk(_IbeamProbeDesk):
+        def cursor_shape(self) -> str:
+            # Narrow selectable static label `"Email"` on left (`x <= 360`) above input
+            if 280.0 <= self.y <= 294.0 and 273.0 <= self.x <= 360.0:
+                return "ibeam"
+            # Real `<input>` box spanning `273..683` (`0.20..0.50` of 1366)
+            if 316.0 <= self.y <= 352.0 and 273.0 <= self.x <= 665.0:
+                return "ibeam"
+            return "arrow"
+
+    d_trap = _StaticLabelTrapDesk()
+    d_trap.x, d_trap.y = 320.0, 300.0  # Landed in gap: +14=314 (arrow), -14=286 (static label!), +26=326 (real input!)
+    nx4, ny4, _, reclicked4 = probe_ibeam_input_focus(d_trap, [0.20, 0.34, 0.50, 0.46], 320.0, 300.0)
+    assert reclicked4 is True
+    assert (nx4, ny4) == (320.0, 326.0)
+    assert d_trap.clicks == [(320.0, 326.0)]
+
+    # 2. End-to-end `run_task` recovery even while an animated ad advances `capture_change_seq()`!
+    class _AnimatedInputDesk:
+        width = 1366
+        height = 768
+        xd = True  # Activate real-X11 `detect_typing_visual_effect` check
+        cursor_focus_verify = True
+
+        def __init__(self):
+            self._seq = 0
+            self.x = 200.0
+            self.y = 200.0
+            self.focused_input = False
+            self.typed_value = ""
+            self._pil = self._render("")
+
+        def _render(self, txt: str) -> Image.Image:
+            im = Image.new("RGB", (self.width, self.height), (250, 250, 252))
+            dr = ImageDraw.Draw(im)
+            dr.text((280, 286), "Login to your account", fill=(40, 40, 45))
+            dr.rectangle((280, 316, 620, 352), outline=(160, 165, 175), fill=(255, 255, 255))
+            if txt:
+                dr.text((292, 326), txt, fill=(15, 15, 20))
+            return im
+
+        def _sleep(self, _s: float) -> None:
+            return None
+
+        def capture_change_seq(self) -> int:
+            return self._seq
+
+        def get_pil_image(self) -> Image.Image:
+            return self._pil.copy()
+
+        def get_frame(self, **_kw) -> bytes:
+            return prepare_planner_jpeg(self._pil, max_width=1024, quality=78)
+
+        def window_titles(self) -> list[str]:
+            return ["Automation Exercise - Signup / Login"]
+
+        def move_to(self, tx: float, ty: float, duration: float | None = None) -> None:
+            del duration
+            self.x, self.y = float(tx), float(ty)
+
+        def click(self, tx: float, ty: float, **_kw) -> None:
+            self.x, self.y = float(tx), float(ty)
+            # Simulate background ad carousel advancing `_seq` during click!
+            self._seq += 1
+            self.focused_input = (280.0 <= self.x <= 620.0 and 316.0 <= self.y <= 352.0)
+
+        def click_box(self, box_01: dict[str, float], **_kw) -> tuple[float, float]:
+            cx = (box_01["left"] + box_01["right"]) * 0.5 * self.width
+            cy = (box_01["top"] + box_01["bottom"]) * 0.5 * self.height
+            self.click(cx, cy)
+            return cx, cy
+
+        def cursor_shape(self) -> str:
+            return "ibeam" if (280.0 <= self.x <= 620.0 and 316.0 <= self.y <= 352.0) else "arrow"
+
+        def type_text(self, text: str, **_kw) -> None:
+            if self.focused_input:
+                self.typed_value += text
+                self._pil = self._render(self.typed_value)
+                self._seq += 1
+
+        def wait_for_change(self, **_kw):
+            return self.get_frame(), True, 0.05
+
+    plan_sheet_invocations = 0
+
+    class _ShiftedBoxLoginPlanner:
+        def __init__(self):
+            self.calls = 0
+
+        def plan_sheet(self, *_a, **_kw):
+            nonlocal plan_sheet_invocations
+            plan_sheet_invocations += 1
+            return {"current": "1", "checkpoints": [{"id": "1", "title": "Login", "status": "in_progress"}]}
+
+        def plan_batch(self, goal, frame, history, n=3, **_kw):
+            del goal, frame, history, n
+            self.calls += 1
+            if self.calls == 1:
+                # Shifted box centered at `y=292` (above `<input>` at `316..352`), batched directly with `type`!
+                return [
+                    {
+                        "type": "click",
+                        "target": "Email Address input field",
+                        "is_text_input": True,
+                        "approx_box": [205, 360, 454, 401],  # center y = 0.3805 * 768 = 292.2px!
+                    },
+                    {"type": "type", "text": "skydive.tester@mailinator.com"},
+                ]
+            return [{"type": "done", "result": {"ok": True}}]
+
+    anim_desk = _AnimatedInputDesk()
+    hist_ib, st_ib = run_task(anim_desk, _ShiftedBoxLoginPlanner(), None, "Log in", max_steps=10, verify=False)
+    assert st_ib == "done"
+    assert anim_desk.typed_value == "skydive.tester@mailinator.com"
+    assert all(e.get("outcome", {}).get("error") != "unfocused_typing" for e in hist_ib)
+    # Also confirms `auto_sheet=False` default invokes 0 uncached `plan_sheet` calls on smooth runs!
+    assert plan_sheet_invocations == 0
+
+    # 3. `detect_semantic_pingpong`: catches `Add to cart <-> Cart <-> Close Ad <-> Cart <-> Add to cart`
+    #    without false-positiving on sequential list clicks or fresh modal escape clicks!
+    seq_clicks = [(1, 200.0, 300.0), (2, 500.0, 300.0), (3, 800.0, 300.0), (4, 1100.0, 300.0)]
+    assert detect_semantic_pingpong(seq_clicks, 4, (1100.0, 300.0)) is False
+
+    # Menu -> Opt1 (y=180) -> Menu -> Opt2 (y=236, 56px apart): tightly separated at `cluster_radius_px=48` -> False!
+    menu_clicks = [(1, 100.0, 40.0), (2, 120.0, 180.0), (3, 102.0, 42.0), (4, 120.0, 236.0)]
+    assert detect_semantic_pingpong(menu_clicks, 4, (120.0, 236.0)) is False
+
+    # `DS_OFF run2` pattern: Add to cart (520,620) -> Cart (830,45) -> Close Ad (1280,690) -> Cart (832,46) -> Add to cart (522,618)
+    pp_clicks = [
+        (36, 520.0, 620.0),
+        (37, 830.0, 45.0),
+        (38, 1280.0, 690.0),
+        (39, 832.0, 46.0),
+        (40, 522.0, 618.0),
+    ]
+    assert detect_semantic_pingpong(pp_clicks, 40, (522.0, 618.0)) is True
+
+    # Next step: agent clicks fresh modal CTA 'View Cart' at (680, 410) -> immediately clears warning (False)!
+    pp_escaped = [*pp_clicks, (41, 680.0, 410.0)]
+    assert detect_semantic_pingpong(pp_escaped, 41, (680.0, 410.0)) is False
+
+

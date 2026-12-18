@@ -23,7 +23,7 @@ from typing import Any, Callable
 from PIL import Image, ImageChops, ImageFilter
 
 from .desktop import sample_box_point
-from .grounding import local_ocr_snap, normalize_box_01, tighten_text_input_box
+from .grounding import local_ocr_snap, normalize_box_01, probe_ibeam_input_focus, tighten_text_input_box
 from .pixels import dhash_bytes, hamming_distance_hex
 from .skills import (
     _run_crop_ocr,
@@ -1543,18 +1543,8 @@ class ReflexRunner:
                         px, py = desk.click_box(sample_hit_box)
                 else:
                     px, py = desk.click_box(sample_hit_box)
-                if (
-                    is_input
-                    and getattr(desk, "cursor_focus_verify", False)
-                    and hasattr(desk, "cursor_shape")
-                    and (base_seq is None or desk.capture_change_seq() == base_seq)
-                    and desk.cursor_shape() not in ("ibeam", "wait", "")
-                ):
-                    cx_px = (hit_box["left"] + hit_box["right"]) * 0.5 * desk.width
-                    cy_px = (hit_box["top"] + hit_box["bottom"]) * 0.5 * desk.height
-                    px = max(2.0, min(desk.width - 3.0, cx_px + 6.0))
-                    py = max(2.0, min(desk.height - 3.0, cy_px))
-                    desk.click(px, py)
+                if is_input and btn_num == 1:
+                    px, py, hit_box, _ = probe_ibeam_input_focus(desk, hit_box, px, py)
                 if clear_first_click:
                     if hasattr(desk, "clear_focused_input"):
                         desk.clear_focused_input()
