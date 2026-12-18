@@ -265,6 +265,76 @@ def derive_biometric_persona(seed_key: str) -> dict[str, float]:
     }
 
 
+_MACOS_GPU_POOL = (
+    ("Apple Inc.", "Apple M1", 8, 2),
+    ("Apple Inc.", "Apple M2", 8, 2),
+    ("Apple Inc.", "Apple M2 Pro", 10, 2),
+    ("Apple Inc.", "Apple M3", 8, 2),
+    ("Apple Inc.", "Apple M3 Pro", 12, 2),
+)
+_WINDOWS_GPU_POOL = (
+    ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 1.25),
+    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 1),
+    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 1.25),
+    ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 1.25),
+    ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 770 Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 1),
+)
+_LINUX_GPU_POOL = (
+    ("Intel", "Mesa Intel(R) UHD Graphics (TGL GT2)", 8, 1),
+    ("AMD", "AMD Radeon Graphics (radeonsi, renoir, LLVM 15.0.7, DRM 3.49)", 12, 1),
+)
+
+
+def derive_device_fingerprint(seed_key: str | None, os_fingerprint: str | None = "macos") -> dict[str, Any]:
+    """Derive a lifelong per-account hardware/Canvas/Font profile (consistent per account, diverse across fleet)."""
+    import hashlib as _hashlib
+
+    os_fp = (os_fingerprint or "macos").lower()
+    if os_fp == "windows":
+        pool = _WINDOWS_GPU_POOL
+        default_idx = 0
+    elif os_fp == "linux":
+        pool = _LINUX_GPU_POOL
+        default_idx = 0
+    else:
+        os_fp = "macos"
+        pool = _MACOS_GPU_POOL
+        default_idx = 1  # Apple M2 default when unseeded
+
+    if not seed_key:
+        vendor, renderer, cores, dpr = pool[default_idx]
+        return {
+            "os_fp": os_fp,
+            "webgl_vendor": vendor,
+            "webgl_renderer": renderer,
+            "hardware_concurrency": cores,
+            "device_pixel_ratio": dpr,
+            "canvas_seed": None,
+            "canvas_aa_offset": None,
+            "fonts_spacing_seed": None,
+            "audio_sample_rate": 48000,
+        }
+
+    digest = _hashlib.sha256(f"sky-device-v1::{os_fp}::{seed_key}".encode("utf-8")).digest()
+    idx = int.from_bytes(digest[0:2], "big") % len(pool)
+    vendor, renderer, cores, dpr = pool[idx]
+    canvas_seed = (int.from_bytes(digest[2:6], "big") & 0x7FFFFFFF) or 1337
+    canvas_aa_offset = (int.from_bytes(digest[6:8], "big") % 81) - 40  # -40..+40
+    fonts_seed = (int.from_bytes(digest[8:12], "big") & 0x7FFFFFFF) or 4242
+    audio_sr = 48000 if (digest[12] % 4 != 0) else 44100
+    return {
+        "os_fp": os_fp,
+        "webgl_vendor": vendor,
+        "webgl_renderer": renderer,
+        "hardware_concurrency": cores,
+        "device_pixel_ratio": dpr,
+        "canvas_seed": canvas_seed,
+        "canvas_aa_offset": canvas_aa_offset,
+        "fonts_spacing_seed": fonts_seed,
+        "audio_sample_rate": audio_sr,
+    }
+
+
 def configure_camoufox_profile_dir(
     bdir: Path | str,
     *,
@@ -275,38 +345,36 @@ def configure_camoufox_profile_dir(
     timezone_id: str | None = "America/New_York",
     proxy_url: str | None = None,
     download_dir: str = "/workspace/media",
+    persona_seed: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Write Camoufox C++ engine fingerprint JSON + `user.js` proxy/platform prefs and return chunked env vars."""
     bpath = Path(bdir)
     bpath.mkdir(parents=True, exist_ok=True)
-    os_fp = (os_fingerprint or "macos").lower()
+    dev = derive_device_fingerprint(persona_seed, os_fingerprint)
+    os_fp = dev["os_fp"]
     gecko_ver = os.environ.get("SKY_CAMOUFOX_RV_VERSION", "159.0").strip() or "159.0"
     if os_fp == "windows":
         nav_ua = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{gecko_ver}) Gecko/20100101 Firefox/{gecko_ver}"
         nav_app_ver = "5.0 (Windows)"
         nav_platform = "Win32"
         nav_oscpu = "Windows NT 10.0; Win64; x64"
-        webgl_vendor = "Google Inc. (Intel)"
-        webgl_renderer = "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"
     elif os_fp == "linux":
         nav_ua = f"Mozilla/5.0 (X11; Linux x86_64; rv:{gecko_ver}) Gecko/20100101 Firefox/{gecko_ver}"
         nav_app_ver = "5.0 (X11)"
         nav_platform = "Linux x86_64"
         nav_oscpu = "Linux x86_64"
-        webgl_vendor = "Intel"
-        webgl_renderer = "Mesa Intel(R) UHD Graphics (TGL GT2)"
     else:
-        os_fp = "macos"
         nav_ua = f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{gecko_ver}) Gecko/20100101 Firefox/{gecko_ver}"
         nav_app_ver = "5.0 (Macintosh)"
         nav_platform = "MacIntel"
         nav_oscpu = "Intel Mac OS X 10.15"
-        webgl_vendor = "Apple Inc."
-        webgl_renderer = "Apple M2"
+
+    webgl_vendor = dev["webgl_vendor"]
+    webgl_renderer = dev["webgl_renderer"]
 
     loc = locale or "en-US"
     lang_primary = loc.split("-")[0]
-    cam_config = {
+    cam_config: dict[str, Any] = {
         "navigator.userAgent": nav_ua,
         "headers.User-Agent": nav_ua,
         "navigator.appVersion": nav_app_ver,
@@ -314,21 +382,34 @@ def configure_camoufox_profile_dir(
         "navigator.oscpu": nav_oscpu,
         "navigator.language": loc,
         "headers.Accept-Language": f"{loc},{lang_primary};q=0.9",
-        "navigator.hardwareConcurrency": 8,
+        "navigator.hardwareConcurrency": int(dev["hardware_concurrency"]),
         "screen.width": int(width),
         "screen.height": int(height),
         "screen.availWidth": int(width),
         "screen.availHeight": max(400, int(height) - 28),
         "window.outerWidth": int(width),
         "window.outerHeight": int(height),
+        "window.devicePixelRatio": dev["device_pixel_ratio"],
         "webGl:vendor": webgl_vendor,
         "webGl:renderer": webgl_renderer,
         "webgl:vendor": webgl_vendor,
         "webgl:renderer": webgl_renderer,
+        "AudioContext:sampleRate": int(dev["audio_sample_rate"]),
+        "mediaDevices:enabled": True,
+        "mediaDevices:webcams": 1,
+        "mediaDevices:micros": 1,
+        "mediaDevices:speakers": 1,
         "locale:language": lang_primary,
         "locale:region": (loc.split("-")[1] if "-" in loc else "US"),
         "timezone": timezone_id or "America/New_York",
     }
+    if dev["canvas_seed"] is not None:
+        cam_config["canvas:seed"] = int(dev["canvas_seed"])
+        cam_config["canvas:aaOffset"] = int(dev["canvas_aa_offset"])
+        cam_config["fonts:spacing_seed"] = int(dev["fonts_spacing_seed"])
+    if proxy_url:
+        cam_config["webrtc:proxied"] = True
+        cam_config["network:ipv4Only"] = True
     cfg_json = json.dumps(cam_config, ensure_ascii=False, separators=(",", ":"))
     (bpath / "camoufox_fingerprint.json").write_text(cfg_json, encoding="utf-8")
 
@@ -361,11 +442,11 @@ def configure_camoufox_profile_dir(
         f'user_pref("browser.download.manager.showWhenStarting", false); {marker}',
         f'user_pref("browser.download.alwaysOpenPanel", false); {marker}',
         f'user_pref("browser.helperApps.neverAsk.saveToDisk", "{silent_mime_list}"); {marker}',
-        f'user_pref("permissions.default.desktop-notification", 2); {marker}',
+        f'user_pref("permissions.default.desktop-notification", 0); {marker}',
+        f'user_pref("dom.webnotifications.requireuserinteraction", true); {marker}',
         f'user_pref("permissions.default.geo", 2); {marker}',
         f'user_pref("permissions.default.camera", 2); {marker}',
         f'user_pref("permissions.default.microphone", 2); {marker}',
-        f'user_pref("dom.webnotifications.enabled", false); {marker}',
     ])
     if proxy_url:
         from urllib.parse import urlparse
@@ -623,6 +704,7 @@ class Desktop:
         self._procs: list[subprocess.Popen] = []
         self._bridges: list[Any] = []
         self.rng = random.Random(seed)
+        self.persona_seed = persona_seed
         self.persona = derive_biometric_persona(persona_seed or str(seed or display or "default"))
         self.speed = max(0.05, float(speed))
         self._x = self.width * 0.5
@@ -1155,6 +1237,7 @@ class Desktop:
                 timezone_id=timezone_id,
                 proxy_url=proxy_url,
                 download_dir=str(download_dir or "/workspace/media"),
+                persona_seed=self.persona_seed,
             )
             env_extra.update(cam_env)
             args = [

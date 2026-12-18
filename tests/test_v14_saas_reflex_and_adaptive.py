@@ -1012,6 +1012,17 @@ def test_round5_camoufox_docker_xdg_cache_webgl_ua_and_direct_proxy_ssrf_guard(t
     mac_ujs = (mac_dir / "user.js").read_text(encoding="utf-8")
     assert '"webgl.force-enabled", true' in mac_ujs
     assert '"gfx.x11-egl.force-disabled", true' in mac_ujs
+    assert '"permissions.default.desktop-notification", 0' in mac_ujs
+    assert '"dom.webnotifications.requireuserinteraction", true' in mac_ujs
+
+    # Per-account lifelong device diversity: same account stays identical; distinct accounts diverge in Canvas/Font seeds
+    acc_a1, _ = configure_camoufox_profile_dir(tmp_path / "a1", os_fingerprint="macos", persona_seed="t1:acct_alpha")
+    acc_a2, _ = configure_camoufox_profile_dir(tmp_path / "a2", os_fingerprint="macos", persona_seed="t1:acct_alpha")
+    acc_b, _ = configure_camoufox_profile_dir(tmp_path / "b1", os_fingerprint="macos", persona_seed="t1:acct_beta")
+    ca1, ca2, cb = json.loads(acc_a1), json.loads(acc_a2), json.loads(acc_b)
+    assert ca1["canvas:seed"] == ca2["canvas:seed"] and ca1["fonts:spacing_seed"] == ca2["fonts:spacing_seed"]
+    assert ca1["canvas:seed"] != cb["canvas:seed"] and ca1["fonts:spacing_seed"] != cb["fonts:spacing_seed"]
+    assert ca1["mediaDevices:webcams"] == 1 and ca1["window.devicePixelRatio"] == 2
 
     win_dir = tmp_path / "win_prof"
     win_json, _ = configure_camoufox_profile_dir(win_dir, width=1536, height=864, os_fingerprint="windows")

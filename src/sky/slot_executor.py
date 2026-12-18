@@ -546,6 +546,8 @@ class DualTierSlotManager:
         mem_limit = os.environ.get("SKY_SLOT_MEMORY_LIMIT", "1536m")
         swap_limit = os.environ.get("SKY_SLOT_SWAP_LIMIT", "2048m")
         tmpfs_size = os.environ.get("SKY_SLOT_TMPFS_SIZE", "384m")
+        warm_engine = (os.environ.get("SKY_WARM_POOL_ENGINE") or "chromium").strip().lower()
+        warm_image = self.camoufox_docker_image if warm_engine == "camoufox" else self.docker_image
         cmd = [
             "docker", "run", "-d", "--rm",
             "--name", cname,
@@ -568,7 +570,7 @@ class DualTierSlotManager:
             "-v", f"{ws_dir}:/workspace:rw",
             "-v", f"{proxy_dir}:/run/sky-proxy:ro",
             "--tmpfs", f"/tmp:rw,nosuid,nodev,mode=1777,size={tmpfs_size}",
-            self.docker_image,
+            warm_image,
             "standby",
         ]
         try:
@@ -581,7 +583,7 @@ class DualTierSlotManager:
             host_link.symlink_to(xsock)
             return {
                 "warm_id": warm_id,
-                "image": self.docker_image,
+                "image": warm_image,
                 "container_name": cname,
                 "display_num": disp_num,
                 "slot_dir": slot_dir,
@@ -900,6 +902,7 @@ class DualTierSlotManager:
             locale=profile.locale,
             timezone_id=profile.timezone_id,
             proxy_url=proxy_url,
+            persona_seed=f"{profile.tenant_id}:{profile.name}",
         )
         return cfg_json
 
@@ -953,7 +956,10 @@ class DualTierSlotManager:
             cmd.append("--restore-last-session")
         # Inside `--cap-drop ALL --security-opt no-new-privileges` container, disable nested userns zygote crash
         if os.environ.get("SKY_CONTAINER_CHROMIUM_SANDBOX") != "1":
-            cmd.append("--no-sandbox")
+            if "--no-sandbox" not in extra:
+                cmd.append("--no-sandbox")
+            if "--test-type" not in extra:
+                cmd.append("--test-type")
         if proxy_url:
             cmd += [
                 f"--proxy-server={proxy_url}",

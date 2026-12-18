@@ -65,11 +65,11 @@ def _seed_gecko_profile(profile_dir: pathlib.Path, home_dir: pathlib.Path) -> No
             'user_pref("browser.download.useDownloadDir", true);\n'
             'user_pref("browser.download.manager.showWhenStarting", false);\n'
             'user_pref("browser.download.alwaysOpenPanel", false);\n'
-            'user_pref("permissions.default.desktop-notification", 2);\n'
+            'user_pref("permissions.default.desktop-notification", 0);\n'
+            'user_pref("dom.webnotifications.requireuserinteraction", true);\n'
             'user_pref("permissions.default.geo", 2);\n'
             'user_pref("permissions.default.camera", 2);\n'
-            'user_pref("permissions.default.microphone", 2);\n'
-            'user_pref("dom.webnotifications.enabled", false);\n',
+            'user_pref("permissions.default.microphone", 2);\n',
             encoding="utf-8",
         )
 
