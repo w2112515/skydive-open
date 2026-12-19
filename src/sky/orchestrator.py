@@ -2552,11 +2552,11 @@ def _run_task_inner(
         elif kind in ("type_secret", "type_totp"):
             req_field = "totp" if kind == "type_totp" else str(act.get("field") or "password")
             clear_first_s = bool(act.get("clear_first", False))
-            focus_ok = (
-                desk.cursor_shape() in ("ibeam", "wait", "")
-                if (getattr(desk, "cursor_focus_verify", False) and hasattr(desk, "cursor_shape"))
-                else (bool(input_focused) or (hasattr(desk, "cursor_shape") and desk.cursor_shape() == "ibeam"))
-            )
+            cur_shape_s = desk.cursor_shape() if hasattr(desk, "cursor_shape") else ""
+            # Trust `input_focused` (planner just clicked a text input) OR live XFixes `ibeam` cursor,
+            # while still refusing unfocused blind secret typing on step 0 (`input_focused=False, cursor='arrow'`).
+            # Firefox/Camoucat often leaves `cursor_shape()=='arrow'` on focused `<input>` fields in Xvfb!
+            focus_ok = bool(input_focused) or (cur_shape_s == "ibeam")
             if secret_resolver is None:
                 no_change_streak += 1
                 pending.clear()

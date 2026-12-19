@@ -41,7 +41,7 @@ _COMMON_WEB_TLDS = frozenset({
 })
 _BENIGN_INFRA_ROOTS = frozenset({
     # Browser vendor & TLS PKI / OCSP / CRL infrastructure
-    "mozilla.com", "mozilla.org", "mozilla.net", "firefox.com",
+    "mozilla.com", "mozilla.org", "mozilla.net", "firefox.com", "openh264.org",
     "pki.goog", "lencr.org", "digicert.com", "sectigo.com", "usertrust.com",
     "letsencrypt.org", "globalsign.com", "entrust.net", "identrust.com", "amazontrust.com",
     "godaddy.com", "ssl.com", "buypass.com", "harica.gr", "trust-provider.com",

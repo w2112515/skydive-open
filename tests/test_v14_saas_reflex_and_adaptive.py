@@ -1185,6 +1185,18 @@ def test_round6_form_focus_settle_dense_dropdown_ocr_and_pingpong_keyboard_hint(
     assert st_dd == "done"
     assert any("DROPDOWN PING-PONG DETECTED" in h and "Down" in h for h in seen_hints)
 
+    # 7. Gecko background `ciscobinary.openh264.org` download must NEVER false-block `CredentialVault` anti-phishing!
+    from sky.credentials import CredentialVault
+    vault = CredentialVault(tmp_path / "vault_h264")
+    vault.upsert_credential("t1", "pm", username="u@proton.me", password="pw", allowed_domains=["proton.me"])
+    val_pw, _ = vault.resolve_secret(
+        "t1", "pm", "password",
+        current_site="account.proton.me",
+        observed_domains=["account.proton.me", "ciscobinary.openh264.org"],
+        recent_domains=["account.proton.me", "ciscobinary.openh264.org"],
+    )
+    assert val_pw == "pw"
+
 
 
 
