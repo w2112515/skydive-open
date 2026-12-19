@@ -1051,6 +1051,7 @@ def test_round6_form_focus_settle_dense_dropdown_ocr_and_pingpong_keyboard_hint(
     import time
     import sky.grounding as gmod
     from sky.desktop import Desktop
+    from sky.pixels import prepare_planner_jpeg
     from sky.grounding import (
         DeepSeekGrounder,
         extract_label_keywords,
