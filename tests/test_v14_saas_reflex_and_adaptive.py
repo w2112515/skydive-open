@@ -1014,6 +1014,8 @@ def test_round5_camoufox_docker_xdg_cache_webgl_ua_and_direct_proxy_ssrf_guard(t
     assert '"gfx.x11-egl.force-disabled", true' in mac_ujs
     assert '"permissions.default.desktop-notification", 0' in mac_ujs
     assert '"dom.webnotifications.requireuserinteraction", true' in mac_ujs
+    assert '"network.manage-offline-status", false' in mac_ujs
+    assert '"network.offline-mirrors-connectivity", false' in mac_ujs
 
     # Per-account lifelong device diversity: same account stays identical; distinct accounts diverge in Canvas/Font seeds
     acc_a1, _ = configure_camoufox_profile_dir(tmp_path / "a1", os_fingerprint="macos", persona_seed="t1:acct_alpha")

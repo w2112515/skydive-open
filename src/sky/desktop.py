@@ -436,6 +436,8 @@ def configure_camoufox_profile_dir(
         f'user_pref("webgl.disabled", false); {marker}',
         f'user_pref("webgl.force-enabled", true); {marker}',
         f'user_pref("gfx.x11-egl.force-disabled", true); {marker}',
+        f'user_pref("network.manage-offline-status", false); {marker}',
+        f'user_pref("network.offline-mirrors-connectivity", false); {marker}',
         f'user_pref("browser.download.folderList", 2); {marker}',
         f'user_pref("browser.download.dir", "{dl_escaped}"); {marker}',
         f'user_pref("browser.download.useDownloadDir", true); {marker}',
