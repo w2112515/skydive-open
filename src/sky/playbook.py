@@ -190,7 +190,6 @@ def wait_until_target_ready(
     Polls CIE-Lab opponent chroma saturation (gray disabled CTA -> bright active CTA) and ROI completion OCR,
     while aborting immediately on operator stop, CAPTCHA window titles, rate-limit banners, or error toasts.
     """
-    del target
     roi = normalize_box_01(approx_box_01) or {"left": 0.25, "top": 0.25, "right": 0.75, "bottom": 0.75}
     eff_timeout = max(0.5, min(180.0, float(timeout_s)))
     eff_poll = max(0.05, min(2.0, float(poll_s)))
@@ -199,6 +198,10 @@ def wait_until_target_ready(
 
     img0 = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
     base_mag = float(compute_lab_chroma_signature(img0, roi).get("chroma_mag", 0.0)) if img0 is not None else 0.0
+    base_dhash = dhash_bytes(img0) if img0 is not None else ""
+    base_titles = tuple(desk.window_titles()) if hasattr(desk, "window_titles") else ()
+    t_low = str(target or "").lower()
+    is_spinner_wait = any(k in t_low for k in ("spinner", "loading", "signing", "redirect", "after ", "转圈", "加载"))
     polls = 0
 
     while True:
@@ -212,9 +215,17 @@ def wait_until_target_ready(
             if not safe and s_reason.startswith(("risk_window_title", "human_pointer")):
                 return {"ready": False, "reason": s_reason, "waited_s": round(time.time() - t0, 2)}
 
+            # Full-page navigation or title transition during a loading/spinner wait means the awaited transition completed!
+            cur_titles = tuple(desk.window_titles()) if hasattr(desk, "window_titles") else ()
+            if base_titles and cur_titles and cur_titles != base_titles and polls >= 2:
+                return {"ready": True, "reason": "window_title_changed", "waited_s": round(time.time() - t0, 2)}
+            if is_spinner_wait and base_dhash and polls >= 2:
+                if hamming_distance_hex(base_dhash, dhash_bytes(img)) >= 12:
+                    return {"ready": True, "reason": "page_transition_settled", "waited_s": round(time.time() - t0, 2)}
+
             sig = compute_lab_chroma_signature(img, roi)
             cur_mag = float(sig.get("chroma_mag", 0.0))
-            if cur_mag >= min_enabled_chroma and (base_mag >= min_enabled_chroma or cur_mag >= base_mag + 6.0):
+            if (not is_spinner_wait) and cur_mag >= min_enabled_chroma and (base_mag >= min_enabled_chroma or cur_mag >= base_mag + 6.0):
                 return {
                     "ready": True,
                     "reason": f"chroma_enabled({base_mag:.1f}->{cur_mag:.1f})",
