@@ -593,17 +593,33 @@ def local_ocr_snap(
         else roi
     )
     tess_cfg = "--psm 6" if dense_opt else ""
-    try:
+
+    def _run_ocr_dict(im: Image.Image) -> dict[str, Any] | None:
         try:
-            data = pytesseract.image_to_data(
-                ocr_roi, lang=get_tesseract_lang(), config=tess_cfg, output_type=pytesseract.Output.DICT
-            )
-        except TypeError:
-            data = pytesseract.image_to_data(
-                ocr_roi, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
-            )
-    except Exception:  # noqa: BLE001
+            try:
+                return pytesseract.image_to_data(
+                    im, lang=get_tesseract_lang(), config=tess_cfg, output_type=pytesseract.Output.DICT
+                )
+            except TypeError:
+                return pytesseract.image_to_data(
+                    im, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
+                )
+        except Exception:  # noqa: BLE001
+            return None
+
+    data = _run_ocr_dict(ocr_roi)
+    if data is None:
         return None
+    # Dark/colored primary buttons (e.g. white "Next" on blue `#0067B8`) often drop out in raw Tesseract;
+    # fall back to inverted grayscale once if the raw ROI returned no readable text tokens!
+    if not any((t or "").strip() for t in (data.get("text") or [])):
+        try:
+            from PIL import ImageOps
+            inv_data = _run_ocr_dict(ImageOps.invert(ocr_roi.convert("L")))
+            if inv_data and any((t or "").strip() for t in (inv_data.get("text") or [])):
+                data = inv_data
+        except Exception:  # noqa: BLE001
+            pass
 
     texts = data.get("text") or []
     n = len(texts)

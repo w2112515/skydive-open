@@ -3,3 +3,4 @@ pillow>=10
 mss>=9
 python-xlib>=0.33
 requests>=2.31
+pytesseract>=0.3.10

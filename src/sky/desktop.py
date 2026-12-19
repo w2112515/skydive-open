@@ -1898,6 +1898,7 @@ class Desktop:
         if 0.0 <= since_click < 0.095:
             self._sleep(0.095 - since_click)
 
+        # Normalize focus cleanly on real X11: short post-click settle already ran above.
         remaining = text
         is_pure_ascii = all(ord(c) < 128 for c in remaining)
         ascii_limit = int(self.persona.get("ascii_type_limit", 280.0))
