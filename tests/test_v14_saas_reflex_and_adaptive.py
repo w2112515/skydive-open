@@ -1048,6 +1048,7 @@ def test_round5_camoufox_docker_xdg_cache_webgl_ua_and_direct_proxy_ssrf_guard(t
 
 
 def test_round6_form_focus_settle_dense_dropdown_ocr_and_pingpong_keyboard_hint(tmp_path: Path, monkeypatch):
+    import time
     import sky.grounding as gmod
     from sky.desktop import Desktop
     from sky.grounding import (

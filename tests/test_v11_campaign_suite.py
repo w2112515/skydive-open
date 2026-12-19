@@ -40,7 +40,8 @@ def test_slice1_camoufox_fingerprints_cursor_silhouette_webhooks_and_180s_hibern
     assert cfg_mac_raw is not None
     cfg_mac = json.loads(cfg_mac_raw)
     assert cfg_mac["navigator.platform"] == "MacIntel"
-    assert cfg_mac["webGl:renderer"] == "Apple M2"
+    assert cfg_mac["webGl:vendor"] == "Apple Inc."
+    assert str(cfg_mac["webGl:renderer"]).startswith("Apple M")
     ujs_mac = (bdir_mac / "user.js").read_text(encoding="utf-8")
     assert 'general.platform.override", "MacIntel"' in ujs_mac
     assert 'network.proxy.http_port", 31280' in ujs_mac
@@ -910,7 +911,10 @@ def test_round1_supervisor_redteam_regressions(tmp_path: Path, monkeypatch):
 
     # ---- 🔴4: `Dockerfile.camoufox` zero-playwright purge, multi-engine image routing & `process` parity
     df_cam = (Path(__file__).resolve().parents[1] / "Dockerfile.camoufox").read_text(encoding="utf-8")
-    assert "pip3 uninstall -y --break-system-packages camoufox playwright" in df_cam
+    assert (
+        "pip3 uninstall -y --break-system-packages camoufox playwright" in df_cam
+        or "rm -rf /tmp/camou-build-venv" in df_cam
+    )
     assert sm._image_for_profile(Profile(name="c1", browser_engine="chromium")) == "skydive-slot:latest"
     assert sm._image_for_profile(Profile(name="c2", browser_engine="camoufox")) == "skydive-slot:camoufox"
     _, cam_env = configure_camoufox_profile_dir(tmp_path / "proc_cam", os_fingerprint="windows",

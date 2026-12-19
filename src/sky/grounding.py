@@ -586,7 +586,7 @@ def local_ocr_snap(
 
     roi = img.crop((x0, y0, x1, y1))
     dense_opt = is_dense_option_target(target_desc)
-    scale_ocr = 2 if (dense_opt or (x1 - x0) <= 260 or (y1 - y0) <= 140) else 1
+    scale_ocr = 2 if dense_opt else 1
     ocr_roi = (
         roi.resize((roi.width * scale_ocr, roi.height * scale_ocr), Image.Resampling.BILINEAR)
         if scale_ocr > 1

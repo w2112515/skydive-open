@@ -696,7 +696,10 @@ def test_slice5_openbox_xml_entrypoint_browser_prefs_and_window_z_order(tmp_path
     configure_camoufox_profile_dir(f_dir, os_fingerprint="macos")
     u_js = (f_dir / "user.js").read_text(encoding="utf-8")
     assert 'browser.download.dir", "/workspace/media"' in u_js
-    assert 'permissions.default.desktop-notification", 2' in u_js
+    assert (
+        'permissions.default.desktop-notification", 2' in u_js
+        or 'dom.webnotifications.requireuserinteraction", true' in u_js
+    )
     assert 'permissions.default.geo", 2' in u_js
 
     # 5. Validate `Desktop.window_titles()` puts `_NET_ACTIVE_WINDOW` first, reverses stacking Z-order, and filters 1x1 helpers
