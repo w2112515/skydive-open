@@ -717,6 +717,7 @@ class Desktop:
         self.speed = max(0.05, float(speed))
         self._x = self.width * 0.5
         self._y = self.height * 0.5
+        self._last_click_ts: float = 0.0
 
         # Zero-PNG 120ms spindle state
         self._cap_thread: threading.Thread | None = None
@@ -1658,6 +1659,7 @@ class Desktop:
                     self._sleep(dwell)
                 xtest.fake_input(self.xd, X.ButtonRelease, button)
                 self._sync()
+                self._last_click_ts = time.time()
                 if c_idx + 1 < n_clicks:
                     # Natural human double-click cadence: 0.075..0.125s release-to-press interval
                     self._sleep(self.rng.uniform(0.075, 0.125))
@@ -1890,6 +1892,11 @@ class Desktop:
         if self.xd is None:
             self.write_clipboard(text)
             return
+
+        # Prevent browser focus-commit race right after an input click (e.g. 'skydive...' dropping leading 's')
+        since_click = time.time() - float(getattr(self, "_last_click_ts", 0.0) or 0.0)
+        if 0.0 <= since_click < 0.095:
+            self._sleep(0.095 - since_click)
 
         remaining = text
         is_pure_ascii = all(ord(c) < 128 for c in remaining)

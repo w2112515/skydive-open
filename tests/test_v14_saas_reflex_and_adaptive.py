@@ -1047,5 +1047,143 @@ def test_round5_camoufox_docker_xdg_cache_webgl_ua_and_direct_proxy_ssrf_guard(t
         asyncio.run(_open_direct_validated("127.0.0.1", 80, connect_timeout=1.0))
 
 
+def test_round6_form_focus_settle_dense_dropdown_ocr_and_pingpong_keyboard_hint(tmp_path: Path, monkeypatch):
+    import sky.grounding as gmod
+    from sky.desktop import Desktop
+    from sky.grounding import (
+        DeepSeekGrounder,
+        extract_label_keywords,
+        is_dense_option_target,
+        local_ocr_snap,
+        tighten_dense_option_box,
+    )
+
+    # 1. Quoted 1-digit/2-digit dropdown options (`'5'`, `'15'`, `'May'`) extract cleanly without UI-filler pollution
+    assert extract_label_keywords("Day dropdown option '5' in the open list") == ["5"]
+    assert extract_label_keywords("Day dropdown option '15' in the open numeric list") == ["15"]
+    assert extract_label_keywords("Month dropdown option 'May'") == ["may"]
+    assert is_dense_option_target("Day dropdown option '15' in the open list") is True
+    assert is_dense_option_target("Next button") is False
+
+    # 2. `tighten_dense_option_box` shrinks vertical sampling band to prevent clicking adjacent row (14 vs 15)
+    raw_row = {"left": 0.45, "top": 0.50, "right": 0.56, "bottom": 0.532}
+    tight = tighten_dense_option_box(raw_row)
+    assert (tight["bottom"] - tight["top"]) < (raw_row["bottom"] - raw_row["top"]) * 0.45
+    assert abs(((tight["top"] + tight["bottom"]) * 0.5) - ((raw_row["top"] + raw_row["bottom"]) * 0.5)) < 0.002
+
+    # 3. `local_ocr_snap` upscales dense dropdown ROI 2x and snaps exact '15' row (not adjacent '14')
+    fake_ocr_calls: list[dict[str, Any]] = []
+
+    class _FakeTesseract:
+        class Output:
+            DICT = "dict"
+
+        @staticmethod
+        def image_to_data(im, lang="eng", config="", output_type="dict"):
+            fake_ocr_calls.append({"size": im.size, "config": config})
+            # In 2x upscaled ROI: '14' at y=40..72, '15' at y=84..116, '16' at y=128..160
+            return {
+                "text": ["14", "15", "16"],
+                "conf": ["88", "91", "89"],
+                "left": [30, 30, 30],
+                "top": [40, 84, 128],
+                "width": [28, 28, 28],
+                "height": [30, 30, 30],
+                "block_num": [1, 1, 1],
+                "par_num": [1, 1, 1],
+                "line_num": [1, 2, 3],
+            }
+
+    monkeypatch.setattr(gmod, "pytesseract", _FakeTesseract)
+    blank = Image.new("RGB", (1440, 900), (255, 255, 255))
+    approx_15 = {"left": 0.46, "top": 0.50, "right": 0.53, "bottom": 0.53}
+    snapped = local_ocr_snap(blank, approx_15, "Day dropdown option '15' in the open list", pad_x=28, pad_y=44)
+    assert snapped is not None
+    assert fake_ocr_calls and fake_ocr_calls[0]["config"] == "--psm 6"
+    # ROI top is y0 = int(0.50*900) - 44 = 406; row '15' in 2x image is y=84..114 -> 42..57px offset -> 448..463px
+    snap_cy = ((snapped["top"] + snapped["bottom"]) * 0.5) * 900.0
+    assert 448.0 <= snap_cy <= 464.0
+
+    # 4. If OCR misses a dense 30px-tall dropdown option, `DeepSeekGrounder` escalates to 3x Crop-and-Zoom automatically
+    monkeypatch.setattr(gmod, "pytesseract", None)
+    zoom_calls: list[str] = []
+
+    class _StubZoomPlanner:
+        def locate_in_crop(self, _crop, target):
+            zoom_calls.append(target)
+            return {"gx": 50.0, "gy": 50.0}
+
+    gr = DeepSeekGrounder(_StubZoomPlanner())
+    res_z = gr.locate_target(blank, "Day dropdown option '15' in the open list", approx_box=approx_15)
+    assert res_z["source"] == "deepseek_crop_zoom"
+    assert len(zoom_calls) == 1
+
+    # 5. Post-click focus settle guard sleeps before first keystroke when `type_text` follows click within 95ms
+    slept: list[float] = []
+    d = Desktop(1280, 720, manage_xvfb=False)
+    d.xd = object()  # non-None dummy to exercise post-click settle branch before early return
+    d._last_click_ts = time.time()
+    monkeypatch.setattr(d, "_sleep", lambda s: slept.append(float(s)))
+    monkeypatch.setattr(d, "_unicode_keysym", lambda _c: 97)
+    monkeypatch.setattr(d, "_keycode_for", lambda _ks: (38, False))
+    monkeypatch.setattr(d, "_tap", lambda _kc, shift=False: None)
+    d.type_text("a", allow_typo=False)
+    assert slept and slept[0] >= 0.05
+
+    # 6. Repeated dropdown ping-pong injects keyboard Down/Up + Enter guidance instead of generic Ad/Cart hint
+    class _DropdownDesk:
+        width, height = 1440, 900
+
+        def __init__(self):
+            self._seq = 1
+            self._pil = Image.new("RGB", (self.width, self.height), (255, 255, 255))
+
+        def capture_change_seq(self):
+            return self._seq
+
+        def get_pil_image(self):
+            return self._pil
+
+        def get_frame(self, **_kw):
+            return prepare_planner_jpeg(self._pil, max_width=1024, quality=78)
+
+        def window_titles(self):
+            return ["Add some details"]
+
+        def click_box(self, box_01, **_kw):
+            self._seq += 1
+            return (box_01["left"] + box_01["right"]) * 0.5 * self.width, (box_01["top"] + box_01["bottom"]) * 0.5 * self.height
+
+        def wait_for_change(self, **_kw):
+            return self.get_frame(), True, 0.02
+
+    seen_hints: list[str] = []
+
+    class _DropdownPingPongPlanner:
+        def __init__(self):
+            self.n = 0
+
+        def locate_in_crop(self, _crop, _target):
+            return {"gx": 50.0, "gy": 50.0}
+
+        def plan_batch(self, goal, frame, history, n=3, **kw):
+            del goal, frame, history, n
+            seen_hints.append(str(kw.get("hint") or ""))
+            self.n += 1
+            if self.n in (1, 3):
+                return [{"type": "click", "target": "Day dropdown", "approx_box": [460, 520, 540, 560]}]
+            if self.n in (2, 4):
+                return [{"type": "click", "target": "Day dropdown option '15'", "approx_box": [460, 620, 540, 650]}]
+            return [{"type": "done", "result": {"ok": True}}]
+
+    _, st_dd = run_task(
+        _DropdownDesk(), _DropdownPingPongPlanner(), None, "Select day 15",
+        max_steps=8, verify=False,
+    )
+    assert st_dd == "done"
+    assert any("DROPDOWN PING-PONG DETECTED" in h and "Down" in h for h in seen_hints)
+
+
+
 
 

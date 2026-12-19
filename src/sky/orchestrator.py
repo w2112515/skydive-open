@@ -28,9 +28,11 @@ from .desktop import Desktop, sample_box_point
 from .grounding import (
     check_destructive_click_veto,
     create_grounder,
+    is_dense_option_target,
     local_box_cache_key,
     normalize_box_01,
     probe_ibeam_input_focus,
+    tighten_dense_option_box,
     tighten_text_input_box,
 )
 from .planner_deepseek import compact_step_line
@@ -2260,6 +2262,9 @@ def _run_task_inner(
             fast_focus = is_hover or is_txt_click
             if not fast_focus and hasattr(desk, "expect_visual_jump"):
                 desk.expect_visual_jump(0.85)
+            elif fast_focus and is_txt_click and hasattr(desk, "expect_visual_jump"):
+                # Focusing an `<input>` can expand a floating label / border ring without being a modal interruption
+                desk.expect_visual_jump(0.45)
             target = act.get("target")
             approx_b = normalize_box_01(act.get("approx_box") or act.get("box"))
             if target or approx_b is not None:
@@ -2304,7 +2309,13 @@ def _run_task_inner(
                     g_info = {"box": approx_b, "confidence": 0.85, "source": "planner_approx_box"}
 
                 box_01 = g_info.get("box") or {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
-                sample_b01 = tighten_text_input_box(box_01) if (is_txt_click and not is_hover) else box_01
+                is_dense_opt_click = (not is_hover) and (not is_txt_click) and is_dense_option_target(str(target or ""))
+                if is_txt_click and not is_hover:
+                    sample_b01 = tighten_text_input_box(box_01)
+                elif is_dense_opt_click:
+                    sample_b01 = tighten_dense_option_box(box_01)
+                else:
+                    sample_b01 = box_01
                 if not is_hover and g_info.get("source") != "local_ocr_snap":
                     w_cur = max(1, int(getattr(desk, "width", 1366) or 1366))
                     if not is_txt_click and (float(sample_b01["right"]) - float(sample_b01["left"])) * w_cur > 96.0:
@@ -2371,6 +2382,8 @@ def _run_task_inner(
                     )
                     if probed_reclicked and target:
                         _box_cache_put(store, ckey, {**g_info, "box": box_01})
+                    if getattr(desk, "xd", None) is not None and hasattr(desk, "_sleep"):
+                        desk._sleep(0.085)
                 last_approx_roi = (box_01["left"], box_01["top"], box_01["right"], box_01["bottom"])
 
                 if clear_first_click:
@@ -2829,21 +2842,37 @@ def _run_task_inner(
             _drain_stream()
             if not focus_hint:
                 hx, hy = int(round(clicked_xy[0])), int(round(clicked_xy[1]))  # type: ignore[index]
-                focus_hint = (
-                    f"SPATIAL LOOP DETECTED: You clicked near ({hx},{hy}) {hotspot_hits} times within the last 6 steps "
-                    "without advancing (card hover or sticky ad banners can fake pixel changes). If a sticky bottom/floating "
-                    "promo banner (e.g. 'BIG SALE') overlaps the target, scroll by dy=280 FIRST to move the target clear of the banner; "
-                    "or if the item was already added, open Cart directly."
-                )
+                t_low_h = str(act.get("target") or "").lower()
+                if any(k in t_low_h for k in ("dropdown", "option", "select", "listbox", "month", "day", "下拉", "选项")):
+                    focus_hint = (
+                        f"DROPDOWN LOOP DETECTED: You clicked near ({hx},{hy}) {hotspot_hits} times on a dropdown/option "
+                        "without selecting the intended value. Instead of clicking adjacent rows repeatedly, click the dropdown "
+                        "trigger once (or if open, use keyboard `press` with `'Down'`/`'Up'` and `'Enter'`, or type the option prefix)."
+                    )
+                else:
+                    focus_hint = (
+                        f"SPATIAL LOOP DETECTED: You clicked near ({hx},{hy}) {hotspot_hits} times within the last 6 steps "
+                        "without advancing (card hover or sticky ad banners can fake pixel changes). If a sticky bottom/floating "
+                        "promo banner (e.g. 'BIG SALE') overlaps the target, scroll by dy=280 FIRST to move the target clear of the banner; "
+                        "or if the item was already added, open Cart directly."
+                    )
         elif pingpong_hits:
             pending.clear()
             _drain_stream()
             if not focus_hint:
-                focus_hint = (
-                    "PING-PONG LOOP DETECTED: You are alternating between buttons on the same page without navigating forward. "
-                    "Check for an open confirmation modal (e.g. 'Added!' popup -> click 'View Cart' or 'Continue Shopping' inside the modal), "
-                    "dismiss blocking ad/cookie overlays, or scroll targets clear of sticky banners."
-                )
+                t_low_p = str(act.get("target") or "").lower()
+                if any(k in t_low_p for k in ("dropdown", "option", "select", "listbox", "month", "day", "下拉", "选项")):
+                    focus_hint = (
+                        "DROPDOWN PING-PONG DETECTED: You are repeatedly reopening a dropdown and clicking the adjacent wrong option. "
+                        "Do NOT guess vertical row pixels again — open the dropdown once, then use keyboard `press` ('Down'/'Up' + 'Enter') "
+                        "or `zoom` on the open list so you land on the exact option in one try."
+                    )
+                else:
+                    focus_hint = (
+                        "PING-PONG LOOP DETECTED: You are alternating between buttons on the same page without navigating forward. "
+                        "Check for an open confirmation modal (e.g. 'Added!' popup -> click 'View Cart' or 'Continue Shopping' inside the modal), "
+                        "dismiss blocking ad/cookie overlays, or scroll targets clear of sticky banners."
+                    )
         elif repeat_streak >= 2 and not focus_hint:
             focus_hint = (
                 "You repeated the same action without progressing. Check for an open modal/popup/ad overlay "

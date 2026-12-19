@@ -492,18 +492,50 @@ _OCR_DESTRUCTIVE_ANTONYMS = frozenset({
 
 
 def extract_label_keywords(target_desc: str) -> list[str]:
-    """Extract quoted or meaningful lexical tokens from `target_desc` (keeps `'link'`, strips UI filler)."""
+    """Extract quoted or meaningful lexical tokens from `target_desc` (keeps `'link'` and quoted 1-digit options like `'5'`)."""
     if not target_desc:
         return []
-    quoted = re.findall(r"['\"`“”]([^'\"`“”]{2,64})['\"`“”]", target_desc)
-    source = " ".join(quoted) if quoted else target_desc
-    tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}", source)
+    quoted = re.findall(r"['\"`“”]([^'\"`“”]{1,64})['\"`“”]", target_desc)
+    if quoted:
+        tokens = re.findall(r"[\u4e00-\u9fff]+|[A-Za-z0-9]+", " ".join(quoted))
+        return [t.lower() for t in tokens if len(t) >= 2 or t.isdigit() or any("\u4e00" <= c <= "\u9fff" for c in t)]
+    tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}", target_desc)
     stop = {
         "button", "btn", "click", "input", "field", "text", "with", "placeholder", "visible", "icon",
         "the", "box", "under", "above", "below", "inside", "section", "form", "area", "page",
-        "your", "into", "from", "for", "and",
+        "your", "into", "from", "for", "and", "option", "item", "menu", "list", "dropdown", "open",
+        "select", "row", "value", "entry", "numeric", "currently", "showing",
     }
     return [t.lower() for t in tokens if t.lower() not in stop]
+
+
+_LIST_OPTION_HINT_RE = re.compile(
+    r"(\boption\b|\bmenu\s*item\b|\blist\s*item\b|\bin\s+the\s+open\b|\bdropdown\s+option\b|\bin\s+list\b|下拉选项|菜单项|选项)",
+    re.IGNORECASE,
+)
+
+
+def is_dense_option_target(target_desc: str) -> bool:
+    """True when the planner is clicking an option inside an open dropdown/listbox where dense rows need exact vertical snap."""
+    return bool(target_desc and _LIST_OPTION_HINT_RE.search(target_desc))
+
+
+def tighten_dense_option_box(box_01: dict[str, float] | list[float] | tuple[float, ...]) -> dict[str, float]:
+    """Clamp vertical Gaussian click jitter inside a narrow horizontal core of a dense dropdown/list option."""
+    norm = normalize_box_01(box_01)
+    if norm is None:
+        return {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55}
+    l = float(norm["left"])
+    t = float(norm["top"])
+    r = float(norm["right"])
+    b = float(norm["bottom"])
+    bw = max(0.004, r - l)
+    bh = max(0.004, b - t)
+    cx = (l + r) * 0.5
+    cy = (t + b) * 0.5
+    half_h = max(0.002, bh * 0.16)
+    half_w = max(0.004, min(bw * 0.30, 0.045))
+    return normalize_box_01({"left": cx - half_w, "top": cy - half_h, "right": cx + half_w, "bottom": cy + half_h}) or norm
 
 
 def local_ocr_snap(
@@ -553,10 +585,23 @@ def local_ocr_snap(
         return None
 
     roi = img.crop((x0, y0, x1, y1))
+    dense_opt = is_dense_option_target(target_desc)
+    scale_ocr = 2 if (dense_opt or (x1 - x0) <= 260 or (y1 - y0) <= 140) else 1
+    ocr_roi = (
+        roi.resize((roi.width * scale_ocr, roi.height * scale_ocr), Image.Resampling.BILINEAR)
+        if scale_ocr > 1
+        else roi
+    )
+    tess_cfg = "--psm 6" if dense_opt else ""
     try:
-        data = pytesseract.image_to_data(
-            roi, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
-        )
+        try:
+            data = pytesseract.image_to_data(
+                ocr_roi, lang=get_tesseract_lang(), config=tess_cfg, output_type=pytesseract.Output.DICT
+            )
+        except TypeError:
+            data = pytesseract.image_to_data(
+                ocr_roi, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
+            )
     except Exception:  # noqa: BLE001
         return None
 
@@ -577,16 +622,17 @@ def local_ocr_snap(
     )
 
     line_groups: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
+    allow_short_kw = any(len(k) == 1 for k in kw)
     for i in range(n):
         raw_txt = (texts[i] or "").strip().lower()
         txt = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", raw_txt)
-        if len(txt) < 2:
+        if not txt or (len(txt) < 2 and not (allow_short_kw and txt in kw_set)):
             continue
         try:
             conf = float(data["conf"][i])
         except (TypeError, ValueError, KeyError, IndexError):
             conf = -1.0
-        if conf < 40.0:
+        if conf < (30.0 if dense_opt else 40.0):
             continue
         if txt in _OCR_DESTRUCTIVE_ANTONYMS and txt not in kw_set:
             continue
@@ -602,10 +648,11 @@ def local_ocr_snap(
                 matched_kws.add(k)
         if hits <= 0:
             continue
-        l = x0 + int(data["left"][i])
-        t = y0 + int(data["top"][i])
-        rw = max(8, int(data["width"][i]))
-        rh = max(8, int(data["height"][i]))
+        inv_s = 1.0 / float(scale_ocr)
+        l = x0 + int(round(float(data["left"][i]) * inv_s))
+        t = y0 + int(round(float(data["top"][i]) * inv_s))
+        rw = max(8, int(round(float(data["width"][i]) * inv_s)))
+        rh = max(8, int(round(float(data["height"][i]) * inv_s)))
         gkey = (int(blocks[i]), int(pars[i]), int(lines[i])) if has_line_meta else (0, 0, i)
         line_groups.setdefault(gkey, []).append({
             "l": l,
@@ -745,7 +792,14 @@ class DeepSeekGrounder:
         # NEVER OCR-snap text inputs (`is_text_input=True`): placeholders are faint gray while nearby
         # headings/labels (`<h2>Login to your account</h2>`) are high-contrast and hijack focus outside `<input>`!
         if not is_text_input and not retry_mode:
-            snapped = local_ocr_snap(img, norm_approx, target)
+            dense_opt = is_dense_option_target(target)
+            snapped = local_ocr_snap(
+                img,
+                norm_approx,
+                target,
+                pad_x=(28 if dense_opt else 36),
+                pad_y=(44 if dense_opt else 24),
+            )
             if snapped:
                 self.usage["local_ocr_hits"] += 1
                 return {"box": snapped, "confidence": 0.92, "source": "local_ocr_snap"}
@@ -755,8 +809,8 @@ class DeepSeekGrounder:
         if norm_approx is not None and not need_zoom:
             bw_px = (norm_approx["right"] - norm_approx["left"]) * w
             bh_px = (norm_approx["bottom"] - norm_approx["top"]) * h
-            # Only trigger 2nd LLM call for tiny unlabeled icons (<=28px) or retry after no-change!
-            if min(bw_px, bh_px) <= self.small_icon_px:
+            # Trigger 3x micro-grid zoom for tiny icons (<=28px) OR dense dropdown options (<=38px tall) when OCR missed!
+            if min(bw_px, bh_px) <= self.small_icon_px or (is_dense_option_target(target) and bh_px <= 38.0):
                 need_zoom = True
 
         if norm_approx is not None and not need_zoom:
@@ -787,8 +841,9 @@ class DeepSeekGrounder:
             grid_pt = self.planner.locate_in_crop(crop_jpeg, target)
             if grid_pt and "gx" in grid_pt and "gy" in grid_pt:
                 px, py = map_crop_point_to_screen(grid_pt["gx"], grid_pt["gy"], bounds, w, h)
-                half_x = max(6.0, (norm_approx["right"] - norm_approx["left"]) * w * 0.35)
-                half_y = max(6.0, (norm_approx["bottom"] - norm_approx["top"]) * h * 0.35)
+                dense_opt = is_dense_option_target(target)
+                half_x = max(6.0, (norm_approx["right"] - norm_approx["left"]) * w * (0.22 if dense_opt else 0.35))
+                half_y = min(5.0, max(3.0, (norm_approx["bottom"] - norm_approx["top"]) * h * 0.20)) if dense_opt else max(6.0, (norm_approx["bottom"] - norm_approx["top"]) * h * 0.35)
                 refined = normalize_box_01({
                     "left": (px - half_x) / w, "right": (px + half_x) / w,
                     "top": (py - half_y) / h, "bottom": (py + half_y) / h,
