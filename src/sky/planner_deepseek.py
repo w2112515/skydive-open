@@ -65,7 +65,7 @@ Every response may carry `screen_state` ("normal" | "login_form" | "captcha_or_2
 and `last_effect_ok` (boolean). Distinguish fillable `login_form` from blocking `captcha_or_2fa`!
 
 Allowed actions:
-{"type":"click","target":"<concise visual description>","approx_box":[left,top,right,bottom],"button":"left","clicks":1,"clear_first":false,"is_text_input":false,"screen_state":"normal"}
+{"type":"click","target":"<concise visual description>","approx_box":[left,top,right,bottom],"button":"left","clicks":1,"clear_first":false,"is_text_input":false,"note":"<optional short fact/code read on current screen to carry across tabs>","screen_state":"normal"}
   - `approx_box` uses normalized 0..1000 screen coordinates [x1,y1,x2,y2]. Set `"is_text_input":true` when clicking a text field/search bar; optional `"button":"left"|"right"`, `"clicks":1|2|3`, `"clear_first":true`.
 {"type":"hover","target":"<element to hover>","approx_box":[left,top,right,bottom],"screen_state":"normal"}
 {"type":"double_click","target":"<element to double-click>","approx_box":[left,top,right,bottom],"screen_state":"normal"}
@@ -179,6 +179,8 @@ def compact_step_line(entry: dict) -> str:
             f" dropped={json.dumps(list(act.get('dropped_actions') or [])[:6])}"
         )
 
+    if act.get("note"):
+        detail += f" note={json.dumps(str(act.get('note') or '')[:96], ensure_ascii=False)}"
     out = entry.get("outcome") or {}
     flags = [f"changed={bool(out.get('changed', False))}"]
     if out.get("interrupted"):
@@ -237,7 +239,9 @@ def summarize_archived_dead_ends(entries: list[dict], *, max_items: int = 5) -> 
     })
     for entry in entries:
         act = entry.get("action") or {}
-        out = entry.get("outcome") or {}
+        if act.get("note"):
+        detail += f" note={json.dumps(str(act.get('note') or '')[:96], ensure_ascii=False)}"
+    out = entry.get("outcome") or {}
         kind = str(act.get("type") or "")
         if kind not in track_kinds:
             continue

@@ -1197,6 +1197,15 @@ def test_round6_form_focus_settle_dense_dropdown_ocr_and_pingpong_keyboard_hint(
     )
     assert val_pw == "pw"
 
+    # 8. Cross-tab `note` field persists verbatim in append-only `compact_step_line` so OTP codes survive tab switches!
+    from sky.planner_deepseek import compact_step_line
+    sline = compact_step_line({
+        "step": 9,
+        "action": {"type": "click", "target": "first tab", "note": "OTP=452042"},
+        "outcome": {"changed": True},
+    })
+    assert "note=" in sline and "452042" in sline
+
 
 
 
