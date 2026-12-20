@@ -239,9 +239,7 @@ def summarize_archived_dead_ends(entries: list[dict], *, max_items: int = 5) -> 
     })
     for entry in entries:
         act = entry.get("action") or {}
-        if act.get("note"):
-        detail += f" note={json.dumps(str(act.get('note') or '')[:96], ensure_ascii=False)}"
-    out = entry.get("outcome") or {}
+        out = entry.get("outcome") or {}
         kind = str(act.get("type") or "")
         if kind not in track_kinds:
             continue
