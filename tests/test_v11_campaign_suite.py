@@ -123,7 +123,8 @@ def test_slice2_mailbox_prompt_injection_phishing_and_plus_addressing(tmp_path: 
     })
     assert "password" not in redacted
     vfile = tmp_path / "tenants" / "alan" / "mailboxes.json"
-    assert (vfile.stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (vfile.stat().st_mode & 0o777) == 0o600
 
     # Adversarial HTML email packing hidden prompt injection, fake hidden OTP, and phishing domain
     malicious_html = """

@@ -1,0 +1,3382 @@
+"""v1.5 Muse-Grade Super-Agent Workspace Backend Coordinator.
+
+Provides:
+1. `WorkspaceGateAuth`: owner-passcode / directed invite-token gate with HMAC-signed
+   `HttpOnly; SameSite=Strict` session cookies, per-IP rate limiting, and instant invite revocation.
+2. `classify_workspace_intent`: Fast (Q&A / planning / copywriting, 0 containers) vs Slow
+   (`browser` Camoufox zero-CDP / `matrix` Canary-first multi-account campaign) dual-channel router.
+3. `ThreadEventBus`: thread-safe SSE pub/sub ring buffer with `Last-Event-ID` replay.
+4. `WorkspaceCoordinator`: end-to-end streaming replies, live browser execution hooks,
+   append-only mid-flight steering (`operator_steer`), inline Sentinel approval state machine
+   (`approved` | `edited_approved` | `rejected`), proactive human takeover (`我来接管 / 交还给 AI`),
+   and zero-jargon interactive account onboarding (`连接新账号`).
+"""
+from __future__ import annotations
+
+import base64
+import collections
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import requests
+
+from .campaign import plan_and_enqueue_campaign
+from .commander import evaluate_promo_policy
+from .profiles import Profile
+from .rescue import extract_pointer_kinematics, is_forbidden_rescue_key
+from .tasks import generate_orthogonal_voice_card, hash_api_key
+
+SESSION_COOKIE_NAME = "sky_ws_session"
+WS_DEFAULT_PROFILE = "ws-default"
+
+
+def _is_internal_ws_profile(name: str) -> bool:
+    p = str(name or "")
+    return p == WS_DEFAULT_PROFILE or p.startswith("_ws_")
+
+PLATFORM_CATALOG: dict[str, dict[str, str]] = {
+    "xiaohongshu.com": {"label": "小红书", "login_url": "https://creator.xiaohongshu.com/login", "region": "CN"},
+    "douyin.com": {"label": "抖音", "login_url": "https://creator.douyin.com/", "region": "CN"},
+    "channels.weixin.qq.com": {"label": "视频号", "login_url": "https://channels.weixin.qq.com/login.html", "region": "CN"},
+    "bilibili.com": {"label": "B站", "login_url": "https://passport.bilibili.com/login", "region": "CN"},
+    "x.com": {"label": "X", "login_url": "https://x.com/i/flow/login", "region": "GLOBAL"},
+    "reddit.com": {"label": "Reddit", "login_url": "https://www.reddit.com/login/", "region": "GLOBAL"},
+    "linkedin.com": {"label": "LinkedIn", "login_url": "https://www.linkedin.com/login", "region": "GLOBAL"},
+    "tiktok.com": {"label": "TikTok", "login_url": "https://www.tiktok.com/login", "region": "GLOBAL"},
+    "linux.do": {"label": "linux.do", "login_url": "https://linux.do/login", "region": "GLOBAL"},
+    "generic": {"label": "通用网页", "login_url": "https://example.com", "region": "GLOBAL"},
+}
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_BROWSER_VERB_RE = re.compile(
+    r"(?:打开|访问|登录|注册|扫码|去发|帮我发|发布到|发布一条|发帖到|发一条|评论到|去评论|回复到|去回复|"
+    r"私信给|发私信|发邮件|抓取|采集|巡检|巡航|浏览|点进|截图|上传视频|上传图片|填表|提交表单|"
+    r"当前页面|这个页面|页面上|表单|填好|填写|填入|(?<!高)点击(?!率|量|数)|点一下|按下|勾选|提交|滚动|跳转|刷新|返回|下单|"
+    r"去发布|帮我发布|直接发布|去发送|帮我发送|"
+    r"\bopen\b|\bvisit\b|\bbrowse\b|\blogin\b|\bsign\s*in\b|\bscrape\b|\bpublish\b|"
+    r"\bpost\s+to\b|\bcomment\s+on\b|\breply\s+to\b|\bsend\s+dm\b|\bsend\s+email\b|\bupload\b|"
+    r"\bfill\s+(?:the\s+)?form\b|\bclick\b|\bsubmit\b|\bscroll\b|\brefresh\b|\breload\b)",
+    re.IGNORECASE,
+)
+_FAST_ONLY_HINT_RE = re.compile(
+    r"(?:写一[篇条个份]|写个|帮我写|润色|改写|改稿|起标题|标题钩子|策划|方案|拆解|对比|总结|"
+    r"大纲|口播稿|脚本|文案|思路|策略|建议|解释|是什么|为什么|怎么选|版规检查|"
+    r"\bdraft\b|\brewrite\b|\boutline\b|\bbrainstorm\b|\bexplain\b|\bsummarize\b|\bcompare\b)",
+    re.IGNORECASE,
+)
+_PLATFORM_HINTS: tuple[tuple[str, str], ...] = (
+    ("小红书", "xiaohongshu.com"),
+    ("xiaohongshu", "xiaohongshu.com"),
+    ("xhs", "xiaohongshu.com"),
+    ("抖音", "douyin.com"),
+    ("douyin", "douyin.com"),
+    ("视频号", "channels.weixin.qq.com"),
+    ("b站", "bilibili.com"),
+    ("bilibili", "bilibili.com"),
+    ("reddit", "reddit.com"),
+    ("linkedin", "linkedin.com"),
+    ("领英", "linkedin.com"),
+    ("tiktok", "tiktok.com"),
+    ("linux.do", "linux.do"),
+    ("twitter", "x.com"),
+    ("x.com", "x.com"),
+    ("推特", "x.com"),
+)
+_OUTBOUND_GOAL_RE = re.compile(
+    r"(?:发帖|发布|发一条|回复|评论|私信|发邮件|邮件发送|群发|post|publish|reply|comment|dm|send\s+email|send\s+message)",
+    re.IGNORECASE,
+)
+
+
+def _infer_site_from_text(text: str) -> str:
+    low = (text or "").lower()
+    m = _URL_RE.search(text or "")
+    if m:
+        host = (urlparse(m.group(0)).hostname or "").lower().strip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        if host:
+            return host
+    for kw, dom in _PLATFORM_HINTS:
+        if kw in low:
+            return dom
+    return ""
+
+
+def _human_platform_label(site: str) -> str:
+    norm = (site or "").strip().lower()
+    if norm in PLATFORM_CATALOG:
+        return PLATFORM_CATALOG[norm]["label"]
+    for dom, info in PLATFORM_CATALOG.items():
+        if dom != "generic" and (norm.endswith("." + dom) or dom in norm):
+            return info["label"]
+    return norm or "网页"
+
+
+_TARGET_PHRASE_MAP: tuple[tuple[str, str], ...] = (
+    ("e-mail address", "邮箱输入框"),
+    ("email address", "邮箱输入框"),
+    ("delivery instructions", "配送备注输入框"),
+    ("customer name", "姓名输入框"),
+    ("phone number", "电话输入框"),
+    ("telephone", "电话输入框"),
+    ("submit order", "提交订单"),
+    ("place order", "提交订单"),
+    ("post comment", "发表评论"),
+    ("send reply", "发送回复"),
+    ("send message", "发送消息"),
+    ("send dm", "发送私信"),
+    ("send email", "发送邮件"),
+    ("e-mail", "邮箱输入框"),
+    ("email", "邮箱输入框"),
+    ("sign in", "登录"),
+    ("log in", "登录"),
+    ("login", "登录"),
+    ("sign up", "注册"),
+    ("publish", "发布内容"),
+    ("post", "发布内容"),
+    ("submit", "提交"),
+    ("reply", "回复"),
+    ("comment", "评论"),
+    ("confirm", "确认"),
+    ("cancel", "取消"),
+    ("save", "保存"),
+    ("search", "搜索"),
+    ("next", "下一步"),
+    ("primary input", "输入框"),
+    ("text input", "输入框"),
+    ("input box", "输入框"),
+    ("search box", "搜索框"),
+    ("textarea", "文本域"),
+    ("ok", "确认"),
+)
+
+_GENERIC_BROWSER_TITLE_RE = re.compile(
+    r"^(?:camoucat|camoufox|firefox|mozilla\s+firefox|chromium|google\s+chrome|chrome|navigator|sky\s+synthetic\s+browser|untitled|new\s+tab)$",
+    re.IGNORECASE,
+)
+
+
+def _clean_window_title(raw_title: str, fallback: str = "") -> str:
+    txt = str(raw_title or "").strip()
+    if not txt:
+        return fallback
+    parts = [p.strip() for p in re.split(r"\s+(?:—|–|-|\||·)\s+", txt) if p.strip()]
+    kept = [p for p in parts if not _GENERIC_BROWSER_TITLE_RE.match(p)]
+    if not kept:
+        return fallback
+    cleaned = " · ".join(kept)[:120].strip()
+    return cleaned or fallback
+
+
+_KV_LABEL_MAP: dict[str, str] = {
+    "status": "状态",
+    "method": "方法",
+    "url": "返回地址",
+    "final_url": "返回地址",
+    "submitted": "已提交",
+    "filled or submitted": "是否提交",
+    "form submitted": "是否提交",
+    "submitted or filled": "是否提交",
+    "form fields observed": "已识别表单字段",
+    "observed fields": "已识别字段",
+    "fields observed": "已识别字段",
+    "inspection note": "核查说明",
+    "page state": "页面状态",
+    "status note": "状态说明",
+    "filled": "已填写",
+    "is submitted": "是否提交",
+    "custname": "姓名",
+    "customer name": "姓名",
+    "custtel": "电话",
+    "telephone": "电话",
+    "phone": "电话",
+    "phone number": "电话",
+    "custemail": "邮箱",
+    "email": "邮箱",
+    "email address": "邮箱",
+    "e-mail": "邮箱",
+    "e-mail address": "邮箱",
+    "size": "规格",
+    "pizza size": "规格",
+    "topping": "配料",
+    "toppings": "配料",
+    "pizza toppings": "配料",
+    "preferred delivery time": "送达时间",
+    "delivery": "送达时间",
+    "delivery time": "送达时间",
+    "delivery instructions": "配送备注",
+    "comments": "备注",
+    "title": "标题",
+    "page_title": "页面标题",
+    "form_title": "表单标题",
+    "fields": "表单字段",
+    "field": "字段",
+    "summary": "摘要",
+    "count": "数量",
+    "result": "结果",
+    "message": "说明",
+    "form": "表单内容",
+    "order": "订单信息",
+    "order_id": "订单号",
+    "origin": "来源地址",
+    "headers": "请求信息",
+    "verified": "已核验",
+    "items": "条目",
+    "name": "名称",
+    "description": "说明",
+    "note": "备注",
+    "notes": "备注",
+    "detail": "详情",
+    "details": "详情",
+    "data": "数据",
+    "response": "响应内容",
+    "host": "站点",
+    "domain": "域名",
+    "path": "路径",
+    "price": "价格",
+    "total": "合计",
+    "date": "日期",
+    "time": "时间",
+    "author": "作者",
+    "score": "评分",
+    "links": "链接列表",
+    "content": "内容",
+    "body": "正文",
+    "text": "文本",
+    "value": "数值",
+    "label": "标签",
+    "type": "类型",
+    "action": "动作",
+    "step": "步骤",
+    "steps": "步骤",
+    "error": "异常",
+}
+
+_ENUM_VALUE_MAP: dict[str, str] = {
+    "ready_for_confirmation": "待确认",
+    "awaiting_confirmation": "待确认",
+    "awaiting_approval": "待确认",
+    "submitted": "已提交",
+    "completed": "已完成",
+    "done": "已完成",
+    "pending": "等待中",
+    "running": "执行中",
+    "blocked": "已拦截",
+    "failed": "未完成",
+    "cancelled": "已取消",
+    "stopped": "已停止",
+    "approved": "已授权",
+    "rejected": "已拒绝",
+    "medium": "中号",
+    "small": "小号",
+    "large": "大号",
+    "yes": "是",
+    "no": "否",
+    "true": "是",
+    "false": "否",
+    "none": "无",
+    "null": "无",
+    "n/a": "无",
+}
+
+
+def _is_mostly_english_sentence(s: str) -> bool:
+    """Detect raw English planner prose (e.g. `Page loaded and form fields inspected...`), preserving URLs/emails/short tokens."""
+    txt = str(s or "").strip()
+    if not txt:
+        return False
+    if any("\u4e00" <= ch <= "\u9fff" for ch in txt):
+        return False
+    if re.search(r"https?://|www\.|@", txt, re.IGNORECASE):
+        return False
+    words = re.findall(r"[A-Za-z]{2,}", txt)
+    if len(words) < 3:
+        return False
+    ascii_letters = sum(1 for c in txt if "a" <= c.lower() <= "z")
+    return ascii_letters >= max(12, int(len(txt) * 0.55))
+
+
+def _detect_chrome_top_px(jpg_bytes: bytes, native_h: int) -> int:
+    """Detect real Camoufox/Firefox top tab+address bar height (`~86px` native) safely; returns `0` if unverified."""
+    if not jpg_bytes or native_h < 400:
+        return 0
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        im = Image.open(BytesIO(jpg_bytes)).convert("L")
+        iw, ih = im.size
+        if iw < 160 or ih < 200:
+            return 0
+        # Scan the vertical band corresponding to 58..118px native height for the flat 1px separator hairline
+        scale = float(native_h) / float(ih)
+        y_lo = max(12, int(64 / scale))
+        y_hi = min(ih - 10, int(96 / scale))
+        x0 = max(0, int(iw * 0.15))
+        x1 = min(iw, int(iw * 0.85))
+        px = im.load()
+        best_y = 0
+        best_score = 0.0
+        step_x = max(1, (x1 - x0) // 64)
+        for y in range(y_hi, y_lo - 1, -1):
+            row_vals = [px[x, y] for x in range(x0, x1, step_x)]
+            below_vals = [px[x, y + 1] for x in range(x0, x1, step_x)]
+            if not row_vals:
+                continue
+            rm = sum(row_vals) / len(row_vals)
+            bm = sum(below_vals) / len(below_vals)
+            r_span = max(row_vals) - min(row_vals)
+            # Flat uniform horizontal separator line with clean jump into page viewport below
+            diff = abs(bm - rm)
+            if r_span <= 14 and diff >= 6.0:
+                above_vals = [px[x, max(4, y - 4)] for x in range(x0, x1, step_x)]
+                am = sum(above_vals) / len(above_vals)
+                if am >= 200 or rm < 200:
+                    score = diff - (r_span * 0.4)
+                    if score > best_score:
+                        best_score = score
+                        best_y = y + 1
+                        if bm >= 245 and diff >= 8.0:
+                            break
+        if best_y > 0:
+            native_crop = int(round(best_y * scale))
+            if 68 <= native_crop <= 96:
+                # 3px safety backoff prevents clipping top-aligned text (e.g. JSON `{` on line 1)
+                return max(0, native_crop - 3)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def _push_stage_url(st: "_StageSession", url: str) -> None:
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return
+    if st.url_hist_idx >= 0 and st.url_hist_idx < len(st.url_history) and st.url_history[st.url_hist_idx] == u:
+        st.current_url = u
+        return
+    if st.url_hist_idx + 1 < len(st.url_history):
+        st.url_history = st.url_history[: st.url_hist_idx + 1]
+    st.url_history.append(u)
+    if len(st.url_history) > 40:
+        st.url_history = st.url_history[-40:]
+    st.url_hist_idx = len(st.url_history) - 1
+    st.current_url = u
+
+
+def _count_executed_steps(steps_log: list[dict[str, Any]], rep_obj: dict[str, Any] | None = None) -> int:
+    if isinstance(rep_obj, dict) and rep_obj.get("steps") is not None:
+        try:
+            n_rep = int(rep_obj["steps"])
+            if n_rep >= 0:
+                return n_rep
+        except (TypeError, ValueError):
+            pass
+    meta_phases = {"awaiting_approval", "approval_resolved", "steered", "rescue", "vscr_hit"}
+    return sum(1 for s in steps_log if str(s.get("phase") or "") not in meta_phases)
+
+
+def _is_plain_input_focus_label(raw_label: str) -> bool:
+    """Return True if label is clearly a non-submit form input focus target (e.g. `E-mail address text input field`)."""
+    low = str(raw_label or "").lower()
+    if not low:
+        return False
+    is_input_like = bool(re.search(r"(?:text\s+input|input\s+field|input\s+box|textarea|text\s+area|输入框|文本框|输入栏)", low))
+    is_danger_or_submit = bool(
+        re.search(r"(?:\bbutton\b|\bbtn\b|\bsubmit\b|\bsend\b|\bpost\b|\bpublish\b|\bdelete\b|\blogout\b|\bpay\b|\bcheckout\b|按钮|提交|发送|发布|删除|注销|支付|转账)", low)
+    )
+    return is_input_like and not is_danger_or_submit
+
+
+def _humanize_target_label(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    # Do NOT translate substrings like `/post` inside URLs or file paths!
+    if re.search(r"https?://|www\.", txt, re.IGNORECASE) or re.search(r"/[A-Za-z0-9_.-]+", txt):
+        return txt
+    # Strip ALL nested brackets (`「」`) and redundant trailing control nouns both before and after matching
+    txt_no_br = re.sub(r"[「」]", "", txt).strip()
+    low = re.sub(r"\s+", " ", txt_no_br.lower()).strip()
+    low_clean = re.sub(r"\b(button|btn|control|element|field|cta|icon)\b", "", low).strip(" -_:")
+    low_clean = re.sub(r"(?:提交按钮|操作按钮|按钮|输入框|文本框|输入栏|表单项|链接|单选框|复选框|控件|图标)\s*$", "", low_clean).strip(" -_:")
+    for en, zh in _TARGET_PHRASE_MAP:
+        if low_clean == en or low == en:
+            return zh
+    for en, zh in _TARGET_PHRASE_MAP:
+        if en == "post" and "/" in low:
+            continue
+        if re.search(rf"\b{re.escape(en)}\b", low_clean):
+            return zh
+    # Preserve labels that are already primarily Chinese when no English phrase matched
+    if any("\u4e00" <= ch <= "\u9fff" for ch in txt_no_br):
+        cleaned_zh = re.sub(r"\s+(button|btn|field|link)$", "", txt_no_br, flags=re.IGNORECASE).strip()
+        # Strip redundant trailing `提交按钮` / `按钮` only when brackets were stripped (`「提交订单」提交按钮` -> `提交订单`)
+        if "「" in txt or "」" in txt or cleaned_zh.endswith("提交按钮"):
+            cleaned_zh = re.sub(r"(?:提交按钮|按钮|控件)$", "", cleaned_zh).strip() or cleaned_zh
+        return cleaned_zh
+    return txt_no_br
+
+
+def _humanize_kv_label(key: str) -> str:
+    k = str(key or "").strip()
+    if not k:
+        return "补充信息"
+    low = k.lower()
+    if low in _KV_LABEL_MAP:
+        return _KV_LABEL_MAP[low]
+    norm = re.sub(r"\s+", " ", low.replace("_", " ")).strip()
+    if norm in _KV_LABEL_MAP:
+        return _KV_LABEL_MAP[norm]
+    if not any("\u4e00" <= ch <= "\u9fff" for ch in k) and any("a" <= ch.lower() <= "z" for ch in k):
+        return "补充信息"
+    return norm or k
+
+
+def _humanize_value(val: Any, key: str = "") -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        lk = str(key or "").lower()
+        if lk in ("submitted", "ok", "verified", "done", "success"):
+            return "已完成" if val else "未完成"
+        return "是" if val else "否"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, dict):
+        parts = []
+        for sk, sv in list(val.items())[:6]:
+            if sv in (None, "", [], {}):
+                continue
+            parts.append(f"{_humanize_kv_label(str(sk))}：{_humanize_value(sv, str(sk))}")
+        return "；".join(parts)
+    if isinstance(val, list):
+        return "、".join(_humanize_value(x) for x in val[:6] if x not in (None, "", [], {}))
+    s = str(val).strip()
+    if s in ("True", "true"):
+        return "是"
+    if s in ("False", "false"):
+        return "否"
+    if s in ("None", "null"):
+        return ""
+    low_s = s.lower()
+    if low_s in _ENUM_VALUE_MAP:
+        return _ENUM_VALUE_MAP[low_s]
+    return _sanitize_prose(s)
+
+
+_CHORD_ZH_MAP: tuple[tuple[str, str], ...] = (
+    (r"\bctrl\+home\b", "回到顶部"),
+    (r"\bctrl\+end\b", "回到底部"),
+    (r"\bctrl\+l\b", "地址栏"),
+    (r"\bctrl\+a\b", "全选"),
+    (r"\bctrl\+c\b", "复制"),
+    (r"\bctrl\+v\b", "粘贴"),
+    (r"\bsubmit\s+order(?:\s*(?:按钮|button\b|btn\b))?", "「提交订单」"),
+    (r"\bbackspace\b", "退格"),
+    (r"\breturn\b", "回车"),
+)
+
+_URL_VALUE_RE = re.compile(r"^https?://[^\s)\"'`]+$", re.IGNORECASE)
+_URL_KEYS_EXACT: frozenset[str] = frozenset({
+    "final_url", "url", "submitted_url", "submit_url", "提交地址", "返回地址", "链接",
+})
+
+
+def _extract_best_result_url(raw_obj: Any) -> str:
+    """Recursively extract the best HTTP(S) URL from nested dicts/lists, preferring non-root paths (e.g. `/post`)."""
+    cands: list[tuple[int, int, str]] = []
+    seq = 0
+
+    def _walk(node: Any, key_hint: str = "", depth: int = 0) -> None:
+        nonlocal seq
+        if depth > 4 or node is None:
+            return
+        if isinstance(node, str):
+            sv = node.strip().rstrip(".,;:")
+            if _URL_VALUE_RE.match(sv):
+                p = urlparse(sv)
+                has_path = bool((p.path or "").strip("/"))
+                is_key = key_hint.strip().lower() in _URL_KEYS_EXACT
+                prio = (2 if is_key else 0) + (1 if has_path else 0)
+                cands.append((prio, seq, sv))
+                seq += 1
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                _walk(v, str(k), depth + 1)
+            return
+        if isinstance(node, list):
+            for it in node[:20]:
+                _walk(it, key_hint, depth + 1)
+
+    _walk(raw_obj)
+    if not cands:
+        return ""
+    cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return cands[0][2]
+
+_PAREN_ENUM_ECHO_RE = re.compile(
+    r"(中号|小号|大号|已提交|已完成|待确认|已拦截|未完成|已取消|已停止|是|否)\s*[（(]\s*(?:medium|small|large|submitted|completed|done|pending|ready_for_confirmation|blocked|failed|cancelled|stopped|yes|no|true|false)\s*[）)]",
+    re.IGNORECASE,
+)
+
+_EXACT_NON_DRAFT_SUBMIT_TARGETS: frozenset[str] = frozenset({
+    "提交订单", "确认提交", "登录", "注册", "支付", "删除", "注销", "取消", "确认",
+})
+
+
+def _filter_sentinel_proposed_text(act_kind: str, human_target: str, proposed_text: str) -> str:
+    """Narrow Sentinel stale-field filter: never strip arbitrary short English drafts like `Great launch congrats`!"""
+    eff = str(proposed_text or "")
+    if not eff or act_kind != "outbound_submit":
+        return eff
+    if human_target in _EXACT_NON_DRAFT_SUBMIT_TARGETS:
+        return ""
+    ep_s = eff.strip()
+    if (
+        re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", ep_s)
+        or re.fullmatch(r"\+?[\d\s\-()]{6,18}", ep_s)
+        or re.fullmatch(r"\d{4,10}", ep_s)
+    ):
+        return ""
+    return eff
+
+
+def _extract_url_from_ocr_text(ocr_text: str, site_hint: str = "") -> str:
+    """Extract best post-submit URL from OCR text of JSON echo or address bar (preferring non-root paths)."""
+    txt = str(ocr_text or "")
+    if not txt:
+        return ""
+    norm_site = (site_hint or "").strip().lower().removeprefix("www.")
+    cands: list[tuple[int, str]] = []
+    # 1. Explicit JSON `"url": "https://..."` echo (highest priority!)
+    for m in re.finditer(r'["\']?url["\']?\s*[:：]\s*["\']?(https?://[^\s"\'`,)}\]]+)', txt, re.IGNORECASE):
+        u = m.group(1).strip().rstrip(".,;:")
+        p = urlparse(u)
+        has_path = bool((p.path or "").strip("/"))
+        host_ok = bool(norm_site and norm_site != "generic" and norm_site in (p.hostname or "").lower())
+        cands.append((4 + (2 if host_ok else 0) + (1 if has_path else 0), u))
+    # 2. Any other visible `https://...` URL matching `site_hint`
+    for m in re.finditer(r"https?://[^\s\"'`,)}\]]+", txt, re.IGNORECASE):
+        u = m.group(0).strip().rstrip(".,;:")
+        p = urlparse(u)
+        has_path = bool((p.path or "").strip("/"))
+        host_ok = bool(norm_site and norm_site != "generic" and norm_site in (p.hostname or "").lower())
+        if host_ok or has_path:
+            cands.append(((2 if host_ok else 0) + (1 if has_path else 0), u))
+    if not cands:
+        return ""
+    cands.sort(key=lambda t: t[0], reverse=True)
+    return cands[0][1]
+
+
+def _sanitize_prose(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    # Replace Python boolean/dict fragments if an upstream planner leaked raw repr
+    s = re.sub(r"\bTrue\b", "已完成", s)
+    s = re.sub(r"\bFalse\b", "未完成", s)
+    s = re.sub(r"\bNone\b", "", s)
+    if re.search(r"\{['\"][^'\"]+['\"]\s*:", s):
+        s = re.sub(r"\{[^{}]{0,260}\}", "（结构化详情已整理至下方卡片）", s)
+    # Localize `Submit order按钮` before general `_CHORD_ZH_MAP`
+    s = re.sub(r"\bsubmit\s+order\s*按钮", "「提交订单」按钮", s, flags=re.IGNORECASE)
+    for pat, zh in _CHORD_ZH_MAP:
+        s = re.sub(pat, zh, s, flags=re.IGNORECASE)
+    s = _PAREN_ENUM_ECHO_RE.sub(r"\1", s)
+    # Normalize standalone English form labels & size enums when surrounding text is Chinese
+    if any("\u4e00" <= ch <= "\u9fff" for ch in s):
+        for en_pat, zh_rep in (
+            (r"\bpizza\s+size\b", "规格"),
+            (r"\bpizza\s+toppings\b", "配料"),
+            (r"\bpreferred\s+delivery\s+time\b", "送达时间"),
+            (r"\bcustomer\s+name\b", "姓名"),
+            (r"\btelephone\b", "电话"),
+            (r"\be-?mail\s+address\b", "邮箱"),
+            (r"\bdelivery\s+instructions\b", "配送说明"),
+            (r"\bmedium\b", "中号"),
+            (r"\bsmall\b", "小号"),
+            (r"\blarge\b", "大号"),
+        ):
+            s = re.sub(en_pat, zh_rep, s, flags=re.IGNORECASE)
+        # Collapse stray spaces around CJK particles (`为 中号` -> `为中号`, `是 否` -> `是否`)
+        s = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", s)
+        s = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", s)
+    # Collapse doubled nested quotes (`「「提交订单」」` -> `「提交订单」`) & mixed outer quotes (`“「提交订单」”` -> `「提交订单」`)
+    for _ in range(2):
+        while "「「" in s:
+            s = s.replace("「「", "「")
+        while "」」" in s:
+            s = s.replace("」」", "」")
+        s = re.sub(r"[\"'“”‘’]\s*「([^」]+)」\s*[\"'“”‘’]", r"「\1」", s)
+    # Collapse self-duplicate glosses (`「提交订单」（提交订单）` -> `「提交订单」`) & parenthetical duplicates
+    s = re.sub(r"「([^」]+)」\s*[（(]\s*\1\s*[）)]", r"「\1」", s)
+    s = re.sub(r"「提交订单」\s*[（(]\s*(?:提交订单|下单)\s*[）)]", "「提交订单」", s)
+    for dup_pat, dup_rep in (
+        (r"姓名\s*[（(]\s*(?:客户姓名|姓名)\s*[）)]", "姓名"),
+        (r"规格\s*[（(]\s*(?:披萨尺寸|规格|尺寸)\s*[）)]", "规格"),
+        (r"电话\s*[（(]\s*(?:联系电话|电话)\s*[）)]", "电话"),
+        (r"邮箱\s*[（(]\s*(?:电子邮箱|邮箱地址|邮箱)\s*[）)]", "邮箱"),
+        (r"配料\s*[（(]\s*(?:披萨配料|配料)\s*[）)]", "配料"),
+        (r"送达时间\s*[（(]\s*(?:首选配送时间|配送时间|送达时间)\s*[）)]", "送达时间"),
+        (r"配送说明\s*[（(]\s*(?:配送备注|配送说明)\s*[）)]", "配送说明"),
+    ):
+        s = re.sub(dup_pat, dup_rep, s)
+    # General CJK redundant gloss collapser (`标签（xx标签）` -> `标签`)
+    s = re.sub(r"([\u4e00-\u9fff]{2,6})\s*[（(]\s*[\u4e00-\u9fff]{0,4}\1\s*[）)]", r"\1", s)
+    s = re.sub(r"\s*([「」])\s*", r"\1", s)
+    s = re.sub(r"\s+([，。！？；：、])", r"\1", s)
+    return re.sub(r"[ \t]{2,}", " ", s).strip()
+
+
+def _validate_navigation_url(raw_url: str) -> str:
+    u = (raw_url or "").strip()
+    if not u:
+        raise ValueError("请输入目标网址")
+    if any(ch in u for ch in ("\r", "\n", "\x00", "\t", " ")):
+        raise ValueError("网址格式无效")
+    if "://" not in u:
+        # Reject explicit non-HTTP schemes like `javascript:alert(1)`, `data:...`, `vbscript:...`, `about:blank`
+        m_sch = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", u)
+        if m_sch:
+            raise ValueError(f"出于安全隔离，不支持跳转到 {m_sch.group(1).lower()} 协议")
+        u = "https://" + u
+    parsed = urlparse(u)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"出于安全隔离，不支持跳转到 {scheme or '该'} 协议")
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host:
+        raise ValueError("网址缺少有效域名")
+    allow_local = os.environ.get("SKY_PROXY_ALLOW_LOCALHOST") == "1"
+    if not allow_local:
+        if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+            raise ValueError("禁止跳转到本机或内网地址")
+        try:
+            ip_obj = ipaddress.ip_address(host)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                raise ValueError("禁止跳转到私有或回环 IP 地址")
+        except ValueError as exc:
+            if "禁止跳转" in str(exc):
+                raise
+            # Hostname is a DNS name, not an IP literal — OK
+    return u
+
+
+def classify_workspace_intent(
+    prompt: str,
+    *,
+    mode: str = "single",
+    channel_override: str = "auto",
+    has_live_stage: bool = False,
+    stage_url: str = "",
+) -> dict[str, Any]:
+    """Classify a user prompt into `fast` (0 containers), `browser` (single Camoufox), or `matrix` (Canary wave)."""
+    text = (prompt or "").strip()
+    ov = (channel_override or "auto").strip().lower()
+    site = _infer_site_from_text(text)
+    url_m = _URL_RE.search(text)
+    target_url = url_m.group(0) if url_m else ""
+    stage_site = _infer_site_from_text(stage_url) if stage_url else ""
+
+    if mode == "matrix":
+        return {"channel": "matrix", "site": site or stage_site or "xiaohongshu.com", "target_url": target_url, "reason": "matrix_mode"}
+    if ov == "fast":
+        return {"channel": "fast", "site": site, "target_url": target_url, "reason": "user_override_fast"}
+    if ov == "browser":
+        return {"channel": "browser", "site": site or stage_site or "generic", "target_url": target_url, "reason": "user_override_browser"}
+
+    has_url = bool(url_m)
+    has_browser_verb = bool(_BROWSER_VERB_RE.search(text))
+    has_fast_hint = bool(_FAST_ONLY_HINT_RE.search(text))
+
+    # Pure copywriting/strategy mentioning a platform name WITHOUT browser action verbs stays on Fast Channel!
+    if has_fast_hint and not has_url and not has_browser_verb:
+        return {"channel": "fast", "site": site, "target_url": "", "reason": "copywriting_or_planning"}
+    if has_url or has_browser_verb:
+        eff_site = site or (stage_site if has_live_stage else "") or "generic"
+        return {"channel": "browser", "site": eff_site, "target_url": target_url, "reason": "live_web_action"}
+    if has_live_stage:
+        return {"channel": "browser", "site": site or stage_site or "generic", "target_url": "", "reason": "live_stage_followup"}
+    return {"channel": "fast", "site": site, "target_url": "", "reason": "general_fast_qa"}
+
+
+def _b64u_enc(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64u_dec(s: str) -> bytes:
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+
+def _extract_cookie_value(cookie_hdr: str, name: str) -> str:
+    for part in (cookie_hdr or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == name:
+                return v.strip()
+    return ""
+
+
+class WorkspaceGateAuth:
+    """Controllable Access Gate supporting `owner_only` passcode & `invite_only` directed invite tokens."""
+
+    def __init__(
+        self,
+        store: Any,
+        *,
+        require_auth: bool = True,
+        owner_passcode: str | None = None,
+        secret_key: str | None = None,
+        secure_cookie: bool = False,
+        session_ttl_s: float = 14 * 86400.0,
+    ) -> None:
+        self.store = store
+        self.require_auth = bool(require_auth)
+        self.secure_cookie = bool(secure_cookie)
+        self.session_ttl_s = float(session_ttl_s)
+        self._lock = threading.Lock()
+        self._attempts: dict[str, list[float]] = {}
+
+        # Persisted HMAC signing secret
+        env_sec = (secret_key or os.environ.get("SKY_WS_SESSION_SECRET") or "").strip()
+        if env_sec:
+            self._hmac_secret = env_sec.encode("utf-8")
+        else:
+            stored_sec = self.store.get_gate_config("session_secret", "")
+            if not stored_sec:
+                stored_sec = secrets.token_hex(32)
+                self.store.set_gate_config("session_secret", stored_sec)
+            self._hmac_secret = stored_sec.encode("utf-8")
+
+        # Persisted gate mode (`owner_only` | `invite_only`)
+        cur_mode = self.store.get_gate_config("gate_mode", "")
+        if cur_mode not in ("owner_only", "invite_only"):
+            cur_mode = (os.environ.get("SKY_GATE_MODE") or "owner_only").strip().lower()
+            if cur_mode not in ("owner_only", "invite_only"):
+                cur_mode = "owner_only"
+            self.store.set_gate_config("gate_mode", cur_mode)
+
+        # Persisted owner passcode hash (never store raw passcode in SQLite)
+        env_pw = (
+            owner_passcode
+            or os.environ.get("SKY_ACCESS_PASSCODE")
+            or os.environ.get("SKY_ADMIN_TOKEN")
+            or ""
+        ).strip()
+        self.generated_passcode: str | None = None
+        if env_pw:
+            self.store.set_gate_config("owner_passcode_hash", hash_api_key(env_pw))
+            self.store.set_gate_config("passcode_enabled", "1")
+        else:
+            existing_hash = self.store.get_gate_config("owner_passcode_hash", "")
+            if not existing_hash:
+                if self.require_auth:
+                    gen = f"sky-{secrets.token_urlsafe(9)}"
+                    self.generated_passcode = gen
+                    self.store.set_gate_config("owner_passcode_hash", hash_api_key(gen))
+                    self.store.set_gate_config("passcode_enabled", "1")
+                else:
+                    self.store.set_gate_config("passcode_enabled", "0")
+
+    def gate_mode(self) -> str:
+        m = self.store.get_gate_config("gate_mode", "owner_only")
+        return m if m in ("owner_only", "invite_only") else "owner_only"
+
+    def passcode_required(self) -> bool:
+        if not self.require_auth and self.store.get_gate_config("passcode_enabled", "0") != "1":
+            return False
+        return bool(self.store.get_gate_config("owner_passcode_hash", ""))
+
+    def status_summary(self, *, is_owner: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "mode": self.gate_mode(),
+            "passcode_required": self.passcode_required(),
+            "has_passcode": bool(self.store.get_gate_config("owner_passcode_hash", "")),
+        }
+        if is_owner:
+            out["invites"] = self.store.list_workspace_invites()
+        return out
+
+    def _sign(self, payload_b64: str) -> str:
+        return hmac.new(self._hmac_secret, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def issue_cookie(self, *, role: str, tenant_id: str, label: str, invite_id: str = "") -> tuple[str, str]:
+        exp = int(time.time() + self.session_ttl_s)
+        obj = {"r": role, "t": tenant_id, "l": label[:40], "i": invite_id, "e": exp}
+        p_b64 = _b64u_enc(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        sig = self._sign(p_b64)
+        val = f"{p_b64}.{sig}"
+        sec_flag = "; Secure" if self.secure_cookie else ""
+        cookie = f"{SESSION_COOKIE_NAME}={val}; Path=/; HttpOnly; SameSite=Strict; Max-Age={int(self.session_ttl_s)}{sec_flag}"
+        return val, cookie
+
+    def clear_cookie(self) -> str:
+        sec_flag = "; Secure" if self.secure_cookie else ""
+        return f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{sec_flag}"
+
+    def verify_cookie(self, cookie_hdr: str) -> dict[str, Any] | None:
+        raw = _extract_cookie_value(cookie_hdr, SESSION_COOKIE_NAME)
+        if not raw or "." not in raw:
+            return None
+        p_b64, sig = raw.rsplit(".", 1)
+        if not hmac.compare_digest(self._sign(p_b64), sig):
+            return None
+        try:
+            obj = json.loads(_b64u_dec(p_b64).decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(obj, dict) or int(obj.get("e") or 0) <= int(time.time()):
+            return None
+        inv_id = str(obj.get("i") or "")
+        if obj.get("r") == "invitee" and inv_id:
+            inv = self.store.get_workspace_invite(inv_id)
+            if inv is None or inv.get("revoked"):
+                return None
+            exp = inv.get("expires_at")
+            if exp is not None and time.time() >= float(exp):
+                return None
+        return {
+            "role": str(obj.get("r") or "owner"),
+            "tenant_id": str(obj.get("t") or "default"),
+            "label": str(obj.get("l") or "主人"),
+            "invite_id": inv_id,
+        }
+
+    def _check_rate_limit(self, client_ip: str) -> None:
+        key = client_ip or "local"
+        now = time.time()
+        with self._lock:
+            hist = [ts for ts in self._attempts.get(key, []) if now - ts < 60.0]
+            if len(hist) >= 8:
+                raise PermissionError("尝试过于频繁，请 1 分钟后再试")
+            self._attempts[key] = hist
+
+    def _record_fail(self, client_ip: str) -> None:
+        key = client_ip or "local"
+        now = time.time()
+        with self._lock:
+            hist = [ts for ts in self._attempts.get(key, []) if now - ts < 60.0]
+            hist.append(now)
+            self._attempts[key] = hist
+
+    def _clear_fails(self, client_ip: str) -> None:
+        with self._lock:
+            self._attempts.pop(client_ip or "local", None)
+
+    def login(self, secret: str, *, client_ip: str = "local") -> dict[str, Any]:
+        self._check_rate_limit(client_ip)
+        val = (secret or "").strip()
+        if not val:
+            self._record_fail(client_ip)
+            raise PermissionError("请输入访问口令或邀请令牌")
+
+        owner_hash = self.store.get_gate_config("owner_passcode_hash", "")
+        if owner_hash and hmac.compare_digest(hash_api_key(val), owner_hash):
+            self._clear_fails(client_ip)
+            _, set_cookie = self.issue_cookie(role="owner", tenant_id="default", label="主人工作台")
+            return {"ok": True, "role": "owner", "label": "主人工作台", "set_cookie": set_cookie}
+
+        # Directed invite token works when mode is `invite_only` (or always if validly issued and unrevoked)
+        if self.gate_mode() == "invite_only":
+            inv = self.store.consume_workspace_invite(val)
+            if inv is not None:
+                self._clear_fails(client_ip)
+                _, set_cookie = self.issue_cookie(
+                    role="invitee",
+                    tenant_id=str(inv["tenant_id"]),
+                    label=str(inv["label"]),
+                    invite_id=str(inv["invite_id"]),
+                )
+                return {"ok": True, "role": "invitee", "label": str(inv["label"]), "set_cookie": set_cookie}
+        else:
+            # Check if an invite token was supplied while owner_only mode is active
+            th = hash_api_key(val)
+            with self.store._read_ctx() as rc:
+                has_inv = rc.execute("SELECT 1 FROM workspace_invites WHERE token_hash=? AND revoked=0", (th,)).fetchone()
+            if has_inv:
+                raise PermissionError("当前为「仅主人自用」模式，如需开放给受邀成员，请先在门禁设置中切换为「定向开放」")
+
+        self._record_fail(client_ip)
+        raise PermissionError("口令或邀请令牌无效")
+
+    def update_config(
+        self,
+        *,
+        mode: str | None = None,
+        new_passcode: str | None = None,
+        disable_passcode: bool = False,
+    ) -> dict[str, Any]:
+        if mode is not None:
+            m = mode.strip().lower()
+            if m not in ("owner_only", "invite_only"):
+                raise ValueError("不支持的门禁模式")
+            self.store.set_gate_config("gate_mode", m)
+        if new_passcode is not None and new_passcode.strip():
+            pw = new_passcode.strip()
+            if len(pw) < 4:
+                raise ValueError("访问口令至少需要 4 个字符")
+            self.store.set_gate_config("owner_passcode_hash", hash_api_key(pw))
+            self.store.set_gate_config("passcode_enabled", "1")
+        elif disable_passcode and not self.require_auth:
+            self.store.set_gate_config("passcode_enabled", "0")
+        return self.status_summary(is_owner=True)
+
+
+class ThreadEventBus:
+    """Per-thread SSE event bus with bounded ring buffer supporting `Last-Event-ID` replay."""
+
+    def __init__(self, maxlen: int = 240) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._seq = 0
+        self._events: dict[int, collections.deque[dict[str, Any]]] = {}
+        self._maxlen = maxlen
+
+    def publish(self, thread_id: int, event_type: str, data: dict[str, Any]) -> int:
+        with self._cond:
+            self._seq += 1
+            eid = self._seq
+            buf = self._events.setdefault(int(thread_id), collections.deque(maxlen=self._maxlen))
+            buf.append({"id": eid, "event": event_type, "data": data, "ts": time.time()})
+            self._cond.notify_all()
+            return eid
+
+    def wait_events(
+        self,
+        thread_id: int,
+        last_event_id: int,
+        *,
+        timeout: float = 15.0,
+    ) -> list[dict[str, Any]]:
+        tid = int(thread_id)
+        deadline = time.time() + max(0.05, timeout)
+        with self._cond:
+            while True:
+                buf = self._events.get(tid)
+                if buf:
+                    ready = [e for e in buf if e["id"] > last_event_id]
+                    if ready:
+                        return ready
+                rem = deadline - time.time()
+                if rem <= 0:
+                    return []
+                self._cond.wait(timeout=min(rem, 0.5))
+
+
+@dataclass
+class _ActiveRun:
+    thread_id: int
+    tenant_id: str
+    run_kind: str  # "fast" | "browser" | "matrix"
+    task_id: int | None = None
+    assistant_msg_id: int | None = None
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    steer_lock: threading.Lock = field(default_factory=threading.Lock)
+    steer_queue: list[str] = field(default_factory=list)
+    takeover_active: bool = False
+    demo_approval_hold: bool = False
+    takeover_event: threading.Event = field(default_factory=threading.Event)
+    pending_approval_id: str | None = None
+    approval_events: dict[str, threading.Event] = field(default_factory=dict)
+    approval_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    approved_targets: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.takeover_event.set()  # Not paused by default
+
+
+@dataclass
+class _StageSession:
+    tenant_id: str
+    profile_name: str
+    site: str = ""
+    mode: str = "idle"  # "idle" | "observing" | "interactive" | "takeover" | "onboarding" | "rescue" | "completed"
+    thread_id: int | None = None
+    task_id: int | None = None
+    rescue_token: str | None = None
+    rescue_nonce: str | None = None
+    standalone_lease: Any = None
+    login_url: str = ""
+    current_url: str = ""
+    url_history: list[str] = field(default_factory=list)
+    url_hist_idx: int = -1
+    window_title: str = ""
+    container_name: str = ""
+    reused_warm_lease: bool = False
+    chrome_top_px: int = 0
+    last_cursor_x: int = -1
+    last_cursor_y: int = -1
+    last_cursor_shape: str = "arrow"
+    final_frame_jpg: bytes = b""
+    final_frame_seq: int = 0
+    width: int = 1152
+    height: int = 920
+    outcome: str = ""  # "" | "done" | "error" | "stopped" | "blocked"
+    last_activity: float = field(default_factory=time.time)
+    last_frame_seq: int = -1
+    blocked_keys_count: int = 0
+    telemetry_count: int = 0
+
+
+def _build_offline_fast_reply(
+    prompt: str,
+    site: str,
+    prior_messages: list[dict[str, str]] | None = None,
+) -> tuple[str, str]:
+    """Generate crisp, immediately useful Chinese strategy/copywriting response when DEEPSEEK_API_KEY is unset."""
+    plat_lbl = _human_platform_label(site)
+    vc = generate_orthogonal_voice_card("default", f"fast:{hash_api_key(prompt)[:8]}")
+    promo_chk = evaluate_promo_policy(prompt, site=site)
+    _sent_map = {
+        "conversational_fragmented": "短句口语拆段",
+        "crisp_punchy": "利落短促",
+        "balanced_narrative": "叙事流畅",
+        "analytical_structured": "结构清晰",
+    }
+    _open_map = {
+        "field_note": "一线实操笔记",
+        "question_hook": "提问切入",
+        "contrarian_take": "反常识观点",
+        "story_scene": "场景故事",
+    }
+    _tone_map = {
+        "candid_reviewer": "坦诚实测派",
+        "calm_mentor": "克制顾问派",
+        "peer_practitioner": "同行分享派",
+        "sharp_editor": "干练编辑派",
+    }
+    sent_zh = _sent_map.get(str(vc.get("sentence_len") or ""), "自然口语")
+    open_zh = _open_map.get(str(vc.get("opening_habit") or ""), "实操切入")
+    tone_zh = _tone_map.get(str(vc.get("tone_archetype") or ""), "真诚克制")
+    prior_hint = ""
+    if prior_messages:
+        last_prev = next((m["content"] for m in reversed(prior_messages) if m.get("role") == "user" and m.get("content") != prompt), "")
+        if not last_prev:
+            last_prev = prior_messages[-1].get("content", "")
+        if last_prev:
+            clean_prev = re.sub(r"\s+", " ", last_prev).strip()[:48]
+            prior_hint = f"承接上一轮语境：「{clean_prev}」。\n"
+    thinking = (
+        f"已识别为轻量策划/写稿请求，走快通道直接流式回复（不启动云端浏览器，0 容器开销）。\n"
+        f"{prior_hint}"
+        f"目标平台语境：{plat_lbl}；内容风控提示："
+        + ("检测到较严格的社区防广信号，建议正文采用纯价值分享。" if not promo_chk["promo_allowed"] else "正常表达节奏，建议保留自然讨论钩子。")
+        + f"\n人设节奏建议：句式「{sent_zh}」· 开篇「{open_zh}」· 语气「{tone_zh}」。"
+    )
+    if prior_messages and re.search(r"刚才|上面|上一条|第[一二三123]|继续|展开|改短|再写|换个|refine|follow", prompt, re.IGNORECASE):
+        last_ctx = re.sub(r"\s+", " ", prior_messages[-1].get("content", "")).strip()[:80]
+        body = (
+            f"好的，继续围绕上一轮内容（{last_ctx}）按你的新要求「{prompt[:60]}」进一步收束：\n\n"
+            f"1. **保留核心锚点**：直接沿用上一轮最有辨识度的冲突点或实操数据，避免重复铺垫。\n"
+            f"2. **收紧表达节奏**：采用「{sent_zh}」结构，每段不超过两行，把判断前置到第一句。\n"
+            f"3. **可直接落地的衔接版**：\n"
+            f"   > 结合 {plat_lbl} 语境，把上一版的核心结论浓缩成一句话钩子，再补一条具体可验证的步骤，评论区自然更容易接话。\n\n"
+            f"如果你希望我打开 **{plat_lbl}** 云端浏览器直接填入草稿并在提交前由你确认，直接说「打开 {plat_lbl} 并发布」即可。"
+        )
+        return thinking, body
+    if re.search(r"标题|钩子|title|hook", prompt, re.IGNORECASE):
+        body = (
+            f"### {plat_lbl} 高点击标题方案\n\n"
+            f"1. **反常识结论型**：为什么 90% 的团队越加工具越容易卡住？我们实测只改了这一步\n"
+            f"2. **实操账本型**：把重复动作沉淀成“肌肉记忆”后，单次执行成本直接省掉 80%\n"
+            f"3. **问题共鸣型**：同样是维护多个{plat_lbl}账号，你是每天盯屏手点，还是让它自己错峰跑？\n\n"
+            f"### 首屏正文骨架\n"
+            f"- **第 1 句（切痛点）**：直接点出“封号焦虑 / 重复操作 / 人工盯屏”里的一个真实场景。\n"
+            f"- **中间段（给做法）**：拆成 3 条可照搬的步骤，每条不超过两行。\n"
+            f"- **结尾（留互动）**：问一个具体选择问题，降低评论门槛。\n\n"
+            f"> 需要我直接打开 **{plat_lbl}** 云端浏览器帮你填入草稿并弹出审批卡确认吗？直接在输入框说「帮我发布到 {plat_lbl}」即可。"
+        )
+    elif re.search(r"方案|策划|策略|campaign|plan|矩阵", prompt, re.IGNORECASE):
+        body = (
+            f"### {plat_lbl} 执行方案（先遣验证 → 错峰放大）\n\n"
+            f"| 阶段 | 动作重点 | 安全护栏 |\n"
+            f"| --- | --- | --- |\n"
+            f"| 1. 先遣探路 | 先用 1 个代表账号跑通完整流程并沉淀 VSCR 条件反射 | 避免未验证流程直接群发 |\n"
+            f"| 2. 文案差异 | 每个账号保持独立句式与开篇角度，不做机械复读 | 发帖/回复前经安全审批卡确认 |\n"
+            f"| 3. 错峰巡航 | 结合 7×24 定时巡航按自然作息窗口唤醒 | 独立浏览器指纹与出口隔离 |\n\n"
+            f"下一步建议：\n"
+            f"- 点击左侧 **「连接新账号」** 绑定你的 {plat_lbl} 登录态；\n"
+            f"- 切换到 **「多账号矩阵」** 模式，我会先跑通 1 号先遣工位并在右侧视窗实时直播。"
+        )
+    else:
+        body = (
+            f"已为你按 **快通道** 快速整理（本次未启动云端浏览器，省下容器与 Token 成本）：\n\n"
+            f"围绕「{prompt[:60]}」，建议从三个最关键的抓手落地：\n\n"
+            f"1. **先明确目标动作**：是纯内容草稿、单号登录态操作，还是多账号错峰执行？\n"
+            f"2. **保持真实人类节奏**：开头直奔结果或真实踩坑，避免模板化腔调；高风险外发动作统一经过 **安全审批卡** 把关。\n"
+            f"3. **随时切到实操通道**：如果你想让我真正打开网页或操作 **{plat_lbl}**，发来链接或目标即可由我直接处理。\n\n"
+            f"> 当前未检测到 `DEEPSEEK_API_KEY`，以上为本地内置策略引擎生成。配置密钥后快通道将自动切换为 DeepSeek 实时思考流。"
+        )
+    return thinking, body
+
+
+class WorkspaceCoordinator:
+    """Central v1.5 Muse Web Workspace controller wired onto `SkyServiceEngine` & `TaskStore`."""
+
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        require_auth: bool = True,
+        owner_passcode: str | None = None,
+        secure_cookie: bool = False,
+    ) -> None:
+        self.engine = engine
+        self.store = engine.store
+        self.profile_store = engine.profile_store
+        self.gate = WorkspaceGateAuth(
+            self.store,
+            require_auth=require_auth,
+            owner_passcode=owner_passcode,
+            secure_cookie=secure_cookie,
+        )
+        self.bus = ThreadEventBus()
+        self._lock = threading.Lock()
+        self._runs: dict[int, _ActiveRun] = {}
+        self._stages: dict[str, _StageSession] = {}  # tenant_id -> _StageSession
+        self._input_locks: dict[str, threading.Lock] = {}  # per-tenant FIFO X11 input serialization
+        self._live_keyframes: dict[int, list[dict[str, Any]]] = {}  # thread_id -> live keyframes
+        self._vscr_stats_cache: dict[str, dict[str, Any]] = {}
+        self._reconcile_orphans_on_startup()
+
+    def _reconcile_orphans_on_startup(self) -> None:
+        """Close orphaned pending approvals & stale in-flight threads left behind by a gateway restart."""
+        try:
+            with self.store._lock:
+                self.store.conn.execute(
+                    "UPDATE workspace_approvals SET status='cancelled', resolved_at=? WHERE status='pending'",
+                    (time.time(),),
+                )
+                self.store.conn.execute(
+                    "UPDATE workspace_threads SET status='stopped', updated_at=? "
+                    "WHERE status IN ('running', 'streaming', 'awaiting_approval', 'takeover')",
+                    (time.time(),),
+                )
+                self.store.conn.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -- Helper formatting (zero jargon: NO tenant_id/JSON/dhash/cgroup) ---
+    def _friendly_account_list(self, tenant_id: str) -> list[dict[str, Any]]:
+        roster_map = {r["profile"]: r for r in self.store.list_roster(tenant_id=tenant_id)}
+        names = self.profile_store.list_names(tenant_id=tenant_id)
+        all_names = list(dict.fromkeys(list(roster_map.keys()) + list(names)))
+        out: list[dict[str, Any]] = []
+        for pname in all_names:
+            # Hide internal workspace default & auto-generated scratch profiles from user-facing accounts list
+            if _is_internal_ws_profile(pname) or pname.startswith("acc_"):
+                continue
+            r = roster_map.get(pname) or {}
+            prof = self.profile_store.load(pname, tenant_id=tenant_id) if self.profile_store.exists(pname, tenant_id=tenant_id) else None
+            site = str(r.get("site") or (urlparse(prof.start_url).hostname if (prof and prof.start_url) else "") or "generic")
+            raw_stage = str(r.get("stage") or "provisioned")
+            health_map = {
+                "active": ("ready", "已登录可用"),
+                "initializing": ("connecting", "连接中"),
+                "needs_rescue": ("attention", "待验证"),
+                "needs_checkin": ("attention", "待重登"),
+                "logged_out": ("attention", "已掉线"),
+                "suspended": ("blocked", "已受限"),
+                "paused": ("idle", "已暂停"),
+            }
+            h_key, h_lbl = health_map.get(raw_stage, ("idle", "已就绪"))
+            os_fp = str(r.get("os_fingerprint") or (prof.os_fingerprint if prof else "macos") or "macos")
+            os_label = "macOS 隐身指纹" if os_fp == "macos" else ("Windows 隐身指纹" if os_fp == "windows" else "桌面指纹")
+            out.append({
+                "id": pname,
+                "label": str(r.get("handle") or pname),
+                "site": site,
+                "platform_label": _human_platform_label(site),
+                "health": h_key,
+                "health_label": h_lbl,
+                "engine_label": "Camoufox" if (prof and prof.browser_engine == "camoufox") else "安全内核",
+                "os_label": os_label,
+                "region": str(r.get("region_pool") or "GLOBAL"),
+                "has_proxy": bool(prof and prof.proxy),
+                "has_credentials": bool(prof and prof.credential_ref),
+                "notes": str(r.get("notes") or ""),
+                "trust_score": round(float(r.get("trust_score") or 15.0)),
+            })
+        return out
+
+    def _friendly_pulses(self, tenant_id: str) -> list[dict[str, Any]]:
+        out = []
+        for m in self.store.list_missions(tenant_id=tenant_id):
+            h0 = int(m.get("active_hour_start") or 8)
+            h1 = int(m.get("active_hour_end") or 23)
+            out.append({
+                "id": int(m["id"]),
+                "account": str(m.get("profile") or ""),
+                "site": str(m.get("site") or ""),
+                "platform_label": _human_platform_label(str(m.get("site") or "")),
+                "goal": str(m.get("goal") or ""),
+                "status": str(m.get("status") or "active"),
+                "window_label": f"{h0:02d}:00–{h1:02d}:00",
+                "interval_min": max(1, int(round(int(m.get("interval_min_s") or 1800) / 60))),
+                "pulses_run": int(m.get("pulses_run") or 0),
+                "next_wake_at": float(m.get("next_wake_at") or 0.0),
+            })
+        return out
+
+    def _savings_summary(self, tenant_id: str) -> dict[str, Any]:
+        u = self.store.summarize_usage(tenant_id)
+        total_steps = int(u.get("steps") or 0)
+        reflex_steps = int(u.get("reflex_steps") or 0)
+        in_tok = int(u.get("ds_in_tok") or 0)
+        cache_tok = int(u.get("ds_cache_tok") or 0)
+        pct = 0.0
+        if total_steps > 0 and reflex_steps > 0:
+            pct = min(92.0, round((reflex_steps / total_steps) * 90.0, 1))
+        elif in_tok > 0 and cache_tok > 0:
+            pct = round((cache_tok / in_tok) * 90.0, 1)
+        pbs = self.store.list_playbooks(tenant_id=tenant_id)
+        return {
+            "total_steps": total_steps,
+            "reflex_steps": reflex_steps,
+            "saved_pct": pct,
+            "playbooks_count": len(pbs),
+            "cache_hit_pct": round((cache_tok / in_tok) * 100.0, 1) if in_tok > 0 else 0.0,
+        }
+
+    def _format_thread_item(self, th: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": int(th["id"]),
+            "title": str(th.get("title") or "新对话"),
+            "mode": str(th.get("mode") or "single"),
+            "active_profile": str(th.get("active_profile") or ""),
+            "status": str(th.get("status") or "idle"),
+            "active_task_id": th.get("active_task_id"),
+            "active_campaign_id": th.get("active_campaign_id"),
+            "pinned": bool(th.get("pinned")),
+            "updated_at": str(th.get("updated_at") or ""),
+        }
+
+    def bootstrap(self, tenant_id: str, *, role: str = "owner", label: str = "主人工作台") -> dict[str, Any]:
+        threads = [self._format_thread_item(t) for t in self.store.list_workspace_threads(tenant_id, limit=50)]
+        if not threads:
+            created = self.store.create_workspace_thread(tenant_id, title="新对话", mode="single")
+            threads = [self._format_thread_item(created)]
+        active_stage = self.get_stage_state(tenant_id)
+        pending_approvals = self.store.list_workspace_approvals(tenant_id, status="pending")
+        return {
+            "ok": True,
+            "authenticated": True,
+            "user": {"role": role, "label": label, "is_owner": role == "owner"},
+            "gate": self.gate.status_summary(is_owner=(role == "owner")),
+            "threads": threads,
+            "accounts": self._friendly_account_list(tenant_id),
+            "pulses": self._friendly_pulses(tenant_id),
+            "savings": self._savings_summary(tenant_id),
+            "stage": active_stage,
+            "pending_approvals_count": len(pending_approvals),
+            "platforms": [
+                {"site": k, "label": v["label"], "region": v["region"]}
+                for k, v in PLATFORM_CATALOG.items()
+                if k != "generic"
+            ],
+            "ai_live_enabled": bool(os.environ.get("DEEPSEEK_API_KEY")),
+        }
+
+    def get_thread_detail(self, thread_id: int, tenant_id: str) -> dict[str, Any] | None:
+        th = self.store.get_workspace_thread(thread_id, tenant_id=tenant_id)
+        if not th:
+            return None
+        msgs = self.store.list_workspace_messages(thread_id, tenant_id)
+        aprs = self.store.list_workspace_approvals(tenant_id, thread_id=thread_id)
+        # Strip internal tenant_id from messages & approvals before sending to UI
+        clean_msgs = []
+        for m in msgs:
+            cm = dict(m)
+            cm.pop("tenant_id", None)
+            clean_msgs.append(cm)
+        clean_aprs = []
+        for a in aprs:
+            ca = dict(a)
+            ca.pop("tenant_id", None)
+            ca["platform_label"] = _human_platform_label(str(ca.get("site") or ""))
+            clean_aprs.append(ca)
+        kfs = self.list_thread_keyframes(thread_id, tenant_id)
+        return {
+            "ok": True,
+            "thread": self._format_thread_item(th),
+            "messages": clean_msgs,
+            "approvals": clean_aprs,
+            "keyframes": kfs,
+            "stage": self.get_stage_state(tenant_id),
+        }
+
+    # -- Thread lifecycle ---------------------------------------------------
+    def create_thread(self, tenant_id: str, *, title: str = "新对话", mode: str = "single", active_profile: str = "") -> dict[str, Any]:
+        th = self.store.create_workspace_thread(tenant_id, title=title, mode=mode, active_profile=active_profile)
+        return {"ok": True, "thread": self._format_thread_item(th)}
+
+    def update_thread(self, thread_id: int, tenant_id: str, **fields: Any) -> dict[str, Any]:
+        th = self.store.update_workspace_thread(thread_id, tenant_id, **fields)
+        if not th:
+            raise PermissionError("会话不存在")
+        return {"ok": True, "thread": self._format_thread_item(th)}
+
+    def delete_thread(self, thread_id: int, tenant_id: str) -> dict[str, Any]:
+        self.stop_thread(thread_id, tenant_id)
+        ok = self.store.delete_workspace_thread(thread_id, tenant_id)
+        if not ok:
+            raise PermissionError("会话不存在")
+        return {"ok": True}
+
+    # -- Message submission, Fast/Slow routing, Streaming, Steering & Stop ---
+    def send_message(
+        self,
+        thread_id: int,
+        tenant_id: str,
+        text: str,
+        *,
+        mode: str = "single",
+        profile_name: str = "",
+        profiles: list[str] | None = None,
+        channel_override: str = "auto",
+        planner_mode: str = "auto",
+    ) -> dict[str, Any]:
+        prompt = (text or "").strip()
+        if not prompt:
+            raise ValueError("请输入内容")
+        th = self.store.get_workspace_thread(thread_id, tenant_id=tenant_id)
+        if not th:
+            raise PermissionError("会话不存在")
+
+        with self._lock:
+            st_live = self._stages.get(tenant_id)
+            has_live_stage = bool(
+                st_live is not None
+                and st_live.standalone_lease is not None
+                and st_live.mode in ("interactive", "takeover", "onboarding", "rescue")
+            )
+            stage_url = (st_live.current_url or st_live.login_url or "") if (has_live_stage and st_live is not None) else ""
+        route = classify_workspace_intent(
+            prompt,
+            mode=mode,
+            channel_override=channel_override,
+            has_live_stage=has_live_stage,
+            stage_url=stage_url,
+        )
+        channel = route["channel"]
+        site = route["site"]
+
+        # Auto-title thread on first user message
+        existing_msgs = self.store.list_workspace_messages(thread_id, tenant_id, limit=3)
+        canonical_title = str(th.get("title") or "新对话")
+        if not existing_msgs or th.get("title") in ("新对话", ""):
+            t_clean = re.sub(r"https?://(?:www\.)?", "", prompt, flags=re.IGNORECASE)
+            t_clean = re.sub(r"\s+", " ", t_clean).strip()
+            if channel != "fast" and site and site != "generic" and site.lower() not in t_clean.lower()[:20]:
+                new_title = (t_clean[:16].rstrip() + " · " + site) if len(t_clean) > 16 else f"{t_clean} · {site}"
+            else:
+                new_title = t_clean if len(t_clean) <= 22 else (t_clean[:21].rstrip() + "…")
+            canonical_title = new_title[:40]
+            self.store.update_workspace_thread(thread_id, tenant_id, title=canonical_title, mode=mode)
+
+        user_msg = self.store.add_workspace_message(
+            thread_id,
+            tenant_id,
+            role="user",
+            channel=channel,
+            content=prompt,
+            meta={"site": site, "mode": mode},
+        )
+        asst_msg = self.store.add_workspace_message(
+            thread_id,
+            tenant_id,
+            role="assistant",
+            channel=channel,
+            content="",
+            thinking="",
+            meta={
+                "status": "streaming" if channel == "fast" else "running",
+                "site": site,
+                "platform_label": _human_platform_label(site),
+                "steps": [],
+                "deliverables": [],
+                "vscr": None,
+                "approvals": [],
+            },
+        )
+        self.bus.publish(thread_id, "message_created", {
+            "user_message": {k: v for k, v in user_msg.items() if k != "tenant_id"},
+            "assistant_message": {k: v for k, v in asst_msg.items() if k != "tenant_id"},
+            "route": route,
+        })
+
+        # Cancel any stale run in same thread
+        self.stop_thread(thread_id, tenant_id)
+
+        run = _ActiveRun(
+            thread_id=thread_id,
+            tenant_id=tenant_id,
+            run_kind=channel,
+            assistant_msg_id=int(asst_msg["id"]),
+        )
+        with self._lock:
+            self._runs[thread_id] = run
+
+        if channel == "fast":
+            self.store.update_workspace_thread(thread_id, tenant_id, status="streaming", mode=mode)
+            self.bus.publish(thread_id, "status", {"status": "streaming", "channel": "fast"})
+            threading.Thread(
+                target=self._run_fast_channel,
+                args=(run, prompt, site),
+                name=f"ws-fast-{thread_id}",
+                daemon=True,
+            ).start()
+        else:
+            self.store.update_workspace_thread(thread_id, tenant_id, status="running", mode=mode)
+            self.bus.publish(thread_id, "status", {"status": "running", "channel": channel})
+            threading.Thread(
+                target=self._run_browser_channel,
+                args=(run, prompt, site, route.get("target_url") or "", profile_name, profiles or [], planner_mode),
+                name=f"ws-browser-{thread_id}",
+                daemon=True,
+            ).start()
+
+        return {
+            "ok": True,
+            "route": route,
+            "thread_title": canonical_title,
+            "user_message": {k: v for k, v in user_msg.items() if k != "tenant_id"},
+            "assistant_message": {k: v for k, v in asst_msg.items() if k != "tenant_id"},
+        }
+
+    def _build_fast_history_messages(
+        self,
+        thread_id: int,
+        tenant_id: str,
+        prompt: str,
+        *,
+        exclude_msg_id: int = 0,
+        limit: int = 12,
+    ) -> list[dict[str, str]]:
+        """Collect last N non-empty thread messages as strictly alternating `user`/`assistant` turns."""
+        raw_msgs = self.store.list_workspace_messages(thread_id, tenant_id, limit=200)
+        hist: list[dict[str, str]] = []
+        for m in raw_msgs:
+            mid = int(m.get("id") or 0)
+            if exclude_msg_id and mid == exclude_msg_id:
+                continue
+            role = str(m.get("role") or "")
+            if role not in ("user", "assistant"):
+                continue
+            txt = str(m.get("content") or "").strip()
+            if not txt:
+                continue
+            if hist and hist[-1]["role"] == role:
+                hist[-1]["content"] = (hist[-1]["content"] + "\n\n" + txt)[:2400]
+            else:
+                hist.append({"role": role, "content": txt[:2400]})
+        # Keep only the most recent `limit` messages, ensuring the final message is the current `user` prompt
+        if hist and hist[-1]["role"] == "user" and hist[-1]["content"] == prompt.strip()[:2400]:
+            trimmed = hist[-limit:]
+        else:
+            trimmed = (hist + [{"role": "user", "content": prompt}])[-limit:]
+        # Ensure first entry isn't a dangling assistant message
+        while len(trimmed) > 1 and trimmed[0]["role"] != "user":
+            trimmed.pop(0)
+        return trimmed
+
+    def _build_browser_prior_context(
+        self,
+        thread_id: int,
+        tenant_id: str,
+        *,
+        exclude_msg_id: int = 0,
+        max_turns: int = 4,
+    ) -> str:
+        """Build concise summary of prior thread turns for Append-Only `t=0` injection."""
+        raw_msgs = self.store.list_workspace_messages(thread_id, tenant_id, limit=200)
+        items: list[str] = []
+        for m in raw_msgs:
+            mid = int(m.get("id") or 0)
+            if exclude_msg_id and mid == exclude_msg_id:
+                continue
+            txt = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
+            if not txt:
+                continue
+            role_lbl = "User" if m.get("role") == "user" else "Assistant"
+            items.append(f"- {role_lbl}: {txt[:180]}")
+        # Exclude the very last item if it's the current prompt (which is already the task goal)
+        if items and items[-1].startswith("- User:"):
+            items = items[:-1]
+        return "\n".join(items[-max_turns:])
+
+    def _run_fast_channel(self, run: _ActiveRun, prompt: str, site: str) -> None:
+        tid = run.thread_id
+        msg_id = int(run.assistant_msg_id or 0)
+        thinking_acc = ""
+        content_acc = ""
+        api_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+        history_msgs = self._build_fast_history_messages(tid, run.tenant_id, prompt, exclude_msg_id=msg_id, limit=12)
+        prior_only = history_msgs[:-1] if len(history_msgs) > 1 else []
+
+        def _finish(final_status: str, meta_extra: dict[str, Any] | None = None) -> None:
+            meta = {
+                "status": final_status,
+                "site": site,
+                "platform_label": _human_platform_label(site),
+                "steps": [],
+                "deliverables": [],
+                "vscr": None,
+                "channel_note": "快通道直回 · 未占用云端浏览器",
+            }
+            if meta_extra:
+                meta.update(meta_extra)
+            self.store.update_workspace_message(
+                msg_id, run.tenant_id, content=content_acc, thinking=thinking_acc, meta=meta
+            )
+            self.store.update_workspace_thread(tid, run.tenant_id, status=final_status)
+            self.bus.publish(tid, "done", {
+                "message_id": msg_id,
+                "status": final_status,
+                "content": content_acc,
+                "thinking": thinking_acc,
+                "meta": meta,
+            })
+            with self._lock:
+                if self._runs.get(tid) is run:
+                    self._runs.pop(tid, None)
+
+        try:
+            if api_key and os.environ.get("SKY_WS_DISABLE_LIVE_LLM") != "1":
+                sys_parts = [
+                    "你是 Skydive 工作台的智能助手。"
+                    "回答简洁、结构清晰、可直接落地，使用自然中文。"
+                    "仅在需要实际操作网页时，才简短提示对方可以发来链接或目标由你直接处理。"
+                ]
+                mem_ctx = self.engine.memory_store.format_planner_context(run.tenant_id, site=site)
+                if mem_ctx:
+                    sys_parts.append(f"用户长期偏好与记忆：\n{mem_ctx[:600]}")
+                payload = {
+                    "model": os.environ.get("SKY_FAST_MODEL", "deepseek-chat"),
+                    "stream": True,
+                    "max_tokens": 1800,
+                    "messages": [{"role": "system", "content": "\n\n".join(sys_parts)}] + history_msgs,
+                }
+                resp = requests.post(
+                    "https://api.deepseek.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json=payload,
+                    stream=True,
+                    timeout=60.0,
+                )
+                resp.raise_for_status()
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if run.stop_event.is_set():
+                        resp.close()
+                        _finish("stopped")
+                        return
+                    if not raw_line or not raw_line.startswith("data:"):
+                        continue
+                    chunk_s = raw_line[5:].strip()
+                    if chunk_s == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(chunk_s)
+                    except ValueError:
+                        continue
+                    delta = ((chunk.get("choices") or [{}])[0].get("delta")) or {}
+                    rt = delta.get("reasoning_content")
+                    ct = delta.get("content")
+                    if rt:
+                        thinking_acc += str(rt)
+                        self.bus.publish(tid, "thinking_delta", {"message_id": msg_id, "delta": str(rt)})
+                    if ct:
+                        content_acc += str(ct)
+                        self.bus.publish(tid, "text_delta", {"message_id": msg_id, "delta": str(ct)})
+                _finish("done")
+                return
+
+            # High-craft offline local strategy stream (zero crashes when API key is unset)
+            think_full, body_full = _build_offline_fast_reply(prompt, site, prior_messages=prior_only)
+            for i in range(0, len(think_full), 14):
+                if run.stop_event.is_set():
+                    _finish("stopped")
+                    return
+                piece = think_full[i:i + 14]
+                thinking_acc += piece
+                self.bus.publish(tid, "thinking_delta", {"message_id": msg_id, "delta": piece})
+                time.sleep(0.015)
+
+            for i in range(0, len(body_full), 18):
+                if run.stop_event.is_set():
+                    _finish("stopped")
+                    return
+                piece = body_full[i:i + 18]
+                content_acc += piece
+                self.bus.publish(tid, "text_delta", {"message_id": msg_id, "delta": piece})
+                time.sleep(0.014)
+            _finish("done")
+        except Exception as exc:  # noqa: BLE001
+            if not content_acc:
+                think_fb, body_fb = _build_offline_fast_reply(prompt, site, prior_messages=prior_only)
+                thinking_acc = think_fb
+                content_acc = body_fb
+                self.bus.publish(tid, "thinking_delta", {"message_id": msg_id, "delta": think_fb})
+                self.bus.publish(tid, "text_delta", {"message_id": msg_id, "delta": body_fb})
+                _finish("done", {"fallback_reason": f"{type(exc).__name__}"})
+            else:
+                _finish("error", {"error": str(exc)[:200]})
+
+    def _ensure_workspace_default_profile(self, tenant_id: str, target_url: str = "") -> Profile:
+        """Internal ephemeral workspace profile (`ws-default`) — NEVER added to user's account roster!"""
+        clean_name = WS_DEFAULT_PROFILE
+        if self.profile_store.exists(clean_name, tenant_id=tenant_id):
+            return self.profile_store.load(clean_name, tenant_id=tenant_id)
+        prof = Profile(
+            name=clean_name,
+            tenant_id=tenant_id,
+            browser_engine="camoufox",
+            os_fingerprint="macos",
+            window=(1152, 920),
+            start_url=target_url or None,
+        )
+        self.profile_store.save(prof, tenant_id=tenant_id)
+        return prof
+
+    def _navigate_desk_url(
+        self,
+        desk: Any,
+        url: str,
+        *,
+        stage: _StageSession | None = None,
+        title_hint: str = "",
+    ) -> None:
+        if desk is None:
+            return
+        if hasattr(desk, "render_browser_scene"):
+            desk.render_browser_scene(
+                url=url,
+                title=title_hint or (stage.window_title if stage else "") or _human_platform_label(_infer_site_from_text(url)),
+                stage_hint="已切换至目标页面，可直接点击或输入交互。",
+            )
+        else:
+            desk.press("ctrl+l")
+            time.sleep(0.08)
+            if hasattr(desk, "write_clipboard"):
+                desk.write_clipboard(url)
+                time.sleep(0.05)
+                desk.press("ctrl+v")
+            else:
+                try:
+                    desk.type_text(url, allow_typo=False)
+                except TypeError:
+                    desk.type_text(url)
+            time.sleep(0.05)
+            desk.press("Return")
+        if stage is not None:
+            _push_stage_url(stage, url)
+            stage.last_activity = time.time()
+
+    def _ensure_profile(self, tenant_id: str, profile_name: str, site: str, target_url: str = "") -> Profile:
+        clean_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", (profile_name or "").strip())[:48]
+        if not clean_name:
+            slug = re.sub(r"[^a-z0-9]+", "_", (site or "web").lower()).strip("_")[:18] or "web"
+            clean_name = f"acc_{slug}"
+        if self.profile_store.exists(clean_name, tenant_id=tenant_id):
+            prof = self.profile_store.load(clean_name, tenant_id=tenant_id)
+        else:
+            login_url = target_url or PLATFORM_CATALOG.get(site, {}).get("login_url") or ""
+            prof = Profile(
+                name=clean_name,
+                tenant_id=tenant_id,
+                browser_engine="camoufox",
+                os_fingerprint="macos",
+                window=(1280, 900),
+                start_url=login_url or None,
+            )
+            self.profile_store.save(prof, tenant_id=tenant_id)
+            plat_h = _human_platform_label(site)
+            handle_lbl = f"{plat_h} 工作号" if re.search(r"[A-Za-z0-9]$", plat_h) else f"{plat_h}工作号"
+            self.store.upsert_roster_account(
+                tenant_id=tenant_id,
+                profile=clean_name,
+                site=site or "generic",
+                handle=handle_lbl,
+                os_fingerprint=prof.os_fingerprint or "macos",
+                stage="provisioned",
+            )
+        return prof
+
+    def _run_browser_channel(
+        self,
+        run: _ActiveRun,
+        prompt: str,
+        site: str,
+        target_url: str,
+        profile_name: str,
+        profiles: list[str],
+        planner_mode: str,
+    ) -> None:
+        tid = run.thread_id
+        msg_id = int(run.assistant_msg_id or 0)
+        tenant_id = run.tenant_id
+        steps_log: list[dict[str, Any]] = []
+        vscr_info: dict[str, Any] | None = None
+        deliverables: list[dict[str, Any]] = []
+        plat_lbl = _human_platform_label(site)
+
+        def _trunc(s: str, n: int) -> str:
+            t = str(s or "").strip().rstrip(".…")
+            if len(t) <= n:
+                return t
+            cut = t[: max(1, n - 1)]
+            # Prefer clean word boundary for Latin phrases so we avoid "tex…"
+            if " " in cut and cut[-1].isascii() and t[len(cut):len(cut)+1].isascii():
+                sp = cut.rfind(" ")
+                if sp >= max(6, int(len(cut) * 0.62)):
+                    cut = cut[:sp]
+            return cut.rstrip(" ,;:-_.…") + "…"
+
+        explicit_profile = (profile_name or (profiles[0] if profiles else "")).strip()
+        if explicit_profile:
+            prof = self._ensure_profile(tenant_id, explicit_profile, site, target_url)
+        else:
+            prof = self._ensure_workspace_default_profile(tenant_id, target_url)
+        self.bus.publish(tid, "accounts_updated", {"accounts": self._friendly_account_list(tenant_id)})
+        self.store.update_workspace_thread(tid, tenant_id, active_profile="" if _is_internal_ws_profile(prof.name) else prof.name)
+        if _is_internal_ws_profile(prof.name):
+            acct_display = "默认浏览器"
+        else:
+            acct_display = next(
+                (a["label"] for a in self._friendly_account_list(tenant_id) if a["id"] == prof.name),
+                f"{plat_lbl}主号" if prof.name.startswith("acc_") else prof.name,
+            )
+            if acct_display.startswith("acc_"):
+                acct_display = f"{plat_lbl}主号"
+
+        # Check for an existing live warm stage lease for the same profile (0.0s cold boot reuse!)
+        warm_lease = None
+        warm_reused = False
+        need_close_prev = False
+        prev_url = ""
+        prev_container = ""
+        with self._lock:
+            prev_stage = self._stages.get(tenant_id)
+            if prev_stage is not None and prev_stage.standalone_lease is not None:
+                cand_lease = prev_stage.standalone_lease
+                if (
+                    prev_stage.profile_name == prof.name
+                    and getattr(cand_lease, "state", "") == "active"
+                    and getattr(cand_lease, "desk", None) is not None
+                ):
+                    prev_stage.standalone_lease = None
+                    warm_lease = cand_lease
+                    warm_reused = True
+                    prev_url = prev_stage.current_url or prev_stage.login_url or ""
+                    prev_container = str(getattr(cand_lease, "container_name", "") or prev_stage.container_name or "")
+                else:
+                    need_close_prev = True
+        if need_close_prev:
+            self.close_stage(tenant_id)
+
+        eff_init_url = target_url or (prev_url if warm_reused else "") or PLATFORM_CATALOG.get(site, {}).get("login_url") or ""
+
+        # Open right-side Live Computer stage immediately!
+        stage = _StageSession(
+            tenant_id=tenant_id,
+            profile_name=prof.name,
+            site=site or "generic",
+            mode="observing",
+            thread_id=tid,
+            login_url=eff_init_url,
+            current_url=eff_init_url,
+            container_name=prev_container,
+            reused_warm_lease=warm_reused,
+        )
+        with self._lock:
+            self._stages[tenant_id] = stage
+        if eff_init_url:
+            _push_stage_url(stage, eff_init_url)
+        self.bus.publish(tid, "stage_open", self.get_stage_state(tenant_id))
+
+        kf_meta_list: list[dict[str, Any]] = []
+        kf_dir = self.profile_store.root / tenant_id / "_ws_keyframes" / f"thread_{tid}"
+        kf_lock = threading.Lock()
+        # Clear any stale keyframes only if this is the first browser run on this thread
+        try:
+            existing_kfs = self.list_thread_keyframes(tid, tenant_id)
+            if existing_kfs:
+                kf_meta_list.extend(existing_kfs)
+        except Exception:  # noqa: BLE001
+            pass
+
+        def _grab_desk_jpeg(desk_obj: Any) -> bytes:
+            if desk_obj is None:
+                return b""
+            try:
+                return bytes(desk_obj.get_frame(fmt="jpeg", quality=80, max_width=1280) or b"")
+            except Exception:  # noqa: BLE001
+                return b""
+
+        def _save_keyframe(
+            phase: str,
+            step_no: int | None,
+            label: str,
+            *,
+            desk_obj: Any = None,
+            jpg_bytes: bytes = b"",
+            approval_id: str | None = None,
+        ) -> None:
+            raw_j = jpg_bytes
+            if not raw_j:
+                d_cur = desk_obj
+                if d_cur is None and task_id:
+                    ls = self.engine.get_task_lease(task_id)
+                    d_cur = getattr(ls, "desk", None) if ls is not None else None
+                raw_j = _grab_desk_jpeg(d_cur)
+            if not raw_j:
+                return
+            with kf_lock:
+                if len(kf_meta_list) >= 48:
+                    return
+                if phase == "awaiting_approval" and approval_id:
+                    if any(k.get("phase") == "awaiting_approval" and k.get("approval_id") == approval_id for k in kf_meta_list):
+                        return
+                elif (
+                    phase == "awaiting_approval"
+                    and kf_meta_list
+                    and kf_meta_list[-1].get("phase") == "awaiting_approval"
+                    and (
+                        kf_meta_list[-1].get("step") == step_no
+                        or str(kf_meta_list[-1].get("label") or "") == _trunc(str(label or "页面快照"), 36)
+                    )
+                ):
+                    return
+                idx_kf = (int(kf_meta_list[-1]["index"]) + 1) if kf_meta_list else 0
+                try:
+                    kf_dir.mkdir(parents=True, exist_ok=True)
+                    (kf_dir / f"kf_{idx_kf:03d}.jpg").write_bytes(raw_j)
+                except OSError:
+                    return
+                item_kf: dict[str, Any] = {
+                    "index": idx_kf,
+                    "step": step_no,
+                    "phase": phase,
+                    "label": _trunc(str(label or "页面快照"), 36),
+                    "url": stage.current_url or stage.login_url or "",
+                    "ts": round(time.time(), 2),
+                }
+                if approval_id:
+                    item_kf["approval_id"] = approval_id
+                kf_meta_list.append(item_kf)
+                with self._lock:
+                    self._live_keyframes[tid] = list(kf_meta_list)
+                stage.final_frame_jpg = raw_j
+                stage.final_frame_seq = max(stage.final_frame_seq + 1, idx_kf + 1)
+            self.bus.publish(tid, "keyframe", {"message_id": msg_id, "keyframe": item_kf})
+
+        # Strictly reserve offline scripted mode for unit tests (`backend=mock`, no DEEPSEEK_API_KEY, no custom planner_factory)
+        is_mock_backend = str(getattr(self.engine.slot_manager, "backend", "") or "").lower() == "mock"
+        has_custom_planner = getattr(self.engine, "planner_factory", None) is not None
+        is_offline_scripted = is_mock_backend and not has_custom_planner and (
+            planner_mode == "scripted" or (planner_mode == "auto" and not os.environ.get("DEEPSEEK_API_KEY"))
+        )
+
+        # Matrix Canary-first multi-account campaign
+        prior_ws_ctx = self._build_browser_prior_context(tid, tenant_id, exclude_msg_id=msg_id, max_turns=4)
+        if run.run_kind == "matrix" and len(profiles) >= 2:
+            if warm_lease is not None:
+                try:
+                    self.engine.slot_manager.release(warm_lease)
+                except Exception:  # noqa: BLE001
+                    pass
+                warm_lease = None
+                warm_reused = False
+                stage.reused_warm_lease = False
+            target_list = [{"profile": p, "params": {"topic": prompt, **({"start_url": target_url} if target_url else {})}} for p in profiles[:20]]
+            res_c = plan_and_enqueue_campaign(
+                self.store,
+                self.profile_store,
+                self.engine.memory_store,
+                tenant_id=tenant_id,
+                goal_template=prompt,
+                targets=target_list,
+                site=site or "generic",
+                name=prompt[:36],
+                planner=planner_mode if planner_mode in ("auto", "scripted") else ("auto" if os.environ.get("DEEPSEEK_API_KEY") else "scripted"),
+            )
+            task_id = int(res_c["canary_task_id"])
+            camp_id = int(res_c["campaign_id"])
+            self.store.update_workspace_thread(tid, tenant_id, active_campaign_id=camp_id, active_task_id=task_id)
+            run.task_id = task_id
+            stage.task_id = task_id
+            self.bus.publish(tid, "activity", {"message_id": msg_id, "text": f"先遣验证已启动，共 {len(target_list)} 个账号待错峰执行…"})
+        else:
+            eff_planner = "scripted" if is_offline_scripted else (planner_mode if planner_mode in ("auto", "scripted") else "auto")
+            t_params_dict: dict[str, Any] = {}
+            if target_url:
+                t_params_dict["start_url"] = target_url
+            zh_rule = (
+                "重要：任务完成时 result JSON 的所有键名、状态值和说明文字必须使用简洁自然的简体中文，"
+                "避免夹杂原始英文表单字段名或界面术语；"
+                "当发生页面跳转或提交后，请在 result.final_url 中填入最终显示的完整网址；"
+                "若指令仅要求查看或读取当前已可见页面且无需填写提交，看清首屏信息后直接完成返回，无需重复按键或滚动。"
+            )
+            t_params_dict["workspace_context"] = (f"{zh_rule}\n{prior_ws_ctx}".strip() if prior_ws_ctx else zh_rule)
+            t_params = t_params_dict
+            if warm_lease is not None and target_url and target_url != prev_url:
+                try:
+                    self._navigate_desk_url(
+                        getattr(warm_lease, "desk", None),
+                        target_url,
+                        stage=stage,
+                        title_hint=f"{plat_lbl} · {acct_display}",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            task_id = self.store.enqueue(
+                prompt,
+                prof.name,
+                planner=eff_planner,
+                site=site or "generic",
+                tenant_id=tenant_id,
+                task_params=t_params,
+            )
+            if warm_lease is not None and hasattr(self.engine, "attach_warm_lease"):
+                self.engine.attach_warm_lease(task_id, warm_lease)
+            self.store.update_workspace_thread(tid, tenant_id, active_task_id=task_id)
+            run.task_id = task_id
+            stage.task_id = task_id
+            self.store.update_workspace_message(msg_id, tenant_id, content="", meta={
+                "status": "running",
+                "site": site or "generic",
+                "platform_label": plat_lbl,
+                "profile": "" if _is_internal_ws_profile(prof.name) else prof.name,
+                "task_id": task_id,
+                "warm_reused": warm_reused,
+                "steps": [],
+                "keyframes": kf_meta_list[-48:],
+            })
+            act_boot = (
+                f"已复用当前 {plat_lbl} 云端视窗，继续执行…"
+                if warm_reused
+                else f"正在唤醒 {plat_lbl} 云端浏览器…"
+            )
+            self.bus.publish(tid, "activity", {"message_id": msg_id, "task_id": task_id, "text": act_boot})
+
+        def _persist_progress(status_val: str, content_val: str, exec_steps: int | None = None) -> None:
+            eff_steps = _count_executed_steps(steps_log) if exec_steps is None else int(exec_steps)
+            meta = {
+                "status": status_val,
+                "site": site or "generic",
+                "platform_label": plat_lbl,
+                "profile": "" if _is_internal_ws_profile(prof.name) else prof.name,
+                "task_id": task_id,
+                "task_steps_count": eff_steps,
+                "warm_reused": warm_reused,
+                "container_name": stage.container_name,
+                "steps": steps_log[-32:],
+                "keyframes": kf_meta_list[-48:],
+                "deliverables": deliverables,
+                "vscr": vscr_info,
+            }
+            self.store.update_workspace_message(msg_id, tenant_id, content=content_val, meta=meta)
+
+        def _on_lease_ready(lease: Any) -> None:
+            desk = getattr(lease, "desk", None)
+            stage.width = int(getattr(lease, "width", 1366) or 1366)
+            stage.height = int(getattr(lease, "height", 854) or 854)
+            stage.container_name = str(getattr(lease, "container_name", "") or stage.container_name or "")
+            if desk is not None and hasattr(desk, "window_titles"):
+                try:
+                    wt = next((str(t).strip() for t in (desk.window_titles() or []) if str(t).strip()), "")
+                    cw = _clean_window_title(wt, "")
+                    if cw:
+                        stage.window_title = cw
+                except Exception:  # noqa: BLE001
+                    pass
+            if desk is not None and hasattr(desk, "render_browser_scene") and not warm_reused:
+                disp_url = target_url or PLATFORM_CATALOG.get(site, {}).get("login_url") or f"https://{site or 'app.skydive-open.local'}"
+                stage.current_url = disp_url
+                desk.render_browser_scene(
+                    url=disp_url,
+                    title=f"{plat_lbl} · {acct_display}",
+                    stage_hint=f"零 CDP 隐身视窗 · {prompt[:46]}",
+                    lines=[
+                        f"目标任务：{prompt[:58]}",
+                        f"当前账号：{acct_display}（独立环境隔离）",
+                        "安全状态：高风险外发操作将自动挂起并等待你的审批确认。",
+                    ],
+                )
+            _save_keyframe("boot", 0, "打开目标页面", desk_obj=desk)
+            self.bus.publish(tid, "activity", {"message_id": msg_id, "task_id": task_id, "text": f"已打开 {plat_lbl}，正在观察页面…"})
+            self.bus.publish(tid, "stage_state", self.get_stage_state(tenant_id))
+
+        def _on_before_release(lease: Any) -> None:
+            desk = getattr(lease, "desk", None)
+            jpg_fin = _grab_desk_jpeg(desk)
+            if jpg_fin:
+                stage.final_frame_jpg = jpg_fin
+                stage.final_frame_seq += 1
+                _save_keyframe("final", len(steps_log), "当前页面", jpg_bytes=jpg_fin)
+
+        def _format_live_activity(ev: dict[str, Any]) -> str:
+            atype = str(ev.get("action_type") or "").lower()
+            tgt = _trunc(_humanize_target_label(str(ev.get("target") or "").strip()), 26)
+            tprev = _trunc(re.sub(r"^https?://", "", str(ev.get("type_preview") or "").strip()), 24)
+            if atype in ("click", "double_click"):
+                return f"正在点击「{tgt}」" if tgt else "正在点击目标元素…"
+            if atype == "type":
+                return f"正在输入「{tprev}」" if tprev else "正在输入文本…"
+            if atype == "type_secret":
+                return "正在安全填入托管凭据…"
+            if atype == "scroll":
+                return "正在滚动浏览页面…"
+            if atype == "goto":
+                return "正在打开目标网页…"
+            if atype == "press":
+                return f"正在按下 {tgt or '按键'}"
+            if atype == "done":
+                return "正在核验最终页面状态…"
+            if atype == "wait":
+                return "正在等待页面稳定…"
+            return "正在观察并规划下一步…"
+
+        def _humanize_step_summary(ev: dict[str, Any]) -> str:
+            phase = str(ev.get("phase") or "")
+            if phase == "vscr_hit":
+                rs = int(ev.get("reflex_steps") or 0)
+                return f"条件反射复用 {rs} 步本地操作" if rs else "命中本地条件反射"
+            if phase == "steered":
+                return _trunc(str(ev.get("summary") or "已接收实时指令"), 60)
+            if phase == "awaiting_approval":
+                tl = _trunc(_humanize_target_label(str(ev.get("target_label") or "").strip()), 28)
+                return f"等待确认：{tl}" if tl else "等待你的安全确认"
+            if phase == "approval_resolved":
+                st_r = str(ev.get("status") or "")
+                if st_r in ("rejected", "cancelled"):
+                    return "已拒绝敏感操作"
+                if st_r == "edited_approved":
+                    return "已按修改正文继续执行"
+                return "已授权继续执行"
+            atype = str(ev.get("action_type") or "").lower()
+            tgt = _trunc(_humanize_target_label(str(ev.get("target") or "").strip()), 28)
+            tprev = _trunc(re.sub(r"^https?://", "", str(ev.get("type_preview") or "").strip()), 26)
+            if atype in ("click", "double_click"):
+                return f"点击「{tgt}」" if tgt else "点击页面元素"
+            if atype == "type":
+                return f"输入「{tprev}」" if tprev else "输入内容"
+            if atype == "type_secret":
+                return "安全填入托管凭据"
+            if atype == "scroll":
+                return "滚动浏览页面"
+            if atype == "goto":
+                u_v = str(ev.get("url") or "").strip()
+                host_v = (urlparse(u_v).hostname or _trunc(u_v, 28)) if u_v else "目标网页"
+                return f"打开 {host_v}"
+            if atype == "press":
+                return f"按下 {tgt}" if tgt else "按键交互"
+            if atype == "done":
+                return "核验完成终态"
+            raw_sum = str(ev.get("summary") or "").strip()
+            if "-> changed=" in raw_sum:
+                ok = "changed=True" in raw_sum
+                return "执行页面交互并确认变化" if ok else "校准元素位置"
+            return _trunc(_sanitize_prose(raw_sum), 48) or "执行网页操作"
+
+        def _on_step_event(ev: dict[str, Any]) -> None:
+            nonlocal vscr_info
+            phase = str(ev.get("phase") or "")
+            if ev.get("url"):
+                u_ev = str(ev["url"]).strip()
+                if u_ev.startswith(("http://", "https://")):
+                    stage.current_url = u_ev
+                    self.bus.publish(tid, "stage_state", self.get_stage_state(tenant_id))
+            if phase == "step_start":
+                self.bus.publish(tid, "activity", {"message_id": msg_id, "text": _format_live_activity(ev)})
+                return
+            # `awaiting_approval` steps & keyframes are emitted exclusively inside `_approval_gate`
+            # after dedup confirming a real DB approval row was created (guarantees 1:1:1:1!).
+            if phase == "awaiting_approval":
+                return
+            if phase == "vscr_hit":
+                vscr_info = {
+                    "hit": True,
+                    "reflex_steps": int(ev.get("reflex_steps") or 0),
+                    "saved_pct": 84 if int(ev.get("reflex_steps") or 0) >= 3 else 62,
+                    "public_pool": bool(ev.get("public_reflex_hit")),
+                }
+                self.bus.publish(tid, "vscr_badge", {"message_id": msg_id, "vscr": vscr_info})
+            lbl_sum = _humanize_step_summary(ev)
+            step_item = {
+                "phase": phase,
+                "step": ev.get("step"),
+                "summary": lbl_sum,
+                "changed": ev.get("changed"),
+                "latency_ms": ev.get("latency_ms"),
+            }
+            steps_log.append(step_item)
+            self.bus.publish(tid, "browser_step", {"message_id": msg_id, "event": step_item})
+            self.bus.publish(tid, "activity", {"message_id": msg_id, "text": lbl_sum})
+            if phase in ("step_done", "approval_resolved"):
+                _save_keyframe(phase, ev.get("step"), lbl_sum)
+            if ev.get("clipboard") and str(ev["clipboard"]).startswith(("http://", "https://")):
+                stage.current_url = str(ev["clipboard"])
+                deliverables.append({"kind": "url", "label": "已核验链接", "value": str(ev["clipboard"])})
+                self.bus.publish(tid, "deliverable", {"message_id": msg_id, "item": deliverables[-1]})
+
+        def _drain_steering() -> list[str]:
+            with run.steer_lock:
+                items = list(run.steer_queue)
+                run.steer_queue.clear()
+                return items
+
+        def _wait_while_takeover() -> bool:
+            while (not run.takeover_event.is_set()) or run.demo_approval_hold:
+                if run.stop_event.is_set():
+                    return False
+                run.takeover_event.wait(0.2)
+            return not run.stop_event.is_set()
+
+        def _approval_gate(req: dict[str, Any]) -> dict[str, Any]:
+            raw_target = str(req.get("target_label") or "").strip()
+            act_kind = str(req.get("action_kind") or "outbound_submit")
+            # Guard against false-positive `outbound_submit` from substring `"mail"` in `"E-mail address text input field"`
+            # (which would also attach stale previous-step typed text like a phone number as `proposed_text`!).
+            if act_kind == "outbound_submit" and _is_plain_input_focus_label(raw_target):
+                return {"status": "approved", "final_text": str(req.get("proposed_text") or ""), "skip_dedup": True}
+            human_target = _humanize_target_label(raw_target) or "外发操作"
+            req_site = str(req.get("site") or site or "generic")
+            # Deduplicate identical submit-button retries inside the SAME task_id after already approved!
+            dedup_key = (req_site.lower(), act_kind, human_target)
+            with self._lock:
+                prev_ok = run.approved_targets.get(dedup_key)
+            if prev_ok is not None and prev_ok.get("status") in ("approved", "edited_approved"):
+                return dict(prev_ok)
+            raw_sum = _sanitize_prose(str(req.get("summary") or ""))
+            site_disp = _human_platform_label(req_site)
+            # Unconditionally rebuild standard approval summary template so nested quotes like `「「提交订单」提交按钮」` can never appear
+            if (
+                not raw_sum
+                or "执行「" in raw_sum
+                or raw_sum == raw_target
+                or human_target in raw_sum
+                or re.search(r"[A-Za-z]{3,}", raw_sum)
+            ):
+                raw_sum = (
+                    f"即将在 {site_disp} 填入「{human_target}」，确认内容无误后继续。"
+                    if act_kind == "outbound_draft"
+                    else f"即将在 {site_disp} 执行「{human_target}」，确认内容无误后继续。"
+                )
+            eff_proposed = _filter_sentinel_proposed_text(
+                act_kind,
+                human_target,
+                str(req.get("proposed_text") or ""),
+            )
+            apr = self.store.create_workspace_approval(
+                thread_id=tid,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                profile=str(req.get("profile") or acct_display),
+                site=req_site,
+                action_kind=act_kind,
+                summary=raw_sum,
+                target_label=human_target,
+                proposed_text=eff_proposed,
+                meta={"step": req.get("step")},
+            )
+            aid = apr["approval_id"]
+            ev = threading.Event()
+            with self._lock:
+                run.pending_approval_id = aid
+                run.approval_events[aid] = ev
+            self.store.update_workspace_thread(tid, tenant_id, status="awaiting_approval")
+            step_item_apr = {
+                "phase": "awaiting_approval",
+                "step": req.get("step"),
+                "summary": f"等待确认：{human_target}",
+                "changed": None,
+                "latency_ms": None,
+            }
+            steps_log.append(step_item_apr)
+            self.bus.publish(tid, "browser_step", {"message_id": msg_id, "event": step_item_apr})
+            # Let the browser finish painting the last typed text before taking the Sentinel preview frame
+            time.sleep(0.18)
+            _save_keyframe("awaiting_approval", req.get("step"), f"等待确认：{human_target}", approval_id=aid)
+            self.bus.publish(tid, "stage_state", self.get_stage_state(tenant_id))
+            apr_view = {k: v for k, v in apr.items() if k != "tenant_id"}
+            apr_view["platform_label"] = _human_platform_label(str(apr.get("site") or ""))
+            self.bus.publish(tid, "approval_required", {"message_id": msg_id, "approval": apr_view})
+            self.bus.publish(tid, "status", {"status": "awaiting_approval"})
+
+            while not ev.wait(0.3):
+                if run.stop_event.is_set():
+                    upd_c = self.store.resolve_workspace_approval(aid, tenant_id, decision="cancelled")
+                    if upd_c:
+                        c_view = {k: v for k, v in upd_c.items() if k != "tenant_id"}
+                        c_view["platform_label"] = _human_platform_label(str(c_view.get("site") or ""))
+                        self.bus.publish(tid, "approval_updated", {"approval": c_view})
+                    return {"status": "cancelled"}
+
+            with self._lock:
+                res_obj = run.approval_results.pop(aid, {"status": "rejected"})
+                run.approval_events.pop(aid, None)
+                if run.pending_approval_id == aid:
+                    run.pending_approval_id = None
+                if res_obj.get("status") in ("approved", "edited_approved"):
+                    run.approved_targets[dedup_key] = dict(res_obj)
+            if res_obj.get("status") == "edited_approved":
+                final_txt = str(res_obj.get("final_text") or "").strip()
+                if final_txt and not any(d.get("kind") == "draft" and d.get("value") == final_txt for d in deliverables):
+                    draft_item = {"kind": "draft", "label": "已按修改正文执行", "value": final_txt}
+                    deliverables.append(draft_item)
+                    self.bus.publish(tid, "deliverable", {"message_id": msg_id, "item": draft_item})
+            self.store.update_workspace_thread(tid, tenant_id, status="running")
+            self.bus.publish(tid, "status", {"status": "running"})
+            return res_obj
+
+        done_ev = threading.Event()
+        retain_done_ev = threading.Event()
+        final_holder: dict[str, Any] = {}
+
+        def _on_task_finished(final_st: str, rep_obj: dict[str, Any], res_payload: Any) -> None:
+            final_holder["status"] = final_st
+            final_holder["report"] = rep_obj
+            final_holder["result"] = res_payload
+            done_ev.set()
+
+        def _retain_lease_on_finish(lease: Any) -> bool:
+            try:
+                if self.engine._stop.is_set():
+                    return False
+                if getattr(lease, "state", "") != "active" or getattr(lease, "desk", None) is None:
+                    return False
+                if self.store.get_workspace_thread(tid, tenant_id=tenant_id) is None:
+                    return False
+                desk = getattr(lease, "desk", None)
+                with self._lock:
+                    st_cur = self._stages.get(tenant_id)
+                    if st_cur is None or st_cur.thread_id != tid:
+                        return False
+                    st_cur.standalone_lease = lease
+                    st_cur.container_name = str(getattr(lease, "container_name", "") or st_cur.container_name or "")
+                    st_cur.reused_warm_lease = warm_reused
+                    st_cur.width = int(getattr(lease, "width", st_cur.width or 1366) or 1366)
+                    st_cur.height = int(getattr(lease, "height", st_cur.height or 854) or 854)
+                    st_cur.last_activity = time.time()
+                    if st_cur.mode != "onboarding":
+                        st_cur.mode = "interactive"
+                    st_cur.rescue_token = None
+                    st_cur.rescue_nonce = None
+                    if desk is not None and hasattr(desk, "window_titles"):
+                        try:
+                            wt = next((str(t).strip() for t in (desk.window_titles() or []) if str(t).strip()), "")
+                            cw = _clean_window_title(wt, "")
+                            if cw:
+                                st_cur.window_title = cw
+                        except Exception:  # noqa: BLE001
+                            pass
+                return True
+            finally:
+                retain_done_ev.set()
+
+        # Only run scripted offline demo approval when `backend=mock`, no DEEPSEEK_API_KEY, and no custom planner_factory
+        _prompt_no_urls = re.sub(r"https?://\S+", "", prompt, flags=re.IGNORECASE)
+        _demo_outbound = bool(
+            is_offline_scripted
+            and getattr(self.engine, "planner_factory", None) is None
+            and _OUTBOUND_GOAL_RE.search(_prompt_no_urls)
+        )
+        if _demo_outbound:
+            run.demo_approval_hold = True
+
+        self.engine.register_task_hooks(task_id, {
+            "stop_event": run.stop_event,
+            "on_lease_ready": _on_lease_ready,
+            "on_step_event": _on_step_event,
+            "drain_steering": _drain_steering,
+            "approval_gate": _approval_gate,
+            "wait_while_takeover": _wait_while_takeover,
+            "on_before_release": _on_before_release,
+            "retain_lease_on_finish": _retain_lease_on_finish,
+            "on_task_finished": _on_task_finished,
+        })
+
+        if _demo_outbound:
+            quoted = re.findall(r"[「“\"']([^」”\"']{4,})[」”\"']", prompt)
+            draft_copy = quoted[0] if quoted else f"分享一个实用观察：围绕「{prompt[:48]}」，我们用零 CDP 纯视觉 + 错峰策略稳步跑通，省心很多。"
+            _on_step_event({"phase": "vscr_hit", "reflex_steps": 6, "public_reflex_hit": False, "summary": "VSCR 条件反射命中：本地零 Token 完成打开与定位 6 步"})
+
+            def _wait_and_trigger_demo_approval() -> None:
+                # Wait briefly until the browser lease is live so `stage/frame` is immediately ready!
+                deadline_l = time.time() + 4.0
+                while time.time() < deadline_l and not run.stop_event.is_set():
+                    if self.engine.get_task_lease(task_id) is not None:
+                        break
+                    time.sleep(0.05)
+                if run.stop_event.is_set():
+                    run.demo_approval_hold = False
+                    run.takeover_event.set()
+                    return
+                try:
+                    apr_res = _approval_gate({
+                        "action_kind": "outbound_submit",
+                        "site": site or "xiaohongshu.com",
+                        "profile": acct_display,
+                        "target_label": f"{plat_lbl} 发布 / 回复按钮",
+                        "summary": f"即将在 {plat_lbl} 以账号「{acct_display}」执行外发操作，确认正文后继续。",
+                        "proposed_text": draft_copy,
+                        "step": len(steps_log),
+                    })
+                except RuntimeError:
+                    run.demo_approval_hold = False
+                    run.stop_event.set()
+                    run.takeover_event.set()
+                    return
+                st_dec = str(apr_res.get("status") or "rejected")
+                if st_dec in ("approved", "edited_approved"):
+                    final_body = str(apr_res.get("final_text") or draft_copy)
+                    lease_now = self.engine.get_task_lease(task_id)
+                    if lease_now is not None and getattr(lease_now, "desk", None) is not None:
+                        lease_now.desk.type_text(final_body)
+                    deliverables.append({"kind": "draft", "label": "已按确认正文执行", "value": final_body})
+                    self.bus.publish(tid, "deliverable", {"message_id": msg_id, "item": deliverables[-1]})
+                    run.demo_approval_hold = False
+                    run.takeover_event.set()
+                else:
+                    run.demo_approval_hold = False
+                    run.stop_event.set()
+                    run.takeover_event.set()
+
+            threading.Thread(target=_wait_and_trigger_demo_approval, name=f"ws-apr-{task_id}", daemon=True).start()
+
+        # Wait for task to finish OR rescue / stop
+        while not done_ev.wait(0.25):
+            try:
+                cur_t = self.store.get(task_id, tenant_id=tenant_id)
+            except RuntimeError:
+                break
+            if cur_t and cur_t.get("status") == "waiting_rescue":
+                r_url = self.engine.rescue.rescue_url_for_task(task_id)
+                if r_url:
+                    raw_tok = r_url.rsplit("/rescue/", 1)[-1]
+                    with self._lock:
+                        st_cur = self._stages.get(tenant_id)
+                        if st_cur and st_cur.rescue_token != raw_tok:
+                            st_cur.mode = "rescue"
+                            st_cur.rescue_token = raw_tok
+                    self.bus.publish(tid, "stage_state", self.get_stage_state(tenant_id))
+                    self.bus.publish(tid, "browser_step", {
+                        "message_id": msg_id,
+                        "event": {"phase": "rescue", "step": len(steps_log), "summary": "检测到验证码或二次登录，请在右侧视窗直接接管完成。"},
+                    })
+            if run.stop_event.is_set() and done_ev.is_set():
+                break
+            if cur_t and cur_t.get("status") in ("done", "failed", "blocked", "cancelled", "denied"):
+                final_holder.setdefault("status", cur_t["status"])
+                break
+
+        f_st = str(final_holder.get("status") or ("stopped" if run.stop_event.is_set() else "done"))
+        rep_obj = final_holder.get("report") or {}
+        if rep_obj.get("playbook_hit") and vscr_info is None:
+            rs = int(rep_obj.get("reflex_steps") or 0)
+            vscr_info = {"hit": True, "reflex_steps": rs, "saved_pct": min(90, max(20, rs * 10)), "public_pool": False}
+        elif vscr_info is None:
+            vscr_info = {"hit": False, "reflex_steps": 0, "saved_pct": 0, "public_pool": False}
+
+        def _humanize_failure_reason(raw_r: str) -> str:
+            r = str(raw_r or "").strip()
+            low_r = r.lower()
+            if "max_steps" in low_r:
+                return "已达到单次最大操作步数"
+            if "timeout" in low_r or "timed out" in low_r:
+                return "等待页面响应超时"
+            if "server not found" in low_r or "dns" in low_r or "network" in low_r:
+                return "网络连接受阻，未能打开目标页面"
+            if "captcha" in low_r or "2fa" in low_r:
+                return "需要人工完成安全验证"
+            if "unverified" in low_r or "hallucinated" in low_r:
+                return "未能核验返回链接，已拦截防误报"
+            if r.startswith("terminal_status:"):
+                r = r.split(":", 1)[1].strip()
+            low_term = r.lower()
+            term_map = {
+                "blocked": "操作被策略拦截或中断",
+                "failed": "执行过程中出现异常",
+                "denied": "请求被拒绝",
+                "error": "执行遇到异常",
+                "cancelled": "已按指令停止",
+                "stopped": "已按指令停止",
+            }
+            if low_term in term_map:
+                return term_map[low_term]
+            return r[:60]
+
+        _url_row_labels = {"最终网址", "返回地址", "提交地址", "页面地址", "链接"}
+
+        def _strip_dup_url_rows(rows: list[dict[str, str]], target_u: str) -> list[dict[str, str]]:
+            norm_u = (target_u or "").strip().rstrip("/")
+            if not norm_u:
+                return rows
+            return [
+                r for r in rows
+                if r.get("label") not in _url_row_labels
+                and str(r.get("value") or "").strip().rstrip("/") != norm_u
+            ]
+
+        final_url_hint = ""
+        if f_st == "done":
+            raw_res = final_holder.get("result")
+            if isinstance(raw_res, dict) and raw_res:
+                cand_u = _extract_best_result_url(raw_res)
+                if cand_u.startswith(("http://", "https://")):
+                    final_url_hint = cand_u
+                kv_rows: list[dict[str, str]] = []
+                for k, v in raw_res.items():
+                    if v in (None, "", [], {}):
+                        continue
+                    lk = str(k).lower()
+                    if lk in ("ok", "final_url", "url", "submitted_url", "submit_url"):
+                        continue
+                    if isinstance(v, dict):
+                        for sk, sv in list(v.items())[:8]:
+                            hv = _humanize_value(sv, str(sk))
+                            if hv and not _is_mostly_english_sentence(hv):
+                                slbl = _humanize_kv_label(str(sk))
+                                if slbl == "表单标题" and (len(hv) > 24 or any(w in hv for w in ("字段", "未填写", "未触发", "均未"))):
+                                    slbl = "核查说明"
+                                kv_rows.append({"label": slbl, "value": hv})
+                    elif isinstance(v, list):
+                        hv = _humanize_value(v, str(k))
+                        if hv and not _is_mostly_english_sentence(hv):
+                            kv_rows.append({"label": _humanize_kv_label(str(k)), "value": hv})
+                    else:
+                        hv = _humanize_value(v, str(k))
+                        if hv and not _is_mostly_english_sentence(hv):
+                            rlbl = _humanize_kv_label(str(k))
+                            if rlbl == "表单标题" and (len(hv) > 24 or any(w in hv for w in ("字段", "未填写", "未触发", "均未"))):
+                                rlbl = "核查说明"
+                            kv_rows.append({"label": rlbl, "value": hv})
+                if not final_url_hint:
+                    for row_it in kv_rows:
+                        if row_it.get("label") in _url_row_labels:
+                            rv = str(row_it.get("value") or "").strip()
+                            if _URL_VALUE_RE.match(rv):
+                                final_url_hint = rv
+                                break
+                if final_url_hint and not any(d.get("kind") == "url" and d.get("value") == final_url_hint for d in deliverables):
+                    url_item = {"kind": "url", "label": "已核验地址", "value": final_url_hint}
+                    deliverables.append(url_item)
+                    self.bus.publish(tid, "deliverable", {"message_id": msg_id, "item": url_item})
+                # Exclude duplicate URL rows from `执行结果摘要` once emitted as dedicated `已核验地址` URL card
+                if final_url_hint and kv_rows:
+                    kv_rows = _strip_dup_url_rows(kv_rows, final_url_hint)
+                if kv_rows:
+                    deliverables.append({
+                        "kind": "kv_card",
+                        "title": "执行结果摘要",
+                        "rows": kv_rows[:12],
+                    })
+                sum_val = raw_res.get("summary")
+                if isinstance(sum_val, str) and sum_val.strip() and not _is_mostly_english_sentence(sum_val):
+                    clean_sum = _sanitize_prose(sum_val)
+                    final_text = f"已完成：{clean_sum}" if clean_sum else "已完成。"
+                elif kv_rows:
+                    final_text = "已完成。"
+                else:
+                    n_steps = _count_executed_steps(steps_log, rep_obj)
+                    final_text = f"已完成这 {n_steps} 步操作。"
+            elif isinstance(raw_res, str) and raw_res.strip():
+                m_u = re.search(r"https?://[^\s)\"'`]+", raw_res)
+                if m_u:
+                    final_url_hint = m_u.group(0).rstrip(".,;:")
+                    if not any(d.get("kind") == "url" and d.get("value") == final_url_hint for d in deliverables):
+                        deliverables.append({"kind": "url", "label": "已核验地址", "value": final_url_hint})
+                clean_str = _sanitize_prose(raw_res)
+                final_text = "已完成。" if _is_mostly_english_sentence(clean_str) else (clean_str or "已完成。")
+            else:
+                n_steps = _count_executed_steps(steps_log, rep_obj)
+                final_text = f"已完成这 {n_steps} 步操作。"
+            if not final_url_hint:
+                for d_it in reversed(deliverables):
+                    dv = str(d_it.get("value") or "").strip()
+                    if d_it.get("kind") == "url" and dv.startswith(("http://", "https://")):
+                        final_url_hint = dv
+                        break
+            ws_status = "done"
+        elif f_st in ("cancelled", "stopped"):
+            final_text = "已按你的指令停止执行，当前画面已保留在右侧视窗。"
+            ws_status = "stopped"
+        else:
+            reason = str(rep_obj.get("failure_reason") or "").strip()
+            if "sentinel_" in reason:
+                final_text = "已按你的决定取消该操作，未向外部站点提交任何内容。"
+                ws_status = "blocked"
+            else:
+                hr = _humanize_failure_reason(reason)
+                tail = f"（{hr}）" if hr else ""
+                final_text = f"本次操作未能顺利完成{tail}。当前画面已保留在右侧视窗，你可以直接在视窗内接管处理，或补充说明让我重试。"
+                ws_status = "blocked" if f_st == "blocked" else "error"
+
+        # Wait briefly for `_retain_lease_on_finish` to re-attach the warm lease so callers see `interactive` immediately!
+        retain_done_ev.wait(timeout=1.5)
+
+        # Fallback: if `done.result` omitted the post-submit URL, scan final live frame via fast OCR for `"url": "https://..."` JSON echo
+        if f_st == "done" and not final_url_hint:
+            try:
+                from io import BytesIO
+                from PIL import Image
+                from .candidates import ocr_text_for_verification
+
+                with self._lock:
+                    st_chk = self._stages.get(tenant_id)
+                desk_chk, _, _ = self._active_desk_for_stage(st_chk)
+                pil_fin = None
+                if desk_chk is not None and hasattr(desk_chk, "get_pil_image"):
+                    pil_fin = desk_chk.get_pil_image()
+                elif st_chk is not None and st_chk.final_frame_jpg:
+                    pil_fin = Image.open(BytesIO(st_chk.final_frame_jpg)).convert("RGB")
+                if pil_fin is not None:
+                    ocr_txt = ocr_text_for_verification(pil_fin) or ""
+                    ocr_u = _extract_url_from_ocr_text(ocr_txt, site_hint=site)
+                    if ocr_u:
+                        final_url_hint = ocr_u
+                        if not any(d.get("kind") == "url" and d.get("value") == ocr_u for d in deliverables):
+                            url_item = {"kind": "url", "label": "已核验地址", "value": ocr_u}
+                            deliverables.append(url_item)
+                            self.bus.publish(tid, "deliverable", {"message_id": msg_id, "item": url_item})
+                        # Also strip any matching URL row from an already-appended `kv_card`
+                        for d_kv in deliverables:
+                            if d_kv.get("kind") == "kv_card" and isinstance(d_kv.get("rows"), list):
+                                d_kv["rows"] = _strip_dup_url_rows(d_kv["rows"], ocr_u)
+                        deliverables[:] = [
+                            d_kv for d_kv in deliverables
+                            if not (d_kv.get("kind") == "kv_card" and not d_kv.get("rows"))
+                        ]
+            except Exception:  # noqa: BLE001
+                pass
+
+        if final_url_hint:
+            with kf_lock:
+                if kf_meta_list and kf_meta_list[-1].get("phase") == "final":
+                    kf_meta_list[-1]["url"] = final_url_hint
+                    with self._lock:
+                        self._live_keyframes[tid] = list(kf_meta_list)
+        exec_steps_total = _count_executed_steps(steps_log, rep_obj)
+        _persist_progress(ws_status, final_text, exec_steps=exec_steps_total)
+        self.store.update_workspace_thread(tid, tenant_id, status=ws_status)
+        th_done = self.store.get_workspace_thread(tid, tenant_id=tenant_id) or {}
+        with self._lock:
+            st_end = self._stages.get(tenant_id)
+            if st_end and st_end.thread_id == tid and st_end.mode != "onboarding":
+                if final_url_hint:
+                    _push_stage_url(st_end, final_url_hint)
+                st_end.outcome = ws_status
+                st_end.rescue_token = None
+                st_end.rescue_nonce = None
+                if st_end.standalone_lease is not None:
+                    st_end.mode = "interactive"
+                else:
+                    st_end.mode = "completed"
+                st_end.last_activity = time.time()
+            if self._runs.get(tid) is run:
+                self._runs.pop(tid, None)
+        self.bus.publish(tid, "stage_state", self.get_stage_state(tenant_id))
+        self.bus.publish(tid, "accounts_updated", {"accounts": self._friendly_account_list(tenant_id)})
+        self.bus.publish(tid, "done", {
+            "message_id": msg_id,
+            "status": ws_status,
+            "thread_title": str(th_done.get("title") or ""),
+            "content": final_text,
+            "meta": {
+                "status": ws_status,
+                "site": site or "generic",
+                "platform_label": plat_lbl,
+                "profile": "" if _is_internal_ws_profile(prof.name) else prof.name,
+                "task_id": task_id,
+                "task_steps_count": exec_steps_total,
+                "warm_reused": warm_reused,
+                "container_name": stage.container_name,
+                "steps": steps_log[-32:],
+                "keyframes": kf_meta_list[-48:],
+                "deliverables": deliverables,
+                "vscr": vscr_info,
+            },
+        })
+
+    def steer_thread(self, thread_id: int, tenant_id: str, instruction: str) -> dict[str, Any]:
+        msg = (instruction or "").strip()
+        if not msg:
+            raise ValueError("请输入纠偏指令")
+        with self._lock:
+            run = self._runs.get(int(thread_id))
+        if run is None or run.tenant_id != tenant_id:
+            return {"ok": False, "queued": False, "reason": "no_active_run"}
+        with run.steer_lock:
+            run.steer_queue.append(msg[:240])
+        self.store.add_workspace_message(thread_id, tenant_id, role="user", channel=run.run_kind, content=msg, meta={"steer": True})
+        self.bus.publish(thread_id, "steered_queued", {"text": msg[:240]})
+        return {"ok": True, "queued": True}
+
+    def stop_thread(self, thread_id: int, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self._runs.get(int(thread_id))
+        if run is None or run.tenant_id != tenant_id:
+            return {"ok": True, "stopped": False}
+        run.stop_event.set()
+        run.takeover_event.set()
+        with self._lock:
+            for aid, ev in list(run.approval_events.items()):
+                run.approval_results[aid] = {"status": "cancelled"}
+                ev.set()
+        if run.task_id is not None:
+            self.store.set_task_status(run.task_id, "cancelled")
+        return {"ok": True, "stopped": True}
+
+    # -- Sentinel inline approval state machine -----------------------------
+    def resolve_approval(
+        self,
+        approval_id: str,
+        tenant_id: str,
+        *,
+        action: str,
+        edited_text: str | None = None,
+    ) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        if act in ("approve", "approved"):
+            decision = "approved"
+        elif act in ("edit_approve", "edited_approved", "edit"):
+            decision = "edited_approved"
+        else:
+            decision = "rejected"
+
+        cur = self.store.get_workspace_approval(approval_id, tenant_id=tenant_id)
+        if cur is None:
+            raise PermissionError("审批单不存在")
+        if str(cur.get("status") or "") != "pending":
+            clean_existing = {k: v for k, v in cur.items() if k != "tenant_id"}
+            clean_existing["platform_label"] = _human_platform_label(str(clean_existing.get("site") or ""))
+            return {"ok": True, "approval": clean_existing, "already_resolved": True}
+        eff_text = str(edited_text) if (decision == "edited_approved" and edited_text is not None) else str(cur.get("proposed_text") or "")
+        updated = self.store.resolve_workspace_approval(
+            approval_id,
+            tenant_id,
+            decision=decision,
+            final_text=eff_text,
+        )
+        if updated is None:
+            raise PermissionError("审批单更新失败")
+
+        tid = int(updated["thread_id"])
+        run_alive = False
+        with self._lock:
+            run = self._runs.get(tid)
+            if run is not None and approval_id in run.approval_events:
+                run_alive = True
+                run.approval_results[approval_id] = {"status": decision, "final_text": eff_text}
+                run.approval_events[approval_id].set()
+
+        clean = {k: v for k, v in updated.items() if k != "tenant_id"}
+        clean["platform_label"] = _human_platform_label(str(clean.get("site") or ""))
+        self.bus.publish(tid, "approval_updated", {"approval": clean})
+        if not run_alive:
+            try:
+                cur_thr = self.store.get_workspace_thread(tid, tenant_id=tenant_id)
+                if cur_thr and str(cur_thr.get("status") or "") == "awaiting_approval":
+                    self.store.update_workspace_thread(tid, tenant_id, status="stopped")
+                    self.bus.publish(tid, "status", {"status": "stopped"})
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True, "approval": clean, "orphaned": not run_alive}
+
+    # -- Right-side Live Cloud Browser & Takeover ---------------------------
+    def _active_desk_for_stage(self, stage: _StageSession | None) -> tuple[Any, int, int]:
+        if stage is None:
+            return None, 1366, 768
+        if stage.standalone_lease is not None:
+            d = getattr(stage.standalone_lease, "desk", None)
+            if d is not None:
+                return d, int(getattr(stage.standalone_lease, "width", 1366)), int(getattr(stage.standalone_lease, "height", 768))
+        if stage.task_id is not None:
+            lease = self.engine.get_task_lease(stage.task_id)
+            if lease is not None and getattr(lease, "desk", None) is not None:
+                return lease.desk, int(getattr(lease, "width", 1366)), int(getattr(lease, "height", 768))
+        return None, 1366, 768
+
+    # -- Timeline Keyframes (Live Computer Scrubber) ------------------------
+    def list_thread_keyframes(self, thread_id: int, tenant_id: str) -> list[dict[str, Any]]:
+        if self.store.get_workspace_thread(int(thread_id), tenant_id=tenant_id) is None:
+            return []
+        msgs = self.store.list_workspace_messages(int(thread_id), tenant_id=tenant_id)
+        by_idx: dict[int, dict[str, Any]] = {}
+        for m in msgs:
+            kfs = (m.get("meta") or {}).get("keyframes")
+            if isinstance(kfs, list):
+                for item in kfs:
+                    if isinstance(item, dict) and "index" in item:
+                        by_idx[int(item["index"])] = item
+        with self._lock:
+            live_list = list(self._live_keyframes.get(int(thread_id)) or [])
+        for item in live_list:
+            if isinstance(item, dict) and "index" in item:
+                by_idx[int(item["index"])] = item
+        out = [by_idx[k] for k in sorted(by_idx.keys())]
+        return out[-48:]
+
+    def get_thread_keyframe_jpeg(self, thread_id: int, tenant_id: str, kf_index: int) -> bytes:
+        if self.store.get_workspace_thread(int(thread_id), tenant_id=tenant_id) is None:
+            return b""
+        if kf_index < 0 or kf_index > 999:
+            return b""
+        p = self.profile_store.root / tenant_id / "_ws_keyframes" / f"thread_{int(thread_id)}" / f"kf_{int(kf_index):03d}.jpg"
+        try:
+            if p.is_file():
+                return p.read_bytes()
+        except OSError:
+            return b""
+        return b""
+
+    def get_stage_state(self, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            st = self._stages.get(tenant_id)
+        if st is None:
+            return {
+                "open": False,
+                "mode": "idle",
+                "profile": "",
+                "site": "",
+                "platform_label": "",
+                "current_url": "",
+                "domain": "",
+                "width": 1366,
+                "height": 768,
+                "has_live_frame": False,
+                "is_completed": False,
+                "blocked_keys_count": 0,
+            }
+        desk, w, h = self._active_desk_for_stage(st)
+        has_frame = (desk is not None) or bool(st.final_frame_jpg) or bool(st.rescue_token and st.rescue_nonce)
+        eff_url = st.current_url or st.login_url or ""
+        dom = (urlparse(eff_url).hostname or "") if eff_url else ""
+        if not dom and st.site and st.site != "generic":
+            dom = st.site
+        return {
+            "open": st.mode != "idle" or has_frame,
+            "mode": st.mode,
+            "thread_id": st.thread_id,
+            "task_id": st.task_id,
+            "profile": "" if _is_internal_ws_profile(st.profile_name) else st.profile_name,
+            "site": st.site,
+            "platform_label": _human_platform_label(st.site),
+            "login_url": st.login_url,
+            "current_url": eff_url,
+            "domain": dom or _human_platform_label(st.site),
+            "window_title": _clean_window_title(st.window_title, dom or _human_platform_label(st.site)),
+            "width": w if desk is not None else (st.width or 1152),
+            "height": h if desk is not None else (st.height or 920),
+            "chrome_top_px": int(st.chrome_top_px or 0),
+            "has_live_frame": has_frame,
+            "is_completed": (st.mode == "completed") or (st.mode == "interactive" and st.outcome == "done"),
+            "warm_reused": bool(st.reused_warm_lease),
+            "reused_warm_lease": bool(st.reused_warm_lease),
+            "container_name": str(st.container_name or ""),
+            "outcome": st.outcome,
+            "blocked_keys_count": st.blocked_keys_count,
+        }
+
+    def open_stage(self, tenant_id: str, *, profile_name: str = "", site: str = "", url: str = "") -> dict[str, Any]:
+        self.close_stage(tenant_id)
+        eff_site = site or _infer_site_from_text(url)
+        if profile_name.strip():
+            prof = self._ensure_profile(tenant_id, profile_name, eff_site, url)
+        else:
+            prof = self._ensure_workspace_default_profile(tenant_id, url)
+        eff_url = url or prof.start_url or PLATFORM_CATALOG.get(eff_site, {}).get("login_url") or "https://example.com"
+        lease = self.engine.slot_manager.acquire(prof, url=eff_url, timeout=15.0)
+        if getattr(lease, "desk", None) is not None and hasattr(lease.desk, "render_browser_scene"):
+            lease.desk.render_browser_scene(
+                url=eff_url,
+                title=f"{_human_platform_label(eff_site)} · {'默认浏览器' if _is_internal_ws_profile(prof.name) else prof.name}",
+                stage_hint="实时云浏览器已就绪，点击画面即可直接操控（零 CDP 物理输入）。",
+            )
+        st = _StageSession(
+            tenant_id=tenant_id,
+            profile_name=prof.name,
+            site=eff_site or "generic",
+            mode="interactive",
+            standalone_lease=lease,
+            login_url=eff_url,
+            current_url=eff_url,
+            container_name=str(getattr(lease, "container_name", "") or ""),
+            width=int(getattr(lease, "width", 1366) or 1366),
+            height=int(getattr(lease, "height", 854) or 854),
+        )
+        with self._lock:
+            self._stages[tenant_id] = st
+        if eff_url:
+            _push_stage_url(st, eff_url)
+        return {"ok": True, "stage": self.get_stage_state(tenant_id)}
+
+    def connect_account(
+        self,
+        tenant_id: str,
+        *,
+        site: str,
+        label: str = "",
+        os_fingerprint: str = "macos",
+        proxy: str = "",
+        username: str = "",
+        password: str = "",
+        totp_secret: str = "",
+    ) -> dict[str, Any]:
+        norm_site = (site or "xiaohongshu.com").strip().lower()
+        cat = PLATFORM_CATALOG.get(norm_site, PLATFORM_CATALOG["generic"])
+        slug = re.sub(r"[^a-z0-9]+", "_", norm_site.split(".")[0]).strip("_")[:14] or "acct"
+        prof_name = f"{slug}_{secrets.token_hex(2)}"
+        clean_label = (label or f"{cat['label']}主号").strip()[:32]
+        cred_ref = None
+        if username.strip() or password.strip() or totp_secret.strip():
+            cred_ref = f"cred_{prof_name}"
+            self.engine.credential_vault.upsert_credential(
+                tenant_id,
+                cred_ref,
+                username=username.strip() or None,
+                password=password.strip() or None,
+                totp_secret=totp_secret.strip() or None,
+                allowed_domains=[norm_site] if norm_site != "generic" else None,
+            )
+        prof = Profile(
+            name=prof_name,
+            tenant_id=tenant_id,
+            browser_engine="camoufox",
+            os_fingerprint="windows" if os_fingerprint == "windows" else "macos",
+            proxy=proxy.strip() or None,
+            credential_ref=cred_ref,
+            start_url=cat["login_url"],
+        )
+        self.profile_store.save(prof, tenant_id=tenant_id)
+        self.store.upsert_roster_account(
+            tenant_id=tenant_id,
+            profile=prof_name,
+            site=norm_site,
+            handle=clean_label,
+            os_fingerprint=prof.os_fingerprint or "macos",
+            stage="initializing",
+        )
+        self.close_stage(tenant_id)
+        lease = self.engine.slot_manager.acquire(prof, url=cat["login_url"], timeout=15.0)
+        if getattr(lease, "desk", None) is not None and hasattr(lease.desk, "render_browser_scene"):
+            lease.desk.render_browser_scene(
+                url=cat["login_url"],
+                title=f"连接 {cat['label']} · {clean_label}",
+                stage_hint="扫码或输入一次登录信息后点击上方「我已完成登录」，登录态将安全加密复用。",
+                mode="login",
+            )
+        st = _StageSession(
+            tenant_id=tenant_id,
+            profile_name=prof_name,
+            site=norm_site,
+            mode="onboarding",
+            standalone_lease=lease,
+            login_url=cat["login_url"],
+        )
+        with self._lock:
+            self._stages[tenant_id] = st
+        return {
+            "ok": True,
+            "account_id": prof_name,
+            "label": clean_label,
+            "stage": self.get_stage_state(tenant_id),
+            "accounts": self._friendly_account_list(tenant_id),
+        }
+
+    def complete_account_login(self, tenant_id: str, profile_name: str = "") -> dict[str, Any]:
+        with self._lock:
+            st = self._stages.get(tenant_id)
+        target_name = profile_name or (st.profile_name if st else "")
+        if not target_name:
+            raise ValueError("未找到待确认的账号")
+        roster = [r for r in self.store.list_roster(tenant_id=tenant_id) if r["profile"] == target_name]
+        site = roster[0].get("site") if roster else (st.site if st else "generic")
+        self.store.upsert_roster_account(
+            tenant_id=tenant_id,
+            profile=target_name,
+            site=str(site or "generic"),
+            stage="active",
+            last_login_verified_at=time.time(),
+        )
+        self.close_stage(tenant_id)
+        return {"ok": True, "accounts": self._friendly_account_list(tenant_id), "stage": self.get_stage_state(tenant_id)}
+
+    def delete_account(self, tenant_id: str, profile_name: str) -> dict[str, Any]:
+        with self._lock:
+            st = self._stages.get(tenant_id)
+            if st and st.profile_name == profile_name:
+                self.close_stage(tenant_id)
+        self.store.upsert_roster_account(tenant_id=tenant_id, profile=profile_name, site="generic", stage="paused")
+        with self.store._lock:
+            self.store.conn.execute("DELETE FROM account_roster WHERE tenant_id=? AND profile=?", (tenant_id, profile_name))
+            self.store.conn.commit()
+        return {"ok": True, "accounts": self._friendly_account_list(tenant_id)}
+
+    def begin_takeover(self, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            st = self._stages.get(tenant_id)
+        if st is None:
+            return self.open_stage(tenant_id)
+        if st.rescue_token:
+            act = self.engine.rescue.activate_stream(st.rescue_token)
+            st.rescue_nonce = str(act["stream_nonce"])
+            st.mode = "takeover"
+        elif st.mode == "completed" and self._active_desk_for_stage(st)[0] is None:
+            # Seamlessly reopen a real interactive browser at the retained URL after completion!
+            eff_url = st.current_url or st.login_url or "https://example.com"
+            if _is_internal_ws_profile(st.profile_name):
+                prof = self._ensure_workspace_default_profile(tenant_id, eff_url)
+            else:
+                prof = self._ensure_profile(tenant_id, st.profile_name, st.site, eff_url)
+            lease = self.engine.slot_manager.acquire(prof, url=eff_url, timeout=20.0)
+            st.standalone_lease = lease
+            st.container_name = str(getattr(lease, "container_name", "") or "")
+            st.width = int(getattr(lease, "width", 1366) or 1366)
+            st.height = int(getattr(lease, "height", 854) or 854)
+            st.mode = "takeover"
+        else:
+            st.mode = "takeover"
+            if st.thread_id is not None:
+                with self._lock:
+                    run = self._runs.get(st.thread_id)
+                if run is not None:
+                    run.takeover_active = True
+                    run.takeover_event.clear()
+                self.store.update_workspace_thread(st.thread_id, tenant_id, status="takeover")
+                self.bus.publish(st.thread_id, "status", {"status": "takeover"})
+        st.last_activity = time.time()
+        return {"ok": True, "stage": self.get_stage_state(tenant_id)}
+
+    def handback_to_ai(self, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            st = self._stages.get(tenant_id)
+        if st is None:
+            return {"ok": True, "stage": self.get_stage_state(tenant_id)}
+        if st.mode == "onboarding":
+            return self.complete_account_login(tenant_id, st.profile_name)
+        if st.rescue_token:
+            tok = st.rescue_token
+            st.rescue_token = None
+            st.rescue_nonce = None
+            st.mode = "observing"
+            try:
+                self.engine.rescue.complete(tok, action="resume")
+            except PermissionError:
+                pass
+        elif st.standalone_lease is not None and (st.thread_id is None or st.thread_id not in self._runs):
+            # Keep the warm stage lease alive in `interactive` mode instead of cold-tearing it down!
+            st.mode = "interactive"
+        elif st.thread_id is not None:
+            with self._lock:
+                run = self._runs.get(st.thread_id)
+            next_st = "running"
+            if run is not None:
+                run.takeover_active = False
+                run.takeover_event.set()
+                if run.pending_approval_id:
+                    next_st = "awaiting_approval"
+            st.mode = "observing"
+            self.store.update_workspace_thread(st.thread_id, tenant_id, status=next_st)
+            self.bus.publish(st.thread_id, "status", {"status": next_st})
+        else:
+            st.mode = "observing"
+        st.last_activity = time.time()
+        return {"ok": True, "stage": self.get_stage_state(tenant_id)}
+
+    def _build_frame_headers(
+        self,
+        st: _StageSession,
+        desk: Any,
+        seq: int,
+        w: int,
+        h: int,
+    ) -> dict[str, str]:
+        cx, cy = st.last_cursor_x, st.last_cursor_y
+        cshape = st.last_cursor_shape or "arrow"
+        wtitle = st.window_title or ""
+        if desk is not None:
+            dx = getattr(desk, "_x", None)
+            dy = getattr(desk, "_y", None)
+            if isinstance(dx, (int, float)) and isinstance(dy, (int, float)):
+                cx, cy = int(round(dx)), int(round(dy))
+                st.last_cursor_x, st.last_cursor_y = cx, cy
+            if hasattr(desk, "cursor_shape"):
+                try:
+                    cshape = str(desk.cursor_shape() or "arrow")
+                    st.last_cursor_shape = cshape
+                except Exception:  # noqa: BLE001
+                    pass
+            if hasattr(desk, "window_titles"):
+                try:
+                    wt = next((str(t).strip() for t in (desk.window_titles() or []) if str(t).strip()), "")
+                    cw = _clean_window_title(wt, "")
+                    if cw:
+                        wtitle = cw
+                        st.window_title = wtitle
+                except Exception:  # noqa: BLE001
+                    pass
+        wtitle = _clean_window_title(wtitle, "")
+        if not wtitle:
+            eff_u = st.current_url or st.login_url or ""
+            wtitle = (urlparse(eff_u).hostname if eff_u else "") or _human_platform_label(st.site)
+        return {
+            "X-Frame-Seq": str(seq),
+            "X-Stage-Mode": st.mode,
+            "X-Stage-Width": str(w),
+            "X-Stage-Height": str(h),
+            "X-Chrome-Top": str(int(st.chrome_top_px or 0)),
+            "X-Cursor-X": str(cx),
+            "X-Cursor-Y": str(cy),
+            "X-Cursor-Shape": cshape,
+            "X-Window-Title": quote(wtitle[:120], safe=""),
+        }
+
+    def grab_stage_frame(
+        self,
+        tenant_id: str,
+        client_seq: int = -1,
+        wait_ms: int = 0,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        with self._lock:
+            st = self._stages.get(tenant_id)
+        if st is None:
+            return 204, b"", {}
+        if st.rescue_token and st.rescue_nonce:
+            try:
+                jpg = self.engine.rescue.grab_live_frame(st.rescue_token, st.rescue_nonce)
+                hdrs_r = self._build_frame_headers(st, None, int(time.time() * 10), st.width or 1366, st.height or 854)
+                return 200, jpg, hdrs_r
+            except Exception:  # noqa: BLE001
+                return 204, b"", {}
+        desk, w, h = self._active_desk_for_stage(st)
+        if desk is None:
+            if st.final_frame_jpg:
+                hdrs_f = self._build_frame_headers(st, None, st.final_frame_seq, st.width or 1366, st.height or 854)
+                if client_seq >= 0 and st.final_frame_seq == client_seq:
+                    return 304, b"", hdrs_f
+                return 200, st.final_frame_jpg, hdrs_f
+            return 204, b"", {}
+        cur_seq = int(desk.capture_change_seq()) if hasattr(desk, "capture_change_seq") else int(time.time() * 10)
+        eff_wait = max(0, min(1500, int(wait_ms or 0)))
+        if eff_wait > 0 and client_seq >= 0 and cur_seq == client_seq:
+            deadline = time.monotonic() + (eff_wait / 1000.0)
+            while cur_seq == client_seq and time.monotonic() < deadline:
+                rem = deadline - time.monotonic()
+                time.sleep(min(0.04, max(0.005, rem)))
+                # Bail early if stage closed or replaced
+                with self._lock:
+                    if self._stages.get(tenant_id) is not st:
+                        break
+                cur_seq = int(desk.capture_change_seq()) if hasattr(desk, "capture_change_seq") else cur_seq
+        hdrs = self._build_frame_headers(st, desk, cur_seq, w, h)
+        if client_seq >= 0 and cur_seq == client_seq:
+            return 304, b"", hdrs
+        jpg = desk.get_frame(fmt="jpeg", quality=78, max_width=1280)
+        if not hasattr(desk, "render_browser_scene") and st.chrome_top_px <= 0:
+            detected_ct = _detect_chrome_top_px(jpg, h)
+            if detected_ct > 0:
+                st.chrome_top_px = detected_ct
+        hdrs = self._build_frame_headers(st, desk, cur_seq, w, h)
+        st.last_frame_seq = cur_seq
+        st.final_frame_jpg = jpg
+        st.final_frame_seq = cur_seq
+        return 200, jpg, hdrs
+
+    def send_stage_input(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            st = self._stages.get(tenant_id)
+            in_lock = self._input_locks.setdefault(tenant_id, threading.Lock())
+        if st is None:
+            raise RuntimeError("当前没有已打开的云端浏览器")
+        if st.mode not in ("interactive", "takeover", "onboarding", "rescue"):
+            raise PermissionError("当前为AI自动操作画面，请先点击「接管控制」再手动输入")
+        st.last_activity = time.time()
+
+        with in_lock:
+            if st.rescue_token and st.rescue_nonce:
+                return self.engine.rescue.send_input(st.rescue_token, st.rescue_nonce, payload)
+
+            desk, w, h = self._active_desk_for_stage(st)
+            if desk is None:
+                raise RuntimeError("浏览器画面暂不可用")
+
+            kind = str(payload.get("kind") or "")
+            if kind == "click":
+                px = float(payload["x"])
+                py = float(payload["y"])
+                st.last_cursor_x = int(round(px))
+                st.last_cursor_y = int(round(py))
+                desk.click(px, py, button=int(payload.get("button", 1)))
+                if isinstance(payload.get("approach"), list) and st.telemetry_count < 32:
+                    try:
+                        kin = extract_pointer_kinematics(payload["approach"])
+                        self.store.record_rescue_motor_sample(
+                            tenant_id=tenant_id,
+                            session_tag=f"ws_{secrets.token_hex(3)}",
+                            site=st.site,
+                            gesture_kind="click",
+                            pointer_type=str(payload.get("pointer_type") or "mouse")[:16],
+                            dpr=float(payload.get("dpr") or 1.0),
+                            viewport_bucket=f"{w}x{h}",
+                            distance_px=kin["distance_px"],
+                            duration_ms=kin["duration_ms"],
+                            mean_speed_px_s=kin["mean_speed_px_s"],
+                            peak_speed_px_s=kin["peak_speed_px_s"],
+                            arc_deviation=kin["arc_deviation"],
+                            dwell_ms=float(payload.get("dwell_ms") or 0.0),
+                            point_count=int(kin["point_count"]),
+                        )
+                        st.telemetry_count += 1
+                    except Exception:  # noqa: BLE001
+                        pass
+                return {"ok": True}
+            if kind == "trace":
+                pts = payload.get("points")
+                if not isinstance(pts, list):
+                    raise ValueError("trace requires points list")
+                desk.replay_pointer_trace(pts, button=int(payload.get("button", 1)))
+                return {"ok": True, "replayed": len(pts)}
+            if kind == "scroll":
+                desk.scroll(float(payload.get("dy", 240)), x=payload.get("x"), y=payload.get("y"))
+                return {"ok": True}
+            if kind == "text":
+                txt = str(payload.get("text") or "")[:240]
+                if txt:
+                    try:
+                        desk.type_text(txt, allow_typo=False)
+                    except TypeError:
+                        desk.type_text(txt)
+                return {"ok": True}
+            if kind == "key":
+                key = str(payload.get("key") or "")
+                if is_forbidden_rescue_key(key):
+                    st.blocked_keys_count += 1
+                    raise PermissionError(f"出于安全隔离考虑，已拦截快捷键 {key}")
+                desk.press(key)
+                return {"ok": True}
+            if kind == "navigate":
+                op = str(payload.get("op") or "").strip().lower()
+                if op == "back":
+                    desk.press("alt+Left")
+                    if st.url_hist_idx > 0:
+                        st.url_hist_idx -= 1
+                        st.current_url = st.url_history[st.url_hist_idx]
+                    return {"ok": True, "op": op, "current_url": st.current_url}
+                if op == "forward":
+                    desk.press("alt+Right")
+                    if st.url_hist_idx + 1 < len(st.url_history):
+                        st.url_hist_idx += 1
+                        st.current_url = st.url_history[st.url_hist_idx]
+                    return {"ok": True, "op": op, "current_url": st.current_url}
+                if op == "reload":
+                    desk.press("F5")
+                    return {"ok": True, "op": op, "current_url": st.current_url}
+                if op == "goto":
+                    target_u = _validate_navigation_url(str(payload.get("url") or ""))
+                    self._navigate_desk_url(desk, target_u, stage=st)
+                    return {"ok": True, "op": op, "current_url": st.current_url, "url": st.current_url}
+                raise ValueError(f"不支持的导航操作: {op!r}")
+            raise ValueError(f"未知操作类型: {kind!r}")
+
+    def release_one_idle_stage_lease(self) -> bool:
+        """Evict the oldest idle `interactive` retained stage lease to prevent single-slot deadlocks."""
+        target_lease = None
+        with self._lock:
+            candidates = [
+                st for st in self._stages.values()
+                if st.mode == "interactive" and st.standalone_lease is not None
+            ]
+            if not candidates:
+                return False
+            candidates.sort(key=lambda s: s.last_activity)
+            victim = candidates[0]
+            target_lease = victim.standalone_lease
+            desk = getattr(target_lease, "desk", None)
+            if desk is not None:
+                try:
+                    jpg = bytes(desk.get_frame(fmt="jpeg", quality=80, max_width=1280) or b"")
+                    if jpg:
+                        victim.final_frame_jpg = jpg
+                        victim.final_frame_seq += 1
+                except Exception:  # noqa: BLE001
+                    pass
+            victim.standalone_lease = None
+            victim.mode = "completed"
+        if target_lease is not None:
+            try:
+                self.engine.slot_manager.release(target_lease)
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        return False
+
+    def reap_idle_stages(self, ttl_s: float | None = None) -> int:
+        """Release retained `interactive` stage leases idle longer than `SKY_STAGE_IDLE_TTL_S` (default 600s)."""
+        eff_ttl = float(os.environ.get("SKY_STAGE_IDLE_TTL_S", "600.0")) if ttl_s is None else float(ttl_s)
+        now = time.time()
+        to_release: list[Any] = []
+        with self._lock:
+            for st in self._stages.values():
+                if (
+                    st.mode == "interactive"
+                    and st.standalone_lease is not None
+                    and (now - st.last_activity) >= eff_ttl
+                ):
+                    ls = st.standalone_lease
+                    desk = getattr(ls, "desk", None)
+                    if desk is not None:
+                        try:
+                            jpg = bytes(desk.get_frame(fmt="jpeg", quality=80, max_width=1280) or b"")
+                            if jpg:
+                                st.final_frame_jpg = jpg
+                                st.final_frame_seq += 1
+                        except Exception:  # noqa: BLE001
+                            pass
+                    st.standalone_lease = None
+                    st.mode = "completed"
+                    to_release.append(ls)
+        for ls in to_release:
+            try:
+                self.engine.slot_manager.release(ls)
+            except Exception:  # noqa: BLE001
+                pass
+        return len(to_release)
+
+    def close_all_stages(self) -> int:
+        """Release all retained stage leases cleanly on engine shutdown."""
+        with self._lock:
+            stages = list(self._stages.values())
+            self._stages.clear()
+        released = 0
+        for st in stages:
+            if st.standalone_lease is not None:
+                try:
+                    self.engine.slot_manager.release(st.standalone_lease)
+                    released += 1
+                except Exception:  # noqa: BLE001
+                    pass
+                st.standalone_lease = None
+        return released
+
+    def close_stage(self, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            st = self._stages.pop(tenant_id, None)
+        if st is not None and st.standalone_lease is not None:
+            try:
+                self.engine.slot_manager.release(st.standalone_lease)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True, "stage": self.get_stage_state(tenant_id)}
+
+    # -- Persistent Memory & Preferences API --------------------------------
+    def get_memory(self, tenant_id: str) -> dict[str, Any]:
+        mdir = self.engine.memory_store._mem_dir(tenant_id)
+        prefs_p = mdir / "workspace_prefs.json"
+        prefs: dict[str, str] = {}
+        if prefs_p.exists():
+            try:
+                raw_p = json.loads(prefs_p.read_text(encoding="utf-8"))
+                if isinstance(raw_p, dict):
+                    prefs = {
+                        "brand_voice": str(raw_p.get("brand_voice") or ""),
+                        "rules_md": str(raw_p.get("rules_md") or ""),
+                    }
+            except Exception:  # noqa: BLE001
+                prefs = {}
+        ctx = self.engine.memory_store.hydrate_context(tenant_id)
+        if not prefs.get("brand_voice") and not prefs.get("rules_md") and ctx.get("persona_md"):
+            prefs["rules_md"] = str(ctx.get("persona_md") or "")
+        return {
+            "ok": True,
+            "brand_voice": str(prefs.get("brand_voice") or ""),
+            "rules_md": str(prefs.get("rules_md") or ""),
+            "webhook_url": str(self.engine.memory_store.get_webhook_url(tenant_id) or ""),
+            "site_lessons_count": len(ctx.get("site_lessons") or []),
+        }
+
+    def update_memory(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_memory(tenant_id)
+        brand_voice = str(payload["brand_voice"] if "brand_voice" in payload else cur["brand_voice"]).strip()[:2000]
+        rules_md = str(payload["rules_md"] if "rules_md" in payload else cur["rules_md"]).strip()[:4000]
+        webhook_raw = str(payload["webhook_url"] if "webhook_url" in payload else cur["webhook_url"]).strip()
+        if webhook_raw:
+            parsed_wh = urlparse(webhook_raw)
+            if (parsed_wh.scheme or "").lower() not in ("http", "https") or not parsed_wh.hostname:
+                raise ValueError("Webhook 地址须为有效的 http/https URL")
+        mdir = self.engine.memory_store._mem_dir(tenant_id)
+        prefs_p = mdir / "workspace_prefs.json"
+        fd = os.open(str(prefs_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"brand_voice": brand_voice, "rules_md": rules_md}, fh, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(prefs_p, 0o600)
+        except OSError:
+            pass
+        parts: list[str] = []
+        if brand_voice:
+            parts.append(f"Brand Voice: {brand_voice}")
+        if rules_md:
+            parts.append(rules_md)
+        combined = "\n\n".join(parts)
+        self.engine.memory_store.upsert_memory(
+            tenant_id,
+            persona_md=combined,
+            webhook_url=webhook_raw,
+        )
+        return self.get_memory(tenant_id)
+
+    # -- 7x24 circadian pulse controls --------------------------------------
+    def manage_pulse(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        act = str(payload.get("action") or "create").lower()
+        if act in ("pause", "resume", "stop"):
+            mid = int(payload["id"])
+            res = self.store.control_mission(mid, act, tenant_id=tenant_id)
+            if not res:
+                raise PermissionError("巡航任务不存在")
+            return {"ok": True, "pulses": self._friendly_pulses(tenant_id)}
+        site = str(payload.get("site") or "xiaohongshu.com").strip().lower()
+        prof_name = str(payload.get("account") or "").strip()
+        prof = self._ensure_profile(tenant_id, prof_name, site)
+        goal = str(payload.get("goal") or "").strip()
+        if not goal:
+            raise ValueError("请输入巡航目标")
+        iv_min = max(5, int(payload.get("interval_min") or 30))
+        h0 = max(0, min(23, int(payload.get("hour_start") if payload.get("hour_start") is not None else 9)))
+        h1 = max(1, min(24, int(payload.get("hour_end") if payload.get("hour_end") is not None else 22)))
+        self.store.create_mission(
+            tenant_id=tenant_id,
+            profile=prof.name,
+            site=site,
+            goal=goal,
+            interval_min_s=iv_min * 60,
+            interval_max_s=int(iv_min * 1.45 * 60),
+            active_hour_start=h0,
+            active_hour_end=h1,
+            timezone_id=prof.timezone_id or "Asia/Shanghai",
+            wake_immediately=False,
+        )
+        return {"ok": True, "pulses": self._friendly_pulses(tenant_id), "accounts": self._friendly_account_list(tenant_id)}

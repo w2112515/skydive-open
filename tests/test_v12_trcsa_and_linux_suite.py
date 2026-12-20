@@ -1417,16 +1417,17 @@ def test_supervisor_round1_redteam_all_eight_probes(tmp_path: Path, monkeypatch)
     assert is_natural_prose_for_typo('{"title": "Pure Vision Agent"}') is False
     assert is_natural_prose_for_typo("Great writeup, thanks for sharing this benchmark!") is True
 
-    fake_bin_dir = tmp_path / "fake_bins"
-    fake_bin_dir.mkdir()
-    cli_wrapper = fake_bin_dir / "camoufox"
-    cli_wrapper.write_text("#!/usr/bin/env python3\nfrom camoufox.cli import cli\ncli()\n", encoding="utf-8")
-    cli_wrapper.chmod(0o755)
-    real_cam = fake_bin_dir / "camoucat-bin"
-    real_cam.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    real_cam.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake_bin_dir}:{os.environ.get('PATH', '')}")
-    assert Path(find_browser("camoufox")).name == "camoucat-bin"
+    if os.name != "nt":
+        fake_bin_dir = tmp_path / "fake_bins"
+        fake_bin_dir.mkdir()
+        cli_wrapper = fake_bin_dir / "camoufox"
+        cli_wrapper.write_text("#!/usr/bin/env python3\nfrom camoufox.cli import cli\ncli()\n", encoding="utf-8")
+        cli_wrapper.chmod(0o755)
+        real_cam = fake_bin_dir / "camoucat-bin"
+        real_cam.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_cam.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{fake_bin_dir}:{os.environ.get('PATH', '')}")
+        assert Path(find_browser("camoufox")).name == "camoucat-bin"
 
     # Partial clipboard paste failure on chunk #1 must ONLY physically type `chunks[1:]` (never duplicate chunk #0)!
     pasted_chunks: list[str] = []

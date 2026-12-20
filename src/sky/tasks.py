@@ -370,6 +370,73 @@ CREATE TABLE IF NOT EXISTS rescue_motor_telemetry (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS workspace_threads (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  title TEXT NOT NULL DEFAULT '新对话',
+  mode TEXT NOT NULL DEFAULT 'single',      -- single | matrix
+  active_profile TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'idle',      -- idle | streaming | running | awaiting_approval | takeover | done | stopped | error
+  active_task_id INTEGER,
+  active_campaign_id INTEGER,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  role TEXT NOT NULL,                       -- user | assistant | system
+  channel TEXT NOT NULL DEFAULT 'fast',     -- fast | browser | matrix
+  content TEXT NOT NULL DEFAULT '',
+  thinking TEXT NOT NULL DEFAULT '',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_approvals (
+  approval_id TEXT PRIMARY KEY,
+  thread_id INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  task_id INTEGER,
+  profile TEXT NOT NULL DEFAULT '',
+  site TEXT NOT NULL DEFAULT '',
+  action_kind TEXT NOT NULL DEFAULT 'publish',
+  summary TEXT NOT NULL DEFAULT '',
+  target_label TEXT NOT NULL DEFAULT '',
+  proposed_text TEXT NOT NULL DEFAULT '',
+  final_text TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | approved | edited_approved | rejected | cancelled
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workspace_gate_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_invites (
+  invite_id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL DEFAULT '',
+  tenant_id TEXT NOT NULL,
+  max_uses INTEGER NOT NULL DEFAULT 0,      -- 0 = unlimited
+  uses_count INTEGER NOT NULL DEFAULT 0,
+  expires_at REAL,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ws_threads_tenant ON workspace_threads(tenant_id, pinned DESC, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_messages_thread ON workspace_messages(thread_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_ws_approvals_thread ON workspace_approvals(thread_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_invites_hash ON workspace_invites(token_hash);
 CREATE INDEX IF NOT EXISTS idx_rescue_telemetry_scope ON rescue_motor_telemetry(tenant_id, contribute_public, created_ts DESC);
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status_site ON tasks(status, site, id);
@@ -552,10 +619,10 @@ class TaskStore:
             needs_migration = sig not in _INITIALIZED_DBS
             if not needs_migration:
                 try:
-                    has_leads = self.conn.execute(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='leads'"
+                    has_ws = self.conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='workspace_threads'"
                     ).fetchone()[0]
-                    if not has_leads:
+                    if not has_ws:
                         needs_migration = True
                 except sqlite3.Error:
                     needs_migration = True
@@ -3701,6 +3768,390 @@ class TaskStore:
                 if len(matched) >= lim:
                     break
         return matched
+
+    # -- v1.5 Muse Web Workspace CRUD ---------------------------------------
+    def create_workspace_thread(
+        self,
+        tenant_id: str,
+        *,
+        title: str = "新对话",
+        mode: str = "single",
+        active_profile: str = "",
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        tid = (tenant_id or "default").strip()
+        m = mode if mode in ("single", "matrix") else "single"
+        now = _now()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO workspace_threads(tenant_id, title, mode, active_profile, status, pinned, created_at, updated_at) "
+                "VALUES (?,?,?,?, 'idle', ?,?,?)",
+                (tid, (title or "新对话").strip()[:120], m, (active_profile or "").strip()[:64], 1 if pinned else 0, now, now),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM workspace_threads WHERE id=?", (int(cur.lastrowid),)).fetchone()
+        return dict(row)
+
+    def get_workspace_thread(self, thread_id: int, *, tenant_id: str) -> dict[str, Any] | None:
+        tid = (tenant_id or "default").strip()
+        with self._read_ctx() as rc:
+            row = rc.execute(
+                "SELECT * FROM workspace_threads WHERE id=? AND tenant_id=?",
+                (int(thread_id), tid),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_workspace_threads(self, tenant_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                "SELECT * FROM workspace_threads WHERE tenant_id=? "
+                "ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?",
+                (tid, max(1, min(200, int(limit)))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_workspace_thread(
+        self,
+        thread_id: int,
+        tenant_id: str,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        allowed = {"title", "mode", "active_profile", "status", "active_task_id", "active_campaign_id", "pinned"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return self.get_workspace_thread(thread_id, tenant_id=tenant_id)
+        if "pinned" in updates:
+            updates["pinned"] = 1 if updates["pinned"] else 0
+        if "title" in updates and updates["title"] is not None:
+            updates["title"] = str(updates["title"]).strip()[:120] or "新对话"
+        updates["updated_at"] = _now()
+        set_sql = ", ".join(f"{k}=?" for k in updates)
+        params = list(updates.values()) + [int(thread_id), (tenant_id or "default").strip()]
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE workspace_threads SET {set_sql} WHERE id=? AND tenant_id=?",
+                params,
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM workspace_threads WHERE id=?", (int(thread_id),)).fetchone()
+            return dict(row) if row else None
+
+    def delete_workspace_thread(self, thread_id: int, tenant_id: str) -> bool:
+        tid = (tenant_id or "default").strip()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id FROM workspace_threads WHERE id=? AND tenant_id=?",
+                (int(thread_id), tid),
+            ).fetchone()
+            if not row:
+                return False
+            self.conn.execute("DELETE FROM workspace_messages WHERE thread_id=? AND tenant_id=?", (int(thread_id), tid))
+            self.conn.execute("DELETE FROM workspace_approvals WHERE thread_id=? AND tenant_id=?", (int(thread_id), tid))
+            self.conn.execute("DELETE FROM workspace_threads WHERE id=? AND tenant_id=?", (int(thread_id), tid))
+            self.conn.commit()
+            return True
+
+    @staticmethod
+    def _hydrate_ws_message(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
+        except (TypeError, ValueError):
+            d["meta"] = {}
+        return d
+
+    def add_workspace_message(
+        self,
+        thread_id: int,
+        tenant_id: str,
+        *,
+        role: str,
+        content: str = "",
+        channel: str = "fast",
+        thinking: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        tid = (tenant_id or "default").strip()
+        now = _now()
+        meta_s = json.dumps(meta or {}, ensure_ascii=False)
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO workspace_messages(thread_id, tenant_id, role, channel, content, thinking, meta_json, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (int(thread_id), tid, str(role), str(channel), str(content or ""), str(thinking or ""), meta_s, now),
+            )
+            self.conn.execute(
+                "UPDATE workspace_threads SET updated_at=? WHERE id=? AND tenant_id=?",
+                (now, int(thread_id), tid),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM workspace_messages WHERE id=?", (int(cur.lastrowid),)).fetchone()
+        return self._hydrate_ws_message(row)
+
+    def update_workspace_message(
+        self,
+        message_id: int,
+        tenant_id: str,
+        *,
+        content: str | None = None,
+        thinking: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        tid = (tenant_id or "default").strip()
+        sets: list[str] = []
+        vals: list[Any] = []
+        if content is not None:
+            sets.append("content=?")
+            vals.append(str(content))
+        if thinking is not None:
+            sets.append("thinking=?")
+            vals.append(str(thinking))
+        if meta is not None:
+            sets.append("meta_json=?")
+            vals.append(json.dumps(meta, ensure_ascii=False))
+        if not sets:
+            return None
+        vals.extend([int(message_id), tid])
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE workspace_messages SET {', '.join(sets)} WHERE id=? AND tenant_id=?",
+                vals,
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM workspace_messages WHERE id=?", (int(message_id),)).fetchone()
+            return self._hydrate_ws_message(row) if row else None
+
+    def list_workspace_messages(self, thread_id: int, tenant_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                "SELECT * FROM workspace_messages WHERE thread_id=? AND tenant_id=? ORDER BY id ASC LIMIT ?",
+                (int(thread_id), tid, max(1, min(500, int(limit)))),
+            ).fetchall()
+            return [self._hydrate_ws_message(r) for r in rows]
+
+    @staticmethod
+    def _hydrate_ws_approval(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
+        except (TypeError, ValueError):
+            d["meta"] = {}
+        return d
+
+    def create_workspace_approval(
+        self,
+        *,
+        approval_id: str | None = None,
+        thread_id: int,
+        tenant_id: str,
+        task_id: int | None = None,
+        profile: str = "",
+        site: str = "",
+        action_kind: str = "publish",
+        summary: str = "",
+        target_label: str = "",
+        proposed_text: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        aid = approval_id or f"apr_{secrets.token_hex(6)}"
+        tid = (tenant_id or "default").strip()
+        now = _now()
+        meta_s = json.dumps(meta or {}, ensure_ascii=False)
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO workspace_approvals("
+                "approval_id, thread_id, tenant_id, task_id, profile, site, action_kind, "
+                "summary, target_label, proposed_text, final_text, status, meta_json, created_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?, '', 'pending', ?,?)",
+                (
+                    aid, int(thread_id), tid, task_id, str(profile or ""), str(site or ""),
+                    str(action_kind or "publish"), str(summary or "")[:300],
+                    str(target_label or "")[:200], str(proposed_text or ""), meta_s, now,
+                ),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM workspace_approvals WHERE approval_id=?", (aid,)).fetchone()
+        return self._hydrate_ws_approval(row)
+
+    def get_workspace_approval(self, approval_id: str, *, tenant_id: str | None = None) -> dict[str, Any] | None:
+        with self._read_ctx() as rc:
+            if tenant_id is not None:
+                row = rc.execute(
+                    "SELECT * FROM workspace_approvals WHERE approval_id=? AND tenant_id=?",
+                    (str(approval_id), (tenant_id or "default").strip()),
+                ).fetchone()
+            else:
+                row = rc.execute("SELECT * FROM workspace_approvals WHERE approval_id=?", (str(approval_id),)).fetchone()
+            return self._hydrate_ws_approval(row) if row else None
+
+    def list_workspace_approvals(
+        self,
+        tenant_id: str,
+        *,
+        thread_id: int | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tid]
+        if thread_id is not None:
+            clauses.append("thread_id=?")
+            args.append(int(thread_id))
+        if status:
+            clauses.append("status=?")
+            args.append(str(status))
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                f"SELECT * FROM workspace_approvals WHERE {' AND '.join(clauses)} ORDER BY created_at ASC",
+                args,
+            ).fetchall()
+            return [self._hydrate_ws_approval(r) for r in rows]
+
+    def resolve_workspace_approval(
+        self,
+        approval_id: str,
+        tenant_id: str,
+        *,
+        decision: str,
+        final_text: str | None = None,
+    ) -> dict[str, Any] | None:
+        tid = (tenant_id or "default").strip()
+        now = _now()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM workspace_approvals WHERE approval_id=? AND tenant_id=?",
+                (str(approval_id), tid),
+            ).fetchone()
+            if not row:
+                return None
+            if str(row["status"]) != "pending":
+                return self._hydrate_ws_approval(row)
+            eff_status = decision if decision in ("approved", "edited_approved", "rejected", "cancelled") else "rejected"
+            eff_text = str(final_text) if final_text is not None else str(row["proposed_text"] or "")
+            self.conn.execute(
+                "UPDATE workspace_approvals SET status=?, final_text=?, resolved_at=? "
+                "WHERE approval_id=? AND tenant_id=?",
+                (eff_status, eff_text, now, str(approval_id), tid),
+            )
+            self.conn.commit()
+            updated = self.conn.execute("SELECT * FROM workspace_approvals WHERE approval_id=?", (str(approval_id),)).fetchone()
+            return self._hydrate_ws_approval(updated) if updated else None
+
+    def get_gate_config(self, key: str, default: str = "") -> str:
+        with self._read_ctx() as rc:
+            row = rc.execute("SELECT value FROM workspace_gate_config WHERE key=?", (str(key),)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_gate_config(self, key: str, value: str) -> None:
+        now = _now()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO workspace_gate_config(key, value, updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (str(key), str(value), now),
+            )
+            self.conn.commit()
+
+    def create_workspace_invite(
+        self,
+        label: str,
+        *,
+        max_uses: int = 1,
+        ttl_hours: float | None = 168.0,
+    ) -> dict[str, Any]:
+        inv_id = f"inv_{secrets.token_hex(4)}"
+        raw_token = f"sk_inv_{secrets.token_urlsafe(18)}"
+        tok_hash = hash_api_key(raw_token)
+        tok_prefix = raw_token[:12]
+        ten_info = self.create_tenant(label or inv_id, tenant_id=f"u_{secrets.token_hex(4)}")
+        exp = (time.time() + float(ttl_hours) * 3600.0) if (ttl_hours and float(ttl_hours) > 0) else None
+        now = _now()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO workspace_invites(invite_id, label, token_hash, token_prefix, tenant_id, max_uses, uses_count, expires_at, revoked, created_at) "
+                "VALUES (?,?,?,?,?,?,0,?,0,?)",
+                (inv_id, (label or "受邀成员").strip()[:64], tok_hash, tok_prefix, ten_info["tenant_id"], max(0, int(max_uses)), exp, now),
+            )
+            self.conn.commit()
+        return {
+            "invite_id": inv_id,
+            "label": (label or "受邀成员").strip()[:64],
+            "token": raw_token,
+            "token_prefix": tok_prefix,
+            "tenant_id": ten_info["tenant_id"],
+            "max_uses": max(0, int(max_uses)),
+            "uses_count": 0,
+            "expires_at": exp,
+            "revoked": False,
+            "created_at": now,
+        }
+
+    def list_workspace_invites(self) -> list[dict[str, Any]]:
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                "SELECT invite_id, label, token_prefix, tenant_id, max_uses, uses_count, expires_at, revoked, created_at "
+                "FROM workspace_invites ORDER BY created_at DESC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["revoked"] = bool(d.get("revoked"))
+                d.pop("tenant_id", None)  # Never leak internal tenant identifiers to UI lists
+                out.append(d)
+            return out
+
+    def consume_workspace_invite(self, raw_token: str) -> dict[str, Any] | None:
+        raw = (raw_token or "").strip()
+        if not raw:
+            return None
+        th = hash_api_key(raw)
+        now_ts = time.time()
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM workspace_invites WHERE token_hash=?", (th,)).fetchone()
+            if not row:
+                return None
+            if int(row["revoked"] or 0):
+                return None
+            exp = row["expires_at"]
+            if exp is not None and now_ts >= float(exp):
+                return None
+            max_u = int(row["max_uses"] or 0)
+            cur_u = int(row["uses_count"] or 0)
+            if max_u > 0 and cur_u >= max_u:
+                return None
+            self.conn.execute(
+                "UPDATE workspace_invites SET uses_count=uses_count+1 WHERE invite_id=?",
+                (row["invite_id"],),
+            )
+            self.conn.commit()
+            d = dict(row)
+            d["uses_count"] = cur_u + 1
+            d["revoked"] = False
+            return d
+
+    def get_workspace_invite(self, invite_id: str) -> dict[str, Any] | None:
+        with self._read_ctx() as rc:
+            row = rc.execute("SELECT * FROM workspace_invites WHERE invite_id=?", (str(invite_id),)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["revoked"] = bool(d.get("revoked"))
+            return d
+
+    def revoke_workspace_invite(self, invite_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE workspace_invites SET revoked=1 WHERE invite_id=?",
+                (str(invite_id),),
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
 
     def close(self) -> None:
         with self._lock:

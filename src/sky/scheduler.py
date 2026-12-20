@@ -244,6 +244,33 @@ class SkyServiceEngine:
         self._disp_thread: threading.Thread | None = None
         self._inflight_lock = threading.Lock()
         self._inflight_threads: set[threading.Thread] = set()
+        self._task_hooks_lock = threading.Lock()
+        self._task_hooks: dict[int, dict[str, Any]] = {}
+        self._task_leases: dict[int, Any] = {}
+        self._reusable_task_leases: dict[int, Any] = {}
+        self.workspace: Any = None
+
+    def register_task_hooks(self, task_id: int, hooks: dict[str, Any]) -> None:
+        with self._task_hooks_lock:
+            self._task_hooks[int(task_id)] = dict(hooks)
+
+    def attach_warm_lease(self, task_id: int, lease: Any) -> None:
+        with self._task_hooks_lock:
+            self._reusable_task_leases[int(task_id)] = lease
+
+    def unregister_task_hooks(self, task_id: int) -> None:
+        with self._task_hooks_lock:
+            self._task_hooks.pop(int(task_id), None)
+            self._task_leases.pop(int(task_id), None)
+
+    def get_task_lease(self, task_id: int) -> Any:
+        with self._task_hooks_lock:
+            return self._task_leases.get(int(task_id))
+
+    def get_task_hooks(self, task_id: int) -> dict[str, Any] | None:
+        with self._task_hooks_lock:
+            h = self._task_hooks.get(int(task_id))
+            return dict(h) if h else None
 
     def _checkin_activate_account(self, tenant_id: str, item: Any) -> bytes:
         prof = self.profile_store.load(item.profile_name, tenant_id=tenant_id)
@@ -316,6 +343,20 @@ class SkyServiceEngine:
         for w in workers:
             rem = max(0.05, deadline - time.time())
             w.join(timeout=rem)
+        with self._task_hooks_lock:
+            pending_warm = list(self._reusable_task_leases.values())
+            self._reusable_task_leases.clear()
+        for wl in pending_warm:
+            try:
+                self.slot_manager.release(wl)
+            except Exception:  # noqa: BLE001
+                pass
+        ws_obj = getattr(self, "workspace", None)
+        if ws_obj is not None and hasattr(ws_obj, "close_all_stages"):
+            try:
+                ws_obj.close_all_stages()
+            except Exception:  # noqa: BLE001
+                pass
         self.slot_manager.shutdown()
 
     def _dispatch_loop(self) -> None:
@@ -328,18 +369,37 @@ class SkyServiceEngine:
                     self.store.trigger_due_missions(now)
                     self.rescue.sweep_expired()
                     self.slot_manager.hibernate_idle_rescues(idle_seconds=self.rescue_hibernate_seconds)
+                    ws_obj = getattr(self, "workspace", None)
+                    if ws_obj is not None and hasattr(ws_obj, "reap_idle_stages"):
+                        ws_obj.reap_idle_stages()
                     self.store.requeue_stale(300.0)
                 except Exception:  # noqa: BLE001
                     pass
 
-            # Only claim new tasks when at least 1 active compute slot is free AND no human-rescued slot is waiting!
+            # Only claim new tasks when at least 1 active compute slot is free OR a warm lease is pre-attached,
+            # and no human-rescued slot is waiting!
             stats = self.slot_manager.snapshot_stats()
-            if stats["active_slots"] < stats["max_active_slots"] and not self.slot_manager.has_resuming_waiters():
+            with self._task_hooks_lock:
+                warm_ids = set(self._reusable_task_leases.keys())
+            has_warm = bool(warm_ids)
+            slots_full = stats["active_slots"] >= stats["max_active_slots"]
+            if slots_full and not has_warm and not self.slot_manager.has_resuming_waiters():
+                ws_obj = getattr(self, "workspace", None)
+                if ws_obj is not None and hasattr(ws_obj, "release_one_idle_stage_lease"):
+                    try:
+                        if self.store.count("queued") > 0 and ws_obj.release_one_idle_stage_lease():
+                            stats = self.slot_manager.snapshot_stats()
+                            slots_full = stats["active_slots"] >= stats["max_active_slots"]
+                    except Exception:  # noqa: BLE001
+                        pass
+            if (has_warm or not slots_full) and not self.slot_manager.has_resuming_waiters():
+                accept_fn = (lambda t, _w=warm_ids: int(t["id"]) in _w) if (slots_full and has_warm) else None
                 try:
                     task = self.store.claim_next(
                         "engine",
                         max_per_site=self.max_per_site,
                         site_cooldown=self.site_cooldown,
+                        accept=accept_fn,
                     )
                 except Exception:  # noqa: BLE001
                     task = None
@@ -398,7 +458,42 @@ class SkyServiceEngine:
                 self.profile_store.save(profile, tenant_id=tenant_id)
                 self.store.add_event("egress_ok", json.dumps(eg, ensure_ascii=False), tenant_id=tenant_id)
 
-            lease = self.slot_manager.acquire(profile, url=profile.start_url, timeout=25.0)
+            task_params: dict[str, Any] | None = None
+            if task.get("params_json"):
+                try:
+                    parsed_p = json.loads(task["params_json"])
+                    if isinstance(parsed_p, dict):
+                        task_params = parsed_p
+                except ValueError:
+                    task_params = None
+            boot_url = str((task_params or {}).get("start_url") or "").strip() or profile.start_url
+
+            reused_warm = False
+            with self._task_hooks_lock:
+                warm_lease = self._reusable_task_leases.pop(tid, None)
+            if (
+                warm_lease is not None
+                and getattr(warm_lease, "state", "") == "active"
+                and getattr(warm_lease, "desk", None) is not None
+            ):
+                lease = warm_lease
+                reused_warm = True
+            else:
+                if warm_lease is not None:
+                    try:
+                        self.slot_manager.release(warm_lease)
+                    except Exception:  # noqa: BLE001
+                        pass
+                lease = self.slot_manager.acquire(profile, url=boot_url, timeout=25.0)
+            with self._task_hooks_lock:
+                self._task_leases[tid] = lease
+                task_hooks = dict(self._task_hooks.get(tid) or {})
+            hook_stop_ev = task_hooks.get("stop_event")
+            if task_hooks.get("on_lease_ready"):
+                try:
+                    task_hooks["on_lease_ready"](lease)
+                except Exception:  # noqa: BLE001
+                    pass
             planner_mode = str(task.get("planner") or "auto").lower()
             result_schema = None
             if task.get("result_schema"):
@@ -799,14 +894,6 @@ class SkyServiceEngine:
             planner = self._make_planner(planner_mode)
             jev = decision_prov
 
-            task_params: dict[str, Any] | None = None
-            if task.get("params_json"):
-                try:
-                    parsed_p = json.loads(task["params_json"])
-                    if isinstance(parsed_p, dict):
-                        task_params = parsed_p
-                except ValueError:
-                    task_params = None
             intent_override = str(task.get("intent_key") or "").strip() or None
 
             mailbox_fetcher = None
@@ -883,19 +970,41 @@ class SkyServiceEngine:
                     else radar_hit_note
                 )
 
+            ws_ctx = str((task_params or {}).get("workspace_context") or "").strip()
+            if ws_ctx:
+                ws_block = f"CONVERSATION CONTEXT (prior turns summary, read-only):\n{ws_ctx[:1200]}"
+                hydrated_tenant_ctx = (
+                    f"{hydrated_tenant_ctx}\n\n{ws_block}".strip()
+                    if hydrated_tenant_ctx
+                    else ws_block
+                )
+
             prof_media_dir = self.profile_store.media_dir(prof_name, tenant_id=tenant_id)
             active_slot_media_dir = getattr(lease.desk, "media_dir", None) or prof_media_dir
             site_val = str(task.get("site") or "")
             if lease.proxy_bridge is not None and hasattr(lease.proxy_bridge, "set_allowed_domains"):
-                allow_list: list[str] = []
-                if site_val:
-                    allow_list.append(normalize_site_domain(site_val) or site_val.strip().lower())
-                if profile.start_url:
-                    su_host = (urlparse(profile.start_url).hostname or "").strip().lower()
-                    if su_host:
-                        allow_list.append(su_host)
-                if allow_list and os.environ.get("SKY_ENFORCE_PROXY_ALLOWLIST", "1") == "1":
-                    lease.proxy_bridge.set_allowed_domains(allow_list)
+                site_clean = site_val.strip().lower()
+                # Open web browsing tasks (`site` empty or `"generic"`) must NOT lock proxy allowlist to `["generic"]`!
+                if site_clean and site_clean != "generic":
+                    allow_list: list[str] = [normalize_site_domain(site_val) or site_clean]
+                    for u_cand in (profile.start_url, boot_url):
+                        if u_cand:
+                            su_host = (urlparse(str(u_cand)).hostname or "").strip().lower()
+                            if su_host and su_host not in allow_list:
+                                allow_list.append(su_host)
+                    if allow_list and os.environ.get("SKY_ENFORCE_PROXY_ALLOWLIST", "1") == "1":
+                        if reused_warm:
+                            # Expand existing allowlist safely instead of shrinking/breaking open browsing!
+                            lock_pb = getattr(lease.proxy_bridge, "_telemetry_lock", None)
+                            if lock_pb is not None:
+                                with lock_pb:
+                                    existing_allow = list(getattr(lease.proxy_bridge, "_allowed_domains", []) or [])
+                            else:
+                                existing_allow = list(getattr(lease.proxy_bridge, "_allowed_domains", []) or [])
+                            if existing_allow:
+                                lease.proxy_bridge.set_allowed_domains(list(dict.fromkeys(existing_allow + allow_list)))
+                        else:
+                            lease.proxy_bridge.set_allowed_domains(allow_list)
 
             # Ephemeral zero-retention media staging from `task_params["media_urls"]` / `media_url`
             ephemeral_leases: list[Any] = []
@@ -964,13 +1073,17 @@ class SkyServiceEngine:
                     secret_resolver=secret_resolver,
                     bound_credential_fields=bound_credential_fields,
                     on_rescue_needed=_on_rescue,
-                    should_stop=self._stop.is_set,
+                    should_stop=(lambda: self._stop.is_set() or (hook_stop_ev is not None and hook_stop_ev.is_set())),
                     initial_history=history_ref,
                     privacy=profile.privacy_mode,
                     verify=(planner_mode != "scripted"),
                     media_dir=active_slot_media_dir,
                     proxy_bridge=lease.proxy_bridge,
                     site_pack_registry=self.site_pack_registry,
+                    on_step_event=task_hooks.get("on_step_event"),
+                    drain_steering=task_hooks.get("drain_steering"),
+                    approval_gate=task_hooks.get("approval_gate"),
+                    wait_while_takeover=task_hooks.get("wait_while_takeover"),
                 )
                 ephemeral_completed = status == "done"
             finally:
@@ -1027,42 +1140,43 @@ class SkyServiceEngine:
                             )
                         except Exception:  # noqa: BLE001
                             pass
-                try:
-                    bdir = self.profile_store.browser_data_dir(prof_name, tenant_id=tenant_id)
-                    existing_roster = [
-                        r for r in self.store.list_roster(tenant_id=tenant_id) if r["profile"] == prof_name
-                    ]
-                    prev_verified = (
-                        existing_roster[0].get("last_login_verified_at")
-                        if existing_roster
-                        else None
-                    )
-                    auth_reverified = any(
-                        str((e.get("action") or {}).get("type") or "")
-                        in ("human_rescued", "type_secret", "type_totp", "fetch_mailbox_otp")
-                        for e in history
-                    )
-                    eff_verified_at = (
-                        time.time()
-                        if (auth_reverified or prev_verified is None)
-                        else prev_verified
-                    )
-                    ck_info = scan_profile_cookie_expiry(
-                        bdir,
-                        browser_engine=profile.browser_engine,
-                        site=site_val,
-                        last_login_verified_at=eff_verified_at,
-                    )
-                    self.store.upsert_roster_account(
-                        tenant_id=tenant_id,
-                        profile=prof_name,
-                        site=site_val,
-                        stage="active",
-                        cookie_expires_at=ck_info.get("effective_expires_at"),
-                        last_login_verified_at=eff_verified_at,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                if prof_name != "ws-default" and not prof_name.startswith("_ws_"):
+                    try:
+                        bdir = self.profile_store.browser_data_dir(prof_name, tenant_id=tenant_id)
+                        existing_roster = [
+                            r for r in self.store.list_roster(tenant_id=tenant_id) if r["profile"] == prof_name
+                        ]
+                        prev_verified = (
+                            existing_roster[0].get("last_login_verified_at")
+                            if existing_roster
+                            else None
+                        )
+                        auth_reverified = any(
+                            str((e.get("action") or {}).get("type") or "")
+                            in ("human_rescued", "type_secret", "type_totp", "fetch_mailbox_otp")
+                            for e in history
+                        )
+                        eff_verified_at = (
+                            time.time()
+                            if (auth_reverified or prev_verified is None)
+                            else prev_verified
+                        )
+                        ck_info = scan_profile_cookie_expiry(
+                            bdir,
+                            browser_engine=profile.browser_engine,
+                            site=site_val,
+                            last_login_verified_at=eff_verified_at,
+                        )
+                        self.store.upsert_roster_account(
+                            tenant_id=tenant_id,
+                            profile=prof_name,
+                            site=site_val,
+                            stage="active",
+                            cookie_expires_at=ck_info.get("effective_expires_at"),
+                            last_login_verified_at=eff_verified_at,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
 
             p_usage = getattr(planner, "usage", {}) or {}
             j_usage = getattr(jev, "usage", {}) or {}
@@ -1098,7 +1212,11 @@ class SkyServiceEngine:
                 )
 
             cur_row = self.store.get(tid)
-            if rescue_state["cancelled"] or (cur_row and cur_row.get("status") == "cancelled"):
+            if (
+                rescue_state["cancelled"]
+                or (hook_stop_ev is not None and hook_stop_ev.is_set())
+                or (cur_row and cur_row.get("status") == "cancelled")
+            ):
                 final_status = "cancelled"
             elif status == "cooldown":
                 base_cd = float(result_out.get("cooldown_retry_s") or 180.0)
@@ -1133,6 +1251,7 @@ class SkyServiceEngine:
                 "reflex_steps": reflex_steps,
                 "playbook_hit": bool(result_out.get("playbook_hit")),
                 "playbook_reentry": bool(result_out.get("playbook_reentry")),
+                "reused_warm_lease": reused_warm,
                 "desktop_seconds": elapsed,
                 "usage": p_usage,
                 "host_facts": result_out.get("host_facts"),
@@ -1162,16 +1281,49 @@ class SkyServiceEngine:
             report = json.dumps(report_obj, ensure_ascii=False)
             self.store.finish(tid, final_status, report, assignment_id=aid, result=result_out.get("result"))
             on_campaign_task_finished(self.store, self.memory_store, tid, final_status)
+            if task_hooks.get("on_task_finished"):
+                try:
+                    task_hooks["on_task_finished"](final_status, report_obj, result_out.get("result"))
+                except Exception:  # noqa: BLE001
+                    pass
         except SlotBusyError as exc:
             # Put back to queue cleanly if same profile was momentarily finishing previous pulse
             self.store.set_task_status(tid, "queued", report=str(exc))
         except Exception as exc:  # noqa: BLE001
             self.store.finish(tid, "failed", f"{type(exc).__name__}: {exc}", assignment_id=aid)
             on_campaign_task_finished(self.store, self.memory_store, tid, "failed")
+            with self._task_hooks_lock:
+                fail_hook = (self._task_hooks.get(tid) or {}).get("on_task_finished")
+            if fail_hook:
+                try:
+                    fail_hook("failed", {"status": "failed", "failure_reason": f"{type(exc).__name__}: {exc}"}, None)
+                except Exception:  # noqa: BLE001
+                    pass
         finally:
             hb_stop.set()
+            with self._task_hooks_lock:
+                final_hooks = dict(self._task_hooks.get(tid) or {})
+                self._task_leases.pop(tid, None)
+                self._task_hooks.pop(tid, None)
+            if lease is not None and final_hooks.get("on_before_release"):
+                try:
+                    final_hooks["on_before_release"](lease)
+                except Exception:  # noqa: BLE001
+                    pass
+            lease_retained = False
+            if lease is not None and not self._stop.is_set() and final_hooks.get("retain_lease_on_finish"):
+                try:
+                    lease_retained = bool(final_hooks["retain_lease_on_finish"](lease))
+                except Exception:  # noqa: BLE001
+                    lease_retained = False
             if lease is not None:
-                self.slot_manager.release(lease)
+                if lease_retained:
+                    try:
+                        self.slot_manager.flush_media_downloads(lease)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    self.slot_manager.release(lease)
             with self._inflight_lock:
                 self._inflight_threads.discard(threading.current_thread())
 

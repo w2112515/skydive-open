@@ -2,12 +2,12 @@
 
 产品方向见 [direction.md](direction.md)；各版本细节见 [plans/](plans/)；多方协作规矩见 [collaboration.md](collaboration.md)。本文站在整体描述产品现在是什么。
 
-功能状态、现行规则和整体结构核对于：2026-12-17（v1.0–v1.2 核心代码已交付待 Linux 实测验收；v1.3 数字员工完整闭环与全频谱操控加固进行中）。
+功能状态、现行规则和整体结构核对于：2026-12-20（v1.0–v1.4 核心代码与 Linux 长程基准已收口；v1.5 官方独立 Beyond-Muse 网页工作台已完成并通过双端 `126/126` 单测与荷兰真机实测闭环）。
 
 ## 谁在用、用来做什么
 
-1. **平台主人 / 自营多账号运营者（第一阶段核心用户：nate）**：用自己的 Agent（DSH / Claude Code / 脚本）管理分布在 X、Reddit、小红书、LinkedIn、linux.do、TikTok 及各类无 API 网页平台的几十上百个隔离工位，一方面按一对一参数表批量发布图文视频、完成账号初始化配置与互动获客，另一方面 7×24 按真人作息冲浪养号与跨站监控采集。
-2. **外部独立开发者与增长团队及其 AI Agent（SaaS 租户）**：不想维护易封号的 Playwright 脚本、也不想每次烧昂贵主模型一步步看截图试错；挂载本平台的 **MCP Server** 或调用 **HTTP API**，由平台上的**客户专属 AI 运营总管**记住其品牌规矩与账号花名册，通过“1 号先遣探路固化攻略 → 百号错峰零算力量产”拿回带真实证据校验的交付结果。
+1. **平台主人 / 自营多账号运营者（第一阶段核心用户：nate）**：直接打开官方独立网页工作台（`/` 与 `/app`），或通过自己的 Agent（DSH / Claude Code / 脚本）管理分布在 X、Reddit、小红书、LinkedIn、linux.do、TikTok 及各类无 API 网页平台的几十上百个隔离工位，既能单人聊天办实事，也能无缝切到多账号矩阵批量发布互动与 7×24 定时巡航养号。
+2. **定向邀请用户 / 外部独立开发者与增长团队（SaaS 租户）**：通过管理员签发的邀请令牌直登官方工作台，或挂载本平台的 **MCP Server** / 调用 **HTTP API**，由平台上的**客户专属 AI 运营总管**记住其品牌规矩与账号花名册，通过“1 号先遣探路固化攻略 → 百号错峰低 Token 量产”拿回带真实证据校验的交付结果。
 3. **授权救急确认人（主人或租户本人）**：平时完全不盯屏幕；仅在客户自有账号首次扫码登录或突遇人机滑块/2FA 验证时，点开手机群卡片或接口返回的**一次性救急短链**，10 秒手动点过验证后一键交还 AI 续跑。
 
 ## 功能全景
@@ -19,7 +19,8 @@
 - **租户用量账本与精密操作风 Web 控制台单页（`/console` 亮/暗自适应、WCAG 2.2 AA 对比度、移动端容器查询卡片化）**：已完成（v1.0）
 - **按需水合客户专属 Super-Agent 总管（空闲 0 MB 内存；维护客户品牌记忆、板块禁忌与账号×邮箱×代理花名册；支持 `targets` 一对一异构参数表战役拆单）**：已完成（v1.1）
 - **Canary-First 先遣探路门禁与 `Tenant×Site×ASN` 偏移对数正态错峰发车器（1 号未跑通固化前 2..N 号零槽位待命，跑通后按人类偏态间隔错峰入场防同秒齐射封号）**：已完成（v1.1）+ 本版增强（v1.2）
-- **SaaS 自助门户官网、多租户运营后台与 Stripe 在线双阶计费（1 号开荒工位时长 + 批量核验有效结果单 + 月度身份托管）**：以后（v1.4）
+- **官方独立 Beyond-Muse 分屏 Super-Agent 工作台（`/` 与 `/app`，对标 Apple HI × Meta Muse × Linear）**：已完成（v1.5）——可折叠四空间导航栏（`对话 / 账号空间 / 自动巡航 / 记忆与偏好`）、独立 `⌘K` 命令面板与零术语连接账号流程；中间三层流式对话（紧凑动态胶囊、嵌入式 Sentinel 安全审批卡 [批准 / 在线改字后按修改执行 / 拒绝 → `0ms` 单行回执]、结构化交付物卡片与中途纠偏/中止）；右侧跨轮持久零 CDP `Camoufox` 实时云浏览器（`83px` 原生顶栏安全裁切、免接管直连物理键鼠/中文 IME 双端 FIFO 代理、`wait_ms` 长轮询防闪烁换帧、关键帧时间轴与 `10 分钟` 空闲自动回收）；统一访问门禁联动锁死 `/`、`/console`、`/canvas`、`/api/v1/*` 与 `/mcp`（含 `X-Sky-Workspace: 1` CSRF、`X-Frame-Options` 与 `Referrer-Policy`），达到 WCAG 2.2 AA 对比度（亮色 `≥4.85:1` / 暗色 `≥5.34:1`）并适配 `390×844` 移动端抽屉与单列弹窗。
+- **SaaS 自助官网门户与 Stripe / 算力点储值在线自助计费**：以后（v1.6）
 
 ### 2. 账号身份资产、站外收码桥与跨系统指纹伪装（资产保险柜）
 - **多租户隔离持久化身份目录（`browser_data/` 锁 `--password-store=basic` 保 Cookie 跨容器不丢，`Cache/Code Cache` 挂 `tmpfs` 退房即焚锁死单号磁盘 ~20MB）**：已完成（v1.0）
@@ -90,7 +91,7 @@ flowchart TD
 
 ## 整体怎么搭的
 
-1. **接单网关、专属总管战役编排、开源无限画布直连桥与精密控制台（`gateway.py` + `mcp_server.py` + `canvas_bridge.py` + `commander.py` + `campaign.py` + `ui.py`）**：对外暴露 REST API、零轮询 MCP Server（含 `MCP App` `ui://skydive/campaign-canvas`）、防爬虫平滑救急台与多租户控制台，通过 `sky_canvas_bridge`（`/canvas` 与 `/api/v1/canvas`）直接对接 `Toonflow` / `TapCanvas` / `@xyflow/react` / `Excalidraw` 等纯 `MIT` 开源无限画布并双向回写分发回执与线索卡片。
+1. **接单网关、官方独立 Web 工作台、专属总管战役编排与开源无限画布直连桥（`gateway.py` + `workspace.py` + `workspace_ui.py` + `mcp_server.py` + `canvas_bridge.py` + `commander.py` + `campaign.py` + `ui.py`）**：挂载 `/` 与 `/app` 官方 Beyond-Muse 分屏 Super-Agent 工作台（含四空间可折叠导航、统一访问口令/邀请门禁、快慢双通道路由、SSE 流式总线、Sentinel 内嵌审批改字状态机与跨轮持久实时云浏览器），同时 100% 保留 REST API、零轮询 MCP Server（含 `MCP App` `ui://skydive/campaign-canvas`）、防爬虫平滑救急台（`/rescue/<token>`）、早间连扫台（`/checkin/<token>`）、无限画布桥（`/canvas`，支持 Cookie + CSRF 预检）与精密运维控制台（`/console`）。
 2. **常驻 WAL 账本与错峰脉搏调度器（`tasks.py` + `scheduler.py`）**：SQLite WAL 统一管理租户公平队列（WFQ）、单账号互斥锁、Canary 先遣门禁、`Tenant×Site×ASN` 错峰节律、跨午夜 `pulse_24x7` 巡航与 `usage_ledger` 计量。
 3. **预热哑沙箱池、异步代理桥与只读收码桥（`slot_executor.py` + `proxy.py` + `egress.py` + `mailbox.py` + `notify.py`）**：宿主机跑 `asyncio` HTTP/SOCKS5 代理网关、防注入邮箱 OTP 收码桥与企微/飞书/TG 通知器；容器 `--network=none` 只跑图形与 Chromium/Camoufox（含 `Dockerfile.camoufox` Mac/Win 指纹伪装）。
 4. **物理动力学与硬件光标感知桌面层（`desktop.py` + `pixels.py`）**：120ms 零 PNG BGRA 抓帧脊髓、Minimum-Jerk 动力学弧线鼠标、双模中文输入、剪贴板桥与 X11 `XFixes` 光标形态硬件信号。
@@ -106,7 +107,8 @@ flowchart TD
 | v1.2 | `TR-CSA` 三层脑微技能引擎（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill` / `call_skill` + `CSSV` 三模态防误点 + `CooldownSentinel` 限流退避 + 强制终点验资 + 单号生物力学行为熵）与 Linux 真机五大阻断清零 | 进行中（架构方代码与三轮红队终审已收口，待 Linux 真机复跑验收） | [plans/v1.2-trcsa-and-linux-hardening.md](plans/v1.2-trcsa-and-linux-hardening.md) |
 | v1.3 | 数字员工完整闭环与全频谱操控加固（全频谱手势/High-DPI 定位/原生 `zoom`/`HOST_FACTS`、宿主机 `CredentialVault` 零知识凭据与 TOTP 2FA 盲填 + 巡航封号/掉线哨兵、多图安全上传 + `await_ready` 视频会合 + `sky_artifact_get` 下载回传、`InteractionLedger` 跨天记忆与防同帖扎堆、Cookie WAL 优雅排空 + 无边框 Openbox + `stdio` MCP 内置救急） | 进行中（架构方代码与四轮红队终审已收口，待 Linux 真机验收） | [plans/v1.3-digital-employee-envelope.md](plans/v1.3-digital-employee-envelope.md) |
 | v1.4 | 专属数字军团总管（内置可插拔 `CommanderBackend` [默认 `native_deepseek` + 可选 `DSH/Claude Code`] + 对外 MCP / 含 `ABTestGateNode` 的 `CampaignFlowDAG`）与全球+国内双轨零留存精益闭环（4 大潜伏漏洞与完整 Biba 污点门禁清零 + SQLite 读写分离 + 弹性 `leads` 表、地域分池 `4:1` 代理编组与统一 `credits_ledger` 算力点账本、海外官方 API 直传 vs 国内即发即焚过路、分级双轨原生验活 + 可证伪 `site_packs`、双核 Cookie/经验会话寿命预检与早间按物理手机分组连扫签到台、SaaS `__public__` 公共条件反射池、零隐私救急手部遥测与落点高危按钮视觉熔断） | 已完成核心代码与 Linux 真机长程基准收官（`118/118` 单测全绿，`DS`/`DS_ADAPT`/`VSCR_ADAPT` `5/5`，默认 `VSCR` `4/5=80%`、均值 `23,042` 计费 Token、热态 `run4` 仅 `2,679` 计费 Token；真实社媒 OAuth/创作者后台联调跟随实操推进） | [plans/v1.4-digital-legion-superagent.md](plans/v1.4-digital-legion-superagent.md) |
-| v1.5 | SaaS 商业三端组合与自助计费（直接嵌入纯 `MIT` 开源 AI 无限画布外壳 [`Toonflow` / `TapCanvas` / `@xyflow/react`] 对接 `sky_canvas_bridge`，零自研画布渲染引擎 + 对外官网 + 平台总后台 + Stripe / 算力点储值双阶自助计费） | 以后 | — |
+| v1.5 | 官方独立 Beyond-Muse Super-Agent 网页工作台（`/` & `/app` 四空间可折叠导航 + 跨轮持久零 CDP `Camoufox` 视窗 + `83px` 顶栏裁切 + 免接管直连键鼠/中文 IME + Sentinel 改字审批与 `1:1:1` 回执 + 统一门禁与 `/api/v1/canvas` Cookie CSRF + WCAG 2.2 AA 对比度 + `390×844` 移动端适配） | 已完成（Round 19 终审收口，双端 `126/126` 单测全绿，荷兰真机公共站/连接账号/改稿审批/移动端闭环通过；真实个人社媒扫码待主人亲扫） | [plans/v1.5-muse-web-workspace.md](plans/v1.5-muse-web-workspace.md) |
+| v1.6 | SaaS 对外官网、平台总后台与 Stripe / 算力点储值双阶自助计费（基于纯 `MIT` 开源无限画布外壳与 v1.5 官方工作台） | 以后 | — |
 
 ## 修改记录
 
@@ -122,3 +124,5 @@ flowchart TD
 | 2026-12-18 | 将可选 `TypeSafe JEV` 插件槽升级锁定为 `jev-1.16.0`（LTSafe 24 个月稳定承诺 + `262K` 长上下文轨迹防死循环哨兵 + 单次百帖意向批改与完整 `DecisionProvider` 平齐接口，默认仍保持 `none` 零强绑） | 主人确认“同意，都按你推荐，开始执行” | nate |
 | 2026-12-18 | 放弃自研无限画布 UI，新增 `canvas_bridge.py` + `sky_canvas_bridge` + `/canvas` + `MCP App`（直连 `MIT` 开源 `Toonflow`/`TapCanvas`/`@xyflow/react`/`Excalidraw` 并回写战果/线索卡片），`v1.5` 改为直接嵌入纯 `MIT` 开源画布外壳 | 主人拍板“按你推荐同意优化” | nate |
 | 2026-12-18 | 完成 `v1.4` 五轮 Linux 真机长程基准收官（`adab62f` 全量单测 `118/118` 全绿，默认 `VSCR` `4/5=80%`、均值 `23,042` 计费 Token / `109.9s`、热态 `run3/run4` 命中整链条件反射分别仅耗 `8,047` 与 `2,679` 计费 Token [降本 90.2%]，`unfocused_typing` 降至 5 轮共 3 次，零误触 `Delete Account`），补齐 `check_destructive_click_veto` 落点高危按钮视觉熔断并结项关闭 `#23` | Linux 真机五轮 72 行跑分与全量单测全面达标 | nate |
+| 2026-12-20 | 启动 `v1.5` 官方独立 Muse 式 Super-Agent 网页工作台（`/` & `/app`），保留 100% MCP/REST/Canvas/Console/Rescue 兼容并内置访问口令与邀请令牌门禁、快慢双通道路由、对话内 Sentinel 审批改字卡与右侧实时云浏览器接管 | 主人正式拍板 `v1.5` 路线并全权授权独立交付 | nate |
+| 2026-12-20 | 完成 `v1.5` Round-19 全面加固与收口：修复 `--dev-no-auth` 动态设密绕过漏洞并统一 `/api/v1/canvas` Cookie+CSRF 鉴权与 HTML 安全头、提升全站对比度至 WCAG 2.2 AA、补齐 `390×844` 移动端抽屉与单列弹窗适配、修复缺失历史帧破损图标并实机跑通「连接新账号 + 自动巡航 + 真机 `Camoufox` `按修改执行` 改稿审批 + 126/126 双端全绿」 | 回应独立评审缺口并完成 `v1.5` 正式收口 | nate（继续 review 并完善指令） |

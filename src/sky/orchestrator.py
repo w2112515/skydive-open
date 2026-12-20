@@ -562,6 +562,10 @@ def run_task(
     proxy_bridge: Any = None,
     allow_host_web: bool | None = None,
     site_pack_registry: SitePackRegistry | None = None,
+    on_step_event: Callable[[dict[str, Any]], None] | None = None,
+    drain_steering: Callable[[], list[str]] | None = None,
+    approval_gate: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    wait_while_takeover: Callable[[], bool] | None = None,
 ) -> tuple[list, str]:
     """Execute `goal` on `desk` via VSCR Reflex Playbook -> 3-Ring Full-Duplex DeepSeek Loop.
 
@@ -719,6 +723,10 @@ def run_task(
             diff_crop_on_stall=diff_crop_on_stall,
             allow_host_web=allow_host_web,
             site_pack_registry=site_pack_registry,
+            on_step_event=on_step_event,
+            drain_steering=drain_steering,
+            approval_gate=approval_gate,
+            wait_while_takeover=wait_while_takeover,
         )
     finally:
         _sync_host_facts()
@@ -789,8 +797,73 @@ def _run_task_inner(
     diff_crop_on_stall: bool,
     allow_host_web: bool | None = None,
     site_pack_registry: SitePackRegistry | None = None,
+    on_step_event: Callable[[dict[str, Any]], None] | None = None,
+    drain_steering: Callable[[], list[str]] | None = None,
+    approval_gate: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    wait_while_takeover: Callable[[], bool] | None = None,
 ) -> tuple[list, str]:
     last_win_title = initial_win_title
+
+    def _emit_ws(event_payload: dict[str, Any]) -> None:
+        if on_step_event is not None:
+            try:
+                on_step_event(event_payload)
+            except Exception:  # noqa: BLE001
+                pass
+
+    _BROWSER_CHROME_TARGET_RE = re.compile(
+        r"(?:address\s+bar|url\s+bar|omnibox|location\s+bar|search\s+bar|reload|refresh|try\s+again|back\s+button|forward\s+button|new\s+tab|地址栏|搜索栏|刷新|重试)",
+        re.IGNORECASE,
+    )
+
+    def _is_outbound_sensitive_target(label: str) -> bool:
+        raw_l = str(label or "")
+        # Strip URLs first so paths like `/forms/post` never falsely trigger `\bpost\b`!
+        cleaned = re.sub(r"https?://\S+", "", raw_l)
+        cleaned = re.sub(r"[a-z0-9.-]+\.[a-z]{2,}/\S*", "", cleaned, flags=re.IGNORECASE)
+        if _BROWSER_CHROME_TARGET_RE.search(cleaned) and not re.search(
+            r"(?:\bsubmit\b|\bdelete\b|\blogout\b|\bpay\b|\bcheckout\b|提交|删除账号|注销|支付|转账)",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            return False
+        # Plain input-focus targets (e.g. `E-mail address 输入框`) are NEVER outbound submit buttons!
+        if re.search(r"(?:text\s+input|input\s+field|input\s+box|textarea|text\s+area|输入框|文本框|输入栏)", cleaned, re.IGNORECASE) and not re.search(
+            r"(?:\bbutton\b|\bbtn\b|\bsubmit\b|\bsend\b|\bpost\b|\bpublish\b|\bdelete\b|\blogout\b|\bpay\b|\bcheckout\b|按钮|提交|发送|发布|删除|注销|支付|转账)",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            return False
+        return bool(
+            re.search(
+                r"(?:\bpost\b|\bpublish\b|\breply\b|\bcomment\b|\bsend\b|\bdm\b|\bmessage\b|(?<!e-)\bmail\b|"
+                r"\bsubmit\b|\bdelete\b|\bremove\s+account\b|\blogout\b|\bpay\b|\bcheckout\b|"
+                r"发帖|发布|发送|评论|回复|私信|发邮件|提交|删除账号|注销|支付|转账|群发)",
+                cleaned,
+                re.IGNORECASE,
+            )
+        )
+
+    def _is_sensitive_action_kind(act_dict: dict[str, Any], target_lbl: str, merged_st: str) -> str | None:
+        ak = str(act_dict.get("type") or "")
+        if merged_st == "risk_action":
+            return "risk_action"
+        if ak == "call_skill":
+            sn = str(act_dict.get("skill") or "").lower()
+            if any(k in sn for k in ("post", "publish", "reply", "comment", "send", "dm", "mail")):
+                return "social_skill"
+        if ak in ("click", "double_click") and _is_outbound_sensitive_target(target_lbl):
+            return "outbound_submit"
+        if ak == "type" and (
+            bool(re.search(r"(?:\breply\b|\bcomments?\b|\bdm\b|\bmessage\b|\bcomposer\b|评论|回复|私信|发帖|正文|留言)", target_lbl, re.IGNORECASE))
+            or (
+                bool(re.search(r"(?:评论|回复|私信|发帖|留言|草稿)", goal))
+                and bool(re.search(r"(?:textarea|instructions|notes|文本域|备注|说明)", target_lbl, re.IGNORECASE))
+                and len(str(act_dict.get("text") or "").strip()) >= 4
+            )
+        ):
+            return "outbound_draft"
+        return None
 
     def _spindle_interrupt() -> bool:
         if should_stop is not None and should_stop():
@@ -1021,6 +1094,13 @@ def _run_task_inner(
                 result_out["playbook_hit"] = True
                 if pb_owner_tid == PUBLIC_REFLEX_TENANT:
                     result_out["public_reflex_hit"] = True
+            _emit_ws({
+                "phase": "vscr_hit",
+                "playbook_hit": True,
+                "reflex_steps": len(pb_hist),
+                "public_reflex_hit": pb_owner_tid == PUBLIC_REFLEX_TENANT,
+                "summary": f"VSCR 条件反射命中：本地零 Token 回放 {len(pb_hist)} 步",
+            })
             if not result_schema:
                 _persist_task_interaction_if_needed()
                 return history, "done"
@@ -1074,6 +1154,8 @@ def _run_task_inner(
     last_approx_roi: tuple[float, float, float, float] | None = None
     last_click_xy: tuple[float, float] | None = None
     last_input_click_xy: tuple[float, float] | None = None
+    last_typed_xy: tuple[float, float] | None = None
+    last_approved_outbound_text: str | None = None
     pending_zoom_frame: bytes | None = None
     input_focused: bool = False
     address_bar_armed: bool = False
@@ -1153,6 +1235,37 @@ def _run_task_inner(
             history.append({"step": step, "action": {"type": "stopped"}, "outcome": outcome})
             record(step, {"type": "stopped"}, outcome=outcome)
             return history, "blocked"
+
+        if wait_while_takeover is not None:
+            still_ok = bool(wait_while_takeover())
+            if not still_ok or (should_stop is not None and should_stop()):
+                outcome = {"reason": "operator stopped during takeover", "stopped": True}
+                history.append({"step": step, "action": {"type": "stopped"}, "outcome": outcome})
+                record(step, {"type": "stopped"}, outcome=outcome)
+                return history, "blocked"
+            if hasattr(desk, "abrupt_overlay_detected"):
+                desk.abrupt_overlay_detected(clear=True)
+
+        if drain_steering is not None:
+            steers = [str(s).strip() for s in (drain_steering() or []) if str(s or "").strip()]
+            if steers:
+                pending.clear()
+                _drain_stream()
+                for smsg in steers:
+                    st_act = {"type": "operator_steer", "note": smsg[:240]}
+                    st_out = {"changed": True, "steered": True}
+                    history.append({"step": step, "action": st_act, "outcome": st_out})
+                    record(step, st_act, outcome=st_out)
+                    _emit_ws({"phase": "steered", "step": step, "summary": f"已收到实时纠偏：{smsg[:120]}"})
+                    step = len(history)
+                focus_hint = (
+                    f"{focus_hint}\nLIVE OPERATOR CORRECTION: {' ; '.join(steers)}"
+                    if focus_hint
+                    else f"LIVE OPERATOR CORRECTION: {' ; '.join(steers)}"
+                )
+                effective_max_steps = max(effective_max_steps, step + 6)
+                if step >= effective_max_steps:
+                    break
 
         # Mid-batch spindle interrupt check before popping next queued action:
         # Commit an immutable append-only `batch_interrupted` marker so previously executed sub-actions
@@ -1542,6 +1655,16 @@ def _run_task_inner(
         act = _sanitize_action_for_log(raw_act)
         focus_hint = ""
         kind = str(act.get("type") or "")
+        _emit_ws({
+            "phase": "step_start",
+            "step": step,
+            "action_type": kind,
+            "target": str(act.get("target") or act.get("skill") or act.get("key") or "")[:80],
+            "type_preview": (str(act.get("text") or "")[:36] if kind == "type" else ""),
+            "url": str(act.get("url") or "")[:180],
+            "window_title": str(last_win_title or "")[:120],
+            "summary": compact_step_line({"step": step, "action": act, "outcome": {}}),
+        })
 
         # ---- 0-Token Planning-Window Drift Gate (`expectedFrameGen`) ------
         # If the live screen shifted materially (delayed modal/login popup or page redirect) WHILE the
@@ -1597,6 +1720,133 @@ def _run_task_inner(
             history.append({"step": step, "action": act, "outcome": outcome})
             record(step, act, outcome=outcome, before_path=before_path)
             return history, "blocked"
+
+        if approval_gate is not None and not dry_run:
+            target_label_chk = (
+                str(act.get("target") or "")
+                or (last_clicked_target if kind == "type" else "")
+                or str(act.get("skill") or "")
+            )
+            sens_kind = _is_sensitive_action_kind(act, target_label_chk, merged_state)
+            if sens_kind is not None:
+                proposed_txt = ""
+                if kind == "type":
+                    proposed_txt = str(act.get("text") or "")
+                elif kind == "call_skill" and isinstance(act.get("args"), dict):
+                    for rk in ("reply_text", "comment", "body", "text", "content", "message"):
+                        if act["args"].get(rk):
+                            proposed_txt = str(act["args"][rk])
+                            break
+                else:
+                    # Exclude bare URLs from outbound draft fallback
+                    non_url_typed = [t for t in all_typed_texts if not re.match(r"^https?://\S+$", str(t).strip(), re.IGNORECASE)]
+                    proposed_txt = (
+                        task_session_replies[-1]
+                        if task_session_replies
+                        else (non_url_typed[-1] if non_url_typed else "")
+                    )
+                if not proposed_txt and kind == "click" and not re.search(r"(submit|delete|logout|pay|checkout|提交|注销|删除|支付|转账)", target_label_chk, re.IGNORECASE):
+                    sens_kind = None
+                # Dedup ONLY applies to identical outbound *draft typing* (`kind == "type"`),
+                # NEVER waiving confirmation on final `outbound_submit` button clicks!
+                if (
+                    sens_kind == "outbound_draft"
+                    and kind == "type"
+                    and last_approved_outbound_text is not None
+                    and proposed_txt == last_approved_outbound_text
+                ):
+                    sens_kind = None
+            if sens_kind is not None:
+                _emit_ws({
+                    "phase": "awaiting_approval",
+                    "step": step,
+                    "action_kind": sens_kind,
+                    "target_label": target_label_chk or kind,
+                    "window_title": str(last_win_title or "")[:120],
+                    "summary": f"安全门禁挂起：{target_label_chk or kind}",
+                })
+                dec = approval_gate({
+                    "action_kind": sens_kind,
+                    "site": site or "generic",
+                    "profile": profile_name or "default",
+                    "target_label": target_label_chk or kind,
+                    "summary": f"即将在 {site or '当前站点'} 执行「{target_label_chk or kind}」",
+                    "proposed_text": proposed_txt,
+                    "step": step,
+                }) or {}
+                d_status = str(dec.get("status") or "rejected").lower()
+                if d_status in ("rejected", "cancelled"):
+                    pending.clear()
+                    _drain_stream()
+                    outcome = {
+                        "changed": False,
+                        "vetoed": True,
+                        "approval_status": d_status,
+                        "reason": f"sentinel_{d_status}",
+                    }
+                    history.append({"step": step, "action": act, "outcome": outcome})
+                    record(step, act, outcome=outcome, before_path=before_path)
+                    if result_out is not None:
+                        result_out["blocked_reason"] = f"sentinel_{d_status}"
+                        result_out["approval_status"] = d_status
+                    _emit_ws({
+                        "phase": "approval_resolved",
+                        "step": step,
+                        "status": d_status,
+                        "summary": "已按你的指令取消该敏感操作",
+                    })
+                    return history, "blocked"
+                if d_status == "edited_approved" and dec.get("final_text") is not None:
+                    edited_txt = str(dec.get("final_text"))
+                    last_approved_outbound_text = edited_txt
+                    if kind == "type":
+                        act = {**act, "text": edited_txt}
+                    elif kind == "call_skill" and isinstance(act.get("args"), dict):
+                        new_args = dict(act["args"])
+                        for rk in ("reply_text", "comment", "body", "text", "content", "message"):
+                            if rk in new_args:
+                                new_args[rk] = edited_txt
+                                break
+                        else:
+                            new_args["text"] = edited_txt
+                        act = {**act, "args": new_args}
+                    elif edited_txt != proposed_txt:
+                        if last_typed_xy is not None:
+                            try:
+                                desk.click(float(last_typed_xy[0]), float(last_typed_xy[1]))
+                                time.sleep(0.15)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if hasattr(desk, "clear_focused_input"):
+                            desk.clear_focused_input()
+                        else:
+                            desk.press("ctrl+a")
+                            desk.press("BackSpace")
+                        desk.type_text(edited_txt)
+                        time.sleep(0.2)
+                        if all_typed_texts:
+                            all_typed_texts[-1] = edited_txt
+                        else:
+                            all_typed_texts.append(edited_txt)
+                        if task_session_replies:
+                            task_session_replies[-1] = edited_txt
+                        else:
+                            task_session_replies.append(edited_txt)
+                    _emit_ws({
+                        "phase": "approval_resolved",
+                        "step": step,
+                        "status": "edited_approved",
+                        "summary": "已按你修改后的正文继续执行",
+                    })
+                else:
+                    if not dec.get("skip_dedup"):
+                        last_approved_outbound_text = proposed_txt
+                    _emit_ws({
+                        "phase": "approval_resolved",
+                        "step": step,
+                        "status": "approved",
+                        "summary": "已批准，继续执行",
+                    })
 
         if merged_state == "risk_action" and risk_gate:
             if risk_review is not None:
@@ -2929,6 +3179,22 @@ def _run_task_inner(
             step, act, grounded=grounded, outcome=outcome,
             before_path=before_path, after_path=after_path, latency_ms=latency_ms,
         )
+        if kind == "type" and last_input_click_xy is not None:
+            last_typed_xy = last_input_click_xy
+        _emit_ws({
+            "phase": "step_done",
+            "step": step,
+            "action_type": kind,
+            "target": str(act.get("target") or act.get("skill") or act.get("key") or "")[:80],
+            "type_preview": (str(act.get("text") or "")[:36] if kind == "type" else ""),
+            "url": str(act.get("url") or "")[:180],
+            "window_title": str(last_win_title or "")[:120],
+            "changed": bool(outcome.get("changed")),
+            "latency_ms": latency_ms,
+            "grounded": grounded,
+            "clipboard": new_clip or None,
+            "summary": compact_step_line({"step": step, "action": act, "outcome": outcome}),
+        })
 
         # ---- Partial-Step Re-entry: once obstacle/popup is dismissed, snap right back to 0-Token VSCR!
         if (

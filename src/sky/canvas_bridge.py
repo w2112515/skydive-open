@@ -487,31 +487,45 @@ def _safe_inline_json(obj: Any) -> str:
 
 def render_canvas_mcp_app_html(snapshot: dict[str, Any]) -> str:
     """Render zero-CDN interactive pan/zoom MCP App & open-source canvas bridge view."""
-    tenant_id = html.escape(str(snapshot.get("tenant_id") or "default"))
+    raw_tid = str(snapshot.get("tenant_id") or "default")
+    tenant_id = html.escape(raw_tid)
+    ws_label = "默认工作区" if raw_tid == "default" else f"租户 {tenant_id}"
     configs = dict(snapshot.get("configs") or {})
     catalog = list(snapshot.get("catalog") or CANVAS_ECOSYSTEM_CATALOG)
     sample_xy = dict(snapshot.get("sample_xyflow") or {
         "dag_id": "global-cn-storyboard",
         "nodes": [
             {"id": "n1", "type": "character", "position": {"x": 20, "y": 40}, "data": {"label": "主播锚定图", "mediaUrl": "https://cdn.example.com/anchor.jpg"}},
-            {"id": "n2", "type": "videoGen", "position": {"x": 300, "y": 40}, "data": {"label": "分镜视频", "mediaUrl": "https://cdn.example.com/cut.mp4"}},
+            {"id": "n2", "type": "videoGen", "position": {"x": 300, "y": 40}, "data": {"label": "分镜剪辑", "mediaUrl": "https://cdn.example.com/cut.mp4"}},
             {"id": "n3", "type": "publishMatrix", "position": {"x": 580, "y": 40}, "data": {"label": "全球+国内矩阵", "targets": [{"profile": "tt_1", "site": "tiktok.com", "has_official_api": True, "region": "GLOBAL", "mediaUrl": "https://cdn.example.com/cut.mp4"}, {"profile": "xhs_1", "site": "xiaohongshu.com", "region": "CN", "mediaUrl": "https://cdn.example.com/cut.mp4"}]}},
         ],
         "edges": [{"source": "n1", "target": "n2"}, {"source": "n2", "target": "n3"}],
     })
 
+    _ROLE_ZH = {
+        "toonflow": "MIT 开源 AI 分镜/漫剧无限画布，支持多租户计费与直连 MCP",
+        "tapcanvas": "轻量 MIT @xyflow/react v12 分镜与商业视频工作流画布",
+        "dramacanvas": "清爽 MIT React+TS 分镜与角色设定无限画布",
+        "xyflow": "标准 MIT React Flow / Svelte Flow 节点图协议底座",
+        "excalidraw": "MIT 轻量白板投影，适合策略与流程交接",
+        "jaaz": "双许可（商业嵌入受限），仅建议通过外部客户端调用 MCP",
+        "tldraw": "商业生产许可（嵌入受限），仅建议通过外部客户端调用 MCP",
+    }
     cat_rows = []
     for item in catalog:
-        badge = "MIT 可嵌商用 + MCP" if item.get("saas_embed_allowed") else "仅限外部客户端 MCP"
+        allowed = bool(item.get("saas_embed_allowed"))
+        badge = "MIT 可嵌商用 + MCP" if allowed else "仅限外部客户端 MCP"
+        badge_cls = "badge badge-ok" if allowed else "badge badge-warn"
+        role_txt = _ROLE_ZH.get(str(item.get("id", "")), str(item.get("role", "")))
         cat_rows.append(
             f"<tr><td class=\"mono\">{html.escape(str(item.get('repo', '')))}</td>"
             f"<td>{html.escape(str(item.get('license', '')))}</td>"
-            f"<td><span class=\"badge\">{badge}</span></td>"
-            f"<td>{html.escape(str(item.get('role', '')))}</td></tr>"
+            f"<td><span class=\"{badge_cls}\">{badge}</span></td>"
+            f"<td>{html.escape(role_txt)}</td></tr>"
         )
     cat_html = "\n".join(cat_rows)
-    toonflow_cfg_json = _safe_inline_json(configs.get("toonflow_http") or {})
-    tapcanvas_cfg_json = _safe_inline_json(configs.get("tapcanvas_cursor_claude_http") or {})
+    toonflow_cfg_json = _safe_inline_json(configs.get("toonflow_http") or {}).replace("<YOUR_TENANT_API_KEY>", "<你的访问密钥>")
+    tapcanvas_cfg_json = _safe_inline_json(configs.get("tapcanvas_cursor_claude_http") or {}).replace("<YOUR_TENANT_API_KEY>", "<你的访问密钥>")
     sample_graph_json = _safe_inline_json(sample_xy)
 
     return f"""<!doctype html>
@@ -520,102 +534,286 @@ def render_canvas_mcp_app_html(snapshot: dict[str, Any]) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>skydive-open · 开源无限画布直连桥 ({tenant_id})</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23121215'/%3E%3Cpath d='M12 5 6 9.5l6 4.5 6-4.5L12 5Zm-6 9.5 6 4.5 6-4.5' fill='none' stroke='%23f9f8f5' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <title>Skydive · 无限画布直连桥 ({ws_label})</title>
   <style>
-    :root {{ color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; }}
-    body {{ margin: 0; background: #f3f5f8; color: #101620; line-height: 1.5; }}
-    @media (prefers-color-scheme: dark) {{
-      body {{ background: #0c0f14; color: #edf1f7; }}
-      .card, .viewport {{ background: #141922 !important; border-color: #2b3545 !important; }}
-      pre, textarea {{ background: #0b0e13 !important; color: #e2e8f0 !important; border-color: #2b3545 !important; }}
+    :root {{
+      --bg-l: #f9f8f5; --bg-d: #0b0b0e;
+      --surf-l: #ffffff; --surf-d: #131317;
+      --sub-l: #f2f1ec; --sub-d: #1a1a20;
+      --line-l: rgba(18,18,21,0.08); --line-d: rgba(255,255,255,0.085);
+      --line-s-l: rgba(18,18,21,0.16); --line-s-d: rgba(255,255,255,0.16);
+      --ink-l: #121215; --ink-d: #f4f4f7;
+      --muted-l: #5a5a62; --muted-d: #9c9ca6;
+      --cta-l: #121215; --cta-d: #f4f4f7;
+      --cta-fg-l: #f9f8f5; --cta-fg-d: #0b0b0e;
+      --dot-l: rgba(18,18,21,0.075); --dot-d: rgba(255,255,255,0.075);
+      --bg: var(--bg-l); --surf: var(--surf-l); --sub: var(--sub-l);
+      --line: var(--line-l); --line-s: var(--line-s-l);
+      --ink: var(--ink-l); --muted: var(--muted-l);
+      --cta: var(--cta-l); --cta-fg: var(--cta-fg-l); --dot: var(--dot-l);
+      --ok-bg-l: #e7f4ec; --ok-fg-l: #146c3a; --ok-bg-d: rgba(52,211,153,0.12); --ok-fg-d: #4ade80;
+      --warn-bg-l: #fbf1df; --warn-fg-l: #935306; --warn-bg-d: rgba(251,191,36,0.12); --warn-fg-d: #fbbf24;
+      --ok-bg: var(--ok-bg-l); --ok-fg: var(--ok-fg-l); --warn-bg: var(--warn-bg-l); --warn-fg: var(--warn-fg-l);
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
     }}
-    .wrap {{ max-width: 1120px; margin: 0 auto; padding: 20px 16px 40px; }}
-    .hdr {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }}
-    .mono, .num {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: var(--bg-d); --surf: var(--surf-d); --sub: var(--sub-d);
+        --line: var(--line-d); --line-s: var(--line-s-d);
+        --ink: var(--ink-d); --muted: var(--muted-d);
+        --cta: var(--cta-d); --cta-fg: var(--cta-fg-d); --dot: var(--dot-d);
+        --ok-bg: var(--ok-bg-d); --ok-fg: var(--ok-fg-d); --warn-bg: var(--warn-bg-d); --warn-fg: var(--warn-fg-d);
+      }}
+    }}
+    @supports (color: light-dark(white, black)) {{
+      :root {{
+        --bg: light-dark(var(--bg-l), var(--bg-d));
+        --surf: light-dark(var(--surf-l), var(--surf-d));
+        --sub: light-dark(var(--sub-l), var(--sub-d));
+        --line: light-dark(var(--line-l), var(--line-d));
+        --line-s: light-dark(var(--line-s-l), var(--line-s-d));
+        --ink: light-dark(var(--ink-l), var(--ink-d));
+        --muted: light-dark(var(--muted-l), var(--muted-d));
+        --cta: light-dark(var(--cta-l), var(--cta-d));
+        --cta-fg: light-dark(var(--cta-fg-l), var(--cta-fg-d));
+        --dot: light-dark(var(--dot-l), var(--dot-d));
+        --ok-bg: light-dark(var(--ok-bg-l), var(--ok-bg-d));
+        --ok-fg: light-dark(var(--ok-fg-l), var(--ok-fg-d));
+        --warn-bg: light-dark(var(--warn-bg-l), var(--warn-bg-d));
+        --warn-fg: light-dark(var(--warn-fg-l), var(--warn-fg-d));
+      }}
+    }}
+    html[data-theme="light"] {{
+      --bg: var(--bg-l); --surf: var(--surf-l); --sub: var(--sub-l);
+      --line: var(--line-l); --line-s: var(--line-s-l);
+      --ink: var(--ink-l); --muted: var(--muted-l);
+      --cta: var(--cta-l); --cta-fg: var(--cta-fg-l); --dot: var(--dot-l);
+      --ok-bg: var(--ok-bg-l); --ok-fg: var(--ok-fg-l); --warn-bg: var(--warn-bg-l); --warn-fg: var(--warn-fg-l);
+      color-scheme: light;
+    }}
+    html[data-theme="dark"] {{
+      --bg: var(--bg-d); --surf: var(--surf-d); --sub: var(--sub-d);
+      --line: var(--line-d); --line-s: var(--line-s-d);
+      --ink: var(--ink-d); --muted: var(--muted-d);
+      --cta: var(--cta-d); --cta-fg: var(--cta-fg-d); --dot: var(--dot-d);
+      --ok-bg: var(--ok-bg-d); --ok-fg: var(--ok-fg-d); --warn-bg: var(--warn-bg-d); --warn-fg: var(--warn-fg-d);
+      color-scheme: dark;
+    }}
+    *, *::before, *::after {{ box-sizing: border-box; }}
+    body {{ margin: 0; background: var(--bg); color: var(--ink); font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased; }}
+    .wrap {{ max-width: 1180px; margin: 0 auto; padding: 24px 20px 48px; }}
+    .hdr {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }}
+    .hdr-l {{ display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }}
+    .hdr-title {{ margin: 0; font-size: 19px; line-height: 1.35; font-weight: 600; letter-spacing: -0.02em; }}
+    .hdr-sub {{ margin: 3px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--muted); }}
+    .theme-btn {{ width: 32px; height: 32px; padding: 0; border-radius: 999px; border: 1px solid var(--line-s); background: var(--surf); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+    .theme-btn:hover {{ background: var(--sub); color: var(--ink); opacity: 1; }}
+    .back-link {{ display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 9px; border-radius: 999px; border: 1px solid var(--line-s); background: var(--surf); color: var(--muted); font-size: 13px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: background 140ms ease, color 140ms ease; }}
+    .back-link:hover {{ background: var(--sub); color: var(--ink); }}
+    .mono, .num {{ font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-bottom: 16px; }}
-    .card {{ background: #fff; border: 1px solid #d4dbe6; border-radius: 8px; padding: 14px 16px; }}
-    .viewport {{ position: relative; height: 280px; overflow: hidden; background: #fff; border: 1px solid #d4dbe6; border-radius: 8px; margin-bottom: 16px; cursor: grab; }}
+    .card {{ background: var(--surf); border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px; }}
+    .viewport {{ position: relative; height: 296px; overflow: hidden; background-color: var(--surf); background-image: radial-gradient(circle, var(--dot) 1px, transparent 1px); background-size: 20px 20px; border: 1px solid var(--line); border-radius: 18px; margin-bottom: 16px; cursor: grab; }}
+    .viewport:active {{ cursor: grabbing; }}
+    .vp-controls {{ position: absolute; right: 12px; bottom: 12px; z-index: 4; display: inline-flex; align-items: center; gap: 4px; padding: 4px; border-radius: 999px; border: 1px solid var(--line-s); background: color-mix(in srgb, var(--surf) 82%, transparent); backdrop-filter: blur(12px); }}
+    .vp-controls button {{ height: 28px; padding: 0 11px; font-size: 12px; border-color: transparent; background: transparent; color: var(--ink); }}
+    .vp-controls button:hover {{ background: var(--sub); }}
     .stage {{ transform-origin: 0 0; position: absolute; inset: 0; }}
-    .toolbar {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }}
-    button {{ min-height: 36px; padding: 0 12px; border-radius: 6px; border: 1px solid #475569; background: #0f56b3; color: #fff; cursor: pointer; font: inherit; }}
-    button.sec {{ background: transparent; color: inherit; }}
-    pre, textarea {{ width: 100%; box-sizing: border-box; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 12px; overflow: auto; }}
+    .toolbar {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }}
+    button {{ height: 34px; padding: 0 14px; border-radius: 999px; border: 1px solid transparent; background: var(--cta); color: var(--cta-fg); cursor: pointer; font: inherit; font-size: 13px; font-weight: 500; transition: opacity 140ms ease, background 140ms ease; }}
+    button:hover {{ opacity: 0.88; }}
+    button.sec {{ background: var(--surf); color: var(--ink); border-color: var(--line-s); }}
+    button.sec:hover {{ background: var(--sub); opacity: 1; }}
+    pre, textarea {{ width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--sub); color: var(--ink); font-size: 12px; overflow: auto; margin: 0; }}
+    textarea:focus {{ outline: 2px solid var(--ink); outline-offset: 1px; }}
     table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-    th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid #cbd5e1; }}
-    .badge {{ display: inline-block; padding: 2px 8px; border-radius: 99px; border: 1px solid #0f56b3; font-size: 12px; }}
+    th, td {{ text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); }}
+    th {{ color: var(--muted); font-weight: 500; font-size: 12px; }}
+    .badge {{ display: inline-block; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line-s); background: var(--sub); color: var(--ink); font-size: 11.5px; font-weight: 500; white-space: nowrap; }}
+    .badge-ok {{ background: var(--ok-bg); color: var(--ok-fg); border-color: transparent; }}
+    .badge-warn {{ background: var(--warn-bg); color: var(--warn-fg); border-color: transparent; }}
+    .table-scroll {{ overflow-x: auto; }}
   </style>
+  <script>try{{const t=localStorage.getItem('sky_muse_theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}}catch(_e){{}}</script>
 </head>
 <body>
   <main class="wrap">
     <header class="hdr">
-      <div>
-        <h1 style="margin:0;font-size:20px;">skydive-open 开源无限画布直连桥</h1>
-        <p style="margin:4px 0 0;font-size:13px;opacity:.8;">租户 <span class="mono">{tenant_id}</span> · 直接对接 Toonflow / TapCanvas / @xyflow/react / Excalidraw，零自研画布前端</p>
+      <div class="hdr-l">
+        <a href="/" class="back-link">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          返回工作台
+        </a>
+        <div>
+          <h1 class="hdr-title">无限画布直连桥</h1>
+          <p class="hdr-sub">{ws_label} · 直接对接 Toonflow / TapCanvas / @xyflow/react / Excalidraw</p>
+        </div>
       </div>
       <div class="toolbar">
-        <button type="button" class="sec" onclick="zoomCanvas(1.15)">放大 +</button>
-        <button type="button" class="sec" onclick="zoomCanvas(0.87)">缩小 -</button>
-        <button type="button" class="sec" onclick="resetCanvas()">重置视角 0</button>
         <button type="button" onclick="dryRunSample()">预检导入画布图</button>
+        <a href="/console" class="back-link">运行概览</a>
+        <button type="button" class="theme-btn" id="cv-theme-btn" onclick="toggleCanvasTheme()" title="切换外观" aria-label="切换外观">
+          <svg id="cv-theme-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
       </div>
     </header>
 
     <section class="viewport" id="vp" tabindex="0" aria-label="战役与分镜交互画布预览">
       <svg id="canvas-svg" width="1600" height="700" class="stage"></svg>
+      <div class="vp-controls" role="group" aria-label="画布视角控制">
+        <button type="button" onclick="zoomCanvas(0.87)" title="缩小">−</button>
+        <button type="button" onclick="resetCanvas()" title="重置视角">重置</button>
+        <button type="button" onclick="zoomCanvas(1.15)" title="放大">+</button>
+      </div>
     </section>
 
     <section class="grid">
       <article class="card">
-        <h2 style="margin:0 0 8px;font-size:15px;">Toonflow 一键导入 MCP 配置（12 字段严格兼容）</h2>
-        <pre class="mono">{html.escape(toonflow_cfg_json)}</pre>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+          <h2 style="margin:0;font-size:15px;">Toonflow 一键导入 MCP 配置</h2>
+          <button type="button" class="sec" style="height:26px;padding:0 10px;font-size:12px;" onclick="copyPre('cfg-toonflow', this)">复制</button>
+        </div>
+        <pre id="cfg-toonflow" class="mono">{html.escape(toonflow_cfg_json)}</pre>
       </article>
       <article class="card">
-        <h2 style="margin:0 0 8px;font-size:15px;">TapCanvas / Cursor / Claude MCP 配置</h2>
-        <pre class="mono">{html.escape(tapcanvas_cfg_json)}</pre>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+          <h2 style="margin:0;font-size:15px;">TapCanvas / Cursor / Claude 配置</h2>
+          <button type="button" class="sec" style="height:26px;padding:0 10px;font-size:12px;" onclick="copyPre('cfg-tapcanvas', this)">复制</button>
+        </div>
+        <pre id="cfg-tapcanvas" class="mono">{html.escape(tapcanvas_cfg_json)}</pre>
       </article>
     </section>
 
     <section class="card" style="margin-bottom:16px;">
-      <h2 style="margin:0 0 8px;font-size:15px;">开源协议审计清单（避开双许可陷阱）</h2>
-      <table>
-        <thead><tr><th>项目仓库</th><th>开源协议</th><th>商用策略</th><th>对接定位</th></tr></thead>
-        <tbody>{cat_html}</tbody>
-      </table>
+      <h2 style="margin:0 0 10px;font-size:14.5px;font-weight:600;">开源协议审计清单（避开双许可陷阱）</h2>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>项目仓库</th><th>开源协议</th><th>商用策略</th><th>对接定位</th></tr></thead>
+          <tbody>{cat_html}</tbody>
+        </table>
+      </div>
     </section>
 
     <section class="card">
       <h2 style="margin:0 0 8px;font-size:15px;">实时 @xyflow/react JSON 映射沙盒</h2>
-      <textarea id="graph-json" rows="7" class="mono">{html.escape(sample_graph_json)}</textarea>
-      <pre id="bridge-out" class="mono" style="margin-top:8px;">点击“预检导入画布图”查看零留存双轨路由结果...</pre>
+      <textarea id="graph-json" rows="12" style="min-height:220px;" class="mono">{html.escape(sample_graph_json)}</textarea>
+      <pre id="bridge-out" class="mono" style="margin-top:8px;">点击「预检导入画布图」查看路由结果…</pre>
     </section>
   </main>
   <script>
     const sample = {sample_graph_json};
+    let currentGraph = sample;
     let scale = 1, tx = 16, ty = 16, dragging = false, sx = 0, sy = 0;
     const vp = document.getElementById('vp');
     const svg = document.getElementById('canvas-svg');
     function applyTf() {{ if (svg) svg.style.transform = `translate(${{tx}}px, ${{ty}}px) scale(${{scale}})`; }}
     function zoomCanvas(f) {{ scale = Math.max(0.4, Math.min(2.4, scale * f)); applyTf(); }}
-    function resetCanvas() {{ scale = 1; tx = 16; ty = 16; applyTf(); }}
+    function resetCanvas() {{
+      const nodes = (currentGraph && Array.isArray(currentGraph.nodes)) ? currentGraph.nodes : [];
+      if (!vp || !nodes.length) {{ scale = 1; tx = 16; ty = 16; applyTf(); return; }}
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      nodes.forEach(n => {{
+        const x = Number(n.position?.x || 0), y = Number(n.position?.y || 0);
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x + 216 > maxX) maxX = x + 216;
+        if (y + 84 > maxY) maxY = y + 84;
+      }});
+      const gw = Math.max(1, maxX - minX), gh = Math.max(1, maxY - minY);
+      const vw = vp.clientWidth || 1000, vh = vp.clientHeight || 296;
+      const pad = 36;
+      scale = Math.max(0.5, Math.min(1.0, (vw - pad * 2) / gw, (vh - pad * 2) / gh));
+      tx = Math.round((vw - gw * scale) / 2 - minX * scale);
+      ty = Math.round((vh - gh * scale) / 2 - minY * scale);
+      applyTf();
+    }}
+    const NODE_TYPE_ZH = {{
+      character: '角色锚定',
+      anchor_asset: '资产锚定',
+      anchor: '资产锚定',
+      imageanchor: '图像锚定',
+      product: '商品锚定',
+      brandcard: '品牌卡',
+      hotspot_scout: '热点侦察',
+      scout: '热点侦察',
+      trendscout: '趋势侦察',
+      creative_gen: '创意生成',
+      storyboard: '分镜脚本',
+      shot: '分镜镜头',
+      videogen: '视频生成',
+      imagegen: '图像生成',
+      video: '视频生成',
+      ab_test_gate: '对比筛选',
+      abgate: '对比筛选',
+      swarm_matrix: '矩阵发布',
+      publish: '多端分发',
+      publishmatrix: '多端分发',
+      socialmatrix: '社媒矩阵',
+      engage_inbox: '私信接待',
+      dmreply: '私信回复',
+      skydiveReceiptCard: '分发回执',
+      skydiveLeadCard: '意向线索',
+    }};
+    function humanNodeType(raw) {{
+      const s = String(raw || '').trim();
+      return NODE_TYPE_ZH[s] || NODE_TYPE_ZH[s.toLowerCase()] || s;
+    }}
+    function copyPre(id, btn) {{
+      const el = document.getElementById(id);
+      if (!el || !navigator.clipboard) return;
+      navigator.clipboard.writeText(el.textContent || '').then(() => {{
+        const orig = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(() => {{ btn.textContent = orig; }}, 1400);
+      }}).catch(() => {{}});
+    }}
+    function toggleCanvasTheme() {{
+      const root = document.documentElement;
+      const cur = root.getAttribute('data-theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      try {{ localStorage.setItem('sky_muse_theme', next); }} catch (_e) {{}}
+      syncThemeIcon(next);
+      renderGraph(currentGraph);
+    }}
+    function syncThemeIcon(eff) {{
+      const ico = document.getElementById('cv-theme-ico');
+      if (!ico) return;
+      ico.innerHTML = eff === 'dark'
+        ? '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>'
+        : '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>';
+    }}
     function renderGraph(g) {{
       if (!svg) return;
+      currentGraph = g || sample;
       const byId = {{}};
       (g.nodes || []).forEach(n => byId[n.id] = n);
-      let out = '';
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark' ||
+        (!document.documentElement.getAttribute('data-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      const edgeC = isDark ? '#52525b' : '#a1a1aa';
+      const fillC = isDark ? '#1a1a20' : '#ffffff';
+      const strokeC = isDark ? 'rgba(255,255,255,0.16)' : 'rgba(18,18,21,0.14)';
+      const shadowOp = isDark ? '0.28' : '0.06';
+      const tpC = isDark ? '#9c9ca6' : '#5a5a62';
+      const lblC = isDark ? '#f4f4f7' : '#121215';
+      let out = `<defs><filter id="node-shadow" x="-12%" y="-16%" width="124%" height="140%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000000" flood-opacity="${{shadowOp}}"/></filter></defs>`;
       (g.edges || []).forEach(e => {{
         const a = byId[e.source], b = byId[e.target];
         if (!a || !b) return;
-        const x1 = (a.position?.x || 0) + 210, y1 = (a.position?.y || 0) + 40;
-        const x2 = (b.position?.x || 0), y2 = (b.position?.y || 0) + 40;
-        out += `<line x1="${{x1}}" y1="${{y1}}" x2="${{x2}}" y2="${{y2}}" stroke="#64748b" stroke-width="2" />`;
+        const x1 = (a.position?.x || 0) + 216, y1 = (a.position?.y || 0) + 42;
+        const x2 = (b.position?.x || 0), y2 = (b.position?.y || 0) + 42;
+        const mx = (x1 + x2) / 2;
+        out += `<path d="M${{x1}},${{y1}} C${{mx}},${{y1}} ${{mx}},${{y2}} ${{x2}},${{y2}}" fill="none" stroke="${{edgeC}}" stroke-width="1.5" />`;
       }});
       (g.nodes || []).forEach(n => {{
         const x = n.position?.x || 0, y = n.position?.y || 0;
         const lbl = String(n.data?.label || n.id || '').replace(/[<>&]/g, '');
-        const tp = String(n.type || '').replace(/[<>&]/g, '');
-        out += `<g transform="translate(${{x}},${{y}})"><rect width="210" height="80" rx="8" fill="#1e293b" stroke="#3b82f6" stroke-width="1.5"/>` +
-               `<text x="12" y="28" fill="#93c5fd" font-size="11">${{tp}}</text>` +
-               `<text x="12" y="52" fill="#f8fafc" font-size="13">${{lbl.slice(0,22)}}</text></g>`;
+        const tp = humanNodeType(n.type || '').replace(/[<>&]/g, '');
+        out += `<g transform="translate(${{x}},${{y}})"><rect width="216" height="84" rx="14" fill="${{fillC}}" stroke="${{strokeC}}" stroke-width="1" filter="url(#node-shadow)"/>` +
+               `<text x="16" y="30" fill="${{tpC}}" font-size="11.5" font-weight="500">${{tp}}</text>` +
+               `<text x="16" y="54" fill="${{lblC}}" font-size="13.5" font-weight="500">${{lbl.slice(0,22)}}</text></g>`;
       }});
       svg.innerHTML = out;
     }}
@@ -624,10 +822,11 @@ def render_canvas_mcp_app_html(snapshot: dict[str, Any]) -> str:
       try {{
         const g = JSON.parse(document.getElementById('graph-json').value);
         renderGraph(g);
+        resetCanvas();
         const key = new URLSearchParams(location.search).get('api_key') || '';
-        const hdrs = {{'Content-Type': 'application/json'}};
+        const hdrs = {{'Content-Type': 'application/json', 'X-Sky-Workspace': '1'}};
         if (key) hdrs['Authorization'] = 'Bearer ' + key;
-        const r = await fetch('/api/v1/canvas', {{method: 'POST', headers: hdrs, body: JSON.stringify({{action: 'import_dag', canvas_graph: g}})}});
+        const r = await fetch('/api/v1/canvas', {{method: 'POST', credentials: 'same-origin', headers: hdrs, body: JSON.stringify({{action: 'import_dag', canvas_graph: g}})}});
         const j = await r.json();
         outEl.textContent = JSON.stringify(j, null, 2);
       }} catch (err) {{
@@ -645,8 +844,10 @@ def render_canvas_mcp_app_html(snapshot: dict[str, Any]) -> str:
         else if (e.key === '0') resetCanvas();
       }});
     }}
+    syncThemeIcon(document.documentElement.getAttribute('data-theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
     renderGraph(sample);
-    applyTf();
+    resetCanvas();
+    window.addEventListener('resize', resetCanvas);
   </script>
 </body>
 </html>"""

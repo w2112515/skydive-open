@@ -20,36 +20,36 @@ from typing import Any
 
 _SHARED_CSS = """
 :root {
-  --bg-canvas-light: #f3f5f8;
-  --bg-canvas-dark: #0c0f14;
+  --bg-canvas-light: #f9f8f5;
+  --bg-canvas-dark: #0b0b0e;
   --bg-surface-light: #ffffff;
-  --bg-surface-dark: #141922;
-  --bg-elevated-light: #e9edf3;
-  --bg-elevated-dark: #1c2330;
-  --border-subtle-light: #cfd7e3;
-  --border-subtle-dark: #2a3444;
-  --border-strong-light: #5c6b80;
-  --border-strong-dark: #7588a3;
-  --text-primary-light: #101620;
-  --text-primary-dark: #edf1f7;
-  --text-muted-light: #4a576b;
-  --text-muted-dark: #97a5ba;
-  --accent-light: #0f56b3;
-  --accent-dark: #4d94ff;
-  --accent-fg-light: #ffffff;
-  --accent-fg-dark: #081120;
-  --ok-bg-light: #e6f5ec;
-  --ok-bg-dark: #102a1d;
-  --ok-fg-light: #0d5c31;
-  --ok-fg-dark: #63d997;
-  --warn-bg-light: #fef2e1;
-  --warn-bg-dark: #2c1f0c;
-  --warn-fg-light: #8a4b00;
-  --warn-fg-dark: #f7b955;
-  --err-bg-light: #fdeaea;
-  --err-bg-dark: #2f1215;
-  --err-fg-light: #a31821;
-  --err-fg-dark: #ff8088;
+  --bg-surface-dark: #131317;
+  --bg-elevated-light: #f2f1ec;
+  --bg-elevated-dark: #1a1a20;
+  --border-subtle-light: #e5e3dd;
+  --border-subtle-dark: #25252d;
+  --border-strong-light: #7c7c85;
+  --border-strong-dark: #6f6f7a;
+  --text-primary-light: #121215;
+  --text-primary-dark: #f4f4f7;
+  --text-muted-light: #5a5a62;
+  --text-muted-dark: #9c9ca6;
+  --accent-light: #121215;
+  --accent-dark: #f4f4f7;
+  --accent-fg-light: #f9f8f5;
+  --accent-fg-dark: #0b0b0e;
+  --ok-bg-light: #e7f4ec;
+  --ok-bg-dark: #10261b;
+  --ok-fg-light: #146c3a;
+  --ok-fg-dark: #5dd48f;
+  --warn-bg-light: #fbf1df;
+  --warn-bg-dark: #291e0e;
+  --warn-fg-light: #935306;
+  --warn-fg-dark: #f0b454;
+  --err-bg-light: #fbeaea;
+  --err-bg-dark: #2c1316;
+  --err-fg-light: #a61e26;
+  --err-fg-dark: #f57a82;
 
   --bg-canvas: var(--bg-canvas-light);
   --bg-surface: var(--bg-surface-light);
@@ -117,14 +117,36 @@ body {
   margin: 0;
   background: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Segoe UI", sans-serif;
-  font-size: 15px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+  font-size: 14.5px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
 }
 
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.back-link:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
 .mono, .num {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
 }
 
@@ -142,15 +164,16 @@ button, input, select {
   gap: 8px;
   min-height: 44px;
   padding: 0 16px;
-  border-radius: 6px;
+  border-radius: 999px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 500;
   text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 140ms ease, opacity 140ms ease, border-color 140ms ease;
 }
 
 .btn-table {
@@ -196,10 +219,10 @@ button, input, select {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 8px;
-  border-radius: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.5;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
@@ -213,7 +236,7 @@ dialog {
   max-width: 440px;
   width: calc(100% - 32px);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 18px;
   background: var(--bg-surface);
   color: var(--text-primary);
 }
@@ -346,6 +369,7 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23121215'/%3E%3Cpath d='M12 5 6 9.5l6 4.5 6-4.5L12 5Zm-6 9.5 6 4.5 6-4.5' fill='none' stroke='%23f9f8f5' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <title>一次性救急会话已结束 · skydive-open</title>
   <style>{_SHARED_CSS}
     .expired-wrap {{ max-width: 520px; margin: 12vh auto; padding: 32px 24px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-surface); }}
@@ -360,7 +384,8 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
       令牌已结束 · {status_label}
     </span>
     <h1>该一次性救急链接已处理完毕或已过期</h1>
-    <p>桌面槽位已安全交还调度器并关闭远程画面通道。如需继续查看任务结果，请通过 MCP 工具 <code class="mono">sky_task_status</code> 查询。</p>
+    <p>桌面槽位已安全交还调度器并关闭远程画面通道。如需继续查看任务结果，请返回工作台或使用后台状态查询。</p>
+    <p style="margin-top:18px;"><a href="/" class="back-link"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>返回工作台</a></p>
   </main>
 </body>
 </html>"""
@@ -378,6 +403,7 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23121215'/%3E%3Cpath d='M12 5 6 9.5l6 4.5 6-4.5L12 5Zm-6 9.5 6 4.5 6-4.5' fill='none' stroke='%23f9f8f5' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <title>远程解封台 #{task_id} ({profile}) · skydive-open</title>
   <style>{_SHARED_CSS}
     .topbar {{
@@ -440,7 +466,7 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
       <span class="reason">{reason}</span>
     </div>
     <div class="actions">
-      <div class="timer" aria-live="off">保活剩余 <span id="ttl" class="mono">{rem_s}</span> s</div>
+      <div class="timer" aria-live="off">保活剩余 <span id="ttl" class="mono">{rem_s}</span>s</div>
       <button type="button" id="btn-resume" class="btn btn-primary" disabled>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 4.8"/></svg>
         已完成验证，交还 AI 继续
@@ -453,7 +479,7 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
     <section id="gate" class="gate-box">
       <span class="badge">零空转冰封保护中 · 分辨率 <span class="mono">{desk_w}×{desk_h}</span></span>
       <h2>解冻该桌面并接管鼠标与键盘</h2>
-      <p>为防止聊天软件链接预览误消耗一次性令牌，桌面当前处于 <code class="mono">cgroup.freeze</code> 零 CPU 冰封态。点击下方按钮将立即解冻画面，支持鼠标点击、连续平滑拖动验证码滑块与输入短信验证码。</p>
+      <p>为防止聊天软件链接预览误消耗一次性令牌，桌面当前处于已安全挂起的低功耗态。点击下方按钮将立即恢复画面，支持鼠标点击、连续平滑拖动验证码滑块与输入短信验证码。</p>
       <button type="button" id="btn-activate" class="btn btn-primary">启动实时远程解封画面</button>
     </section>
 
@@ -693,6 +719,13 @@ def render_rescue_html(raw_token: str, info: dict[str, Any] | None) -> str:
 </html>"""
 
 
+def _display_profile_name(raw_name: Any) -> str:
+    n = str(raw_name or "").strip()
+    if not n or n == "ws-default" or n.startswith("_ws_"):
+        return "默认浏览器"
+    return n
+
+
 def render_console_html(snapshot: dict[str, Any]) -> str:
     """Render single-page operator & tenant telemetry workbench (`/console`)."""
     slots = snapshot.get("slots") or {}
@@ -702,7 +735,23 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
     campaigns = snapshot.get("campaigns") or []
     playbooks = snapshot.get("playbooks") or []
     mailboxes = snapshot.get("mailboxes") or []
-    tenant_id = html.escape(str(snapshot.get("tenant_id") or "default"))
+    raw_tid = str(snapshot.get("tenant_id") or "default")
+    tenant_id = html.escape(raw_tid)
+    workspace_badge = "默认工作区" if raw_tid == "default" else f"租户 {tenant_id}"
+
+    leased_set = {str(x) for x in (slots.get("leased_profiles") or [])}
+    active_cnt = int(slots.get("active_slots") or 0)
+    has_running_task = any(str(t.get("status") or "").lower() == "running" for t in tasks)
+    slot_sub = " · 在线预览" if (active_cnt > 0 and not has_running_task) else ""
+    dormant_cnt = max(
+        0,
+        sum(
+            1
+            for p in profiles
+            if str(p.get("name") or "") not in leased_set
+            and not str(p.get("name") or "").startswith(("_ws_", "ws-default"))
+        ),
+    )
 
     in_tok = int(usage.get("ds_in_tok") or 0)
     cache_tok = int(usage.get("ds_cache_tok") or 0)
@@ -718,7 +767,7 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
         run_t = int(cnts.get("running") or 0) + int(cnts.get("queued") or 0)
         canc_t = int(cnts.get("cancelled") or 0)
         pb_tag = "SOP + 视觉剧本已固化" if c.get("playbook_compiled") else "等 1 号真跑后提炼"
-        stagger_txt = f'{int(round(float(c.get("stagger_min_s") or 0)))}–{int(round(float(c.get("stagger_max_s") or 0)))} s'
+        stagger_txt = f'{int(round(float(c.get("stagger_min_s") or 0)))}–{int(round(float(c.get("stagger_max_s") or 0)))}s'
         suffix = (
             f" (待放行 {wait_c})" if wait_c > 0
             else (f" (在途 {run_t})" if run_t > 0 else (f" (已止损 {canc_t})" if canc_t > 0 else ""))
@@ -737,7 +786,7 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
     if not camp_rows:
         camp_rows.append(
             '<tr><th scope="row">暂无战役</th>'
-            '<td colspan="5" class="reason">通过 MCP 工具 <code class="mono">sky_campaign_dispatch</code> 下发多账号异构参数表后，自动走“1 号先遣探路固化 → 泊松错峰零算力量产”。</td></tr>'
+            '<td colspan="5" class="reason">支持从工作台或外部助手下发多账号错峰任务。</td></tr>'
         )
 
     task_rows = []
@@ -753,14 +802,14 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
         elif st == "awaiting_canary":
             act_cell = '<span class="reason">零槽位待命 · 等 1 号固化攻略</span>'
         elif st == "done":
-            act_cell = '<span class="reason">已核验归档</span>'
+            act_cell = '<span class="reason">已核验归档 · 无需接管</span>'
         elif st == "cancelled":
             act_cell = '<span class="reason">人工已终止</span>'
         else:
             act_cell = '<span class="reason">已停止 · 无需接管</span>'
         task_rows.append(
             f"<tr>"
-            f'<th scope="row" class="mono">#{int(t["id"])} · {html.escape(str(t.get("profile") or ""))}</th>'
+            f'<th scope="row" class="mono">#{int(t["id"])} · {html.escape(_display_profile_name(t.get("profile")))}</th>'
             f"<td>{_render_status_badge(st)}</td>"
             f'<td>{html.escape(str(t.get("site") or "—"))}</td>'
             f'<td class="goal-cell" title="{html.escape(str(t.get("goal") or ""))}">{html.escape(str(t.get("goal") or ""))}</td>'
@@ -769,16 +818,20 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
             f"</tr>"
         )
     if not task_rows:
-        task_rows.append('<tr><th scope="row">暂无任务</th><td colspan="5" class="reason">通过 MCP 工具 <code class="mono">sky_dispatch</code> 派发第一条任务后实时显示。</td></tr>')
+        task_rows.append('<tr><th scope="row">暂无任务</th><td colspan="5" class="reason">从工作台发送任务后将在此实时显示。</td></tr>')
 
+    _ENG_MAP = {"camoufox": "Camoufox", "chromium": "Chromium", "firefox": "Firefox", "chrome": "Chrome"}
+    _OS_MAP = {"macos": "macOS", "windows": "Windows", "linux": "Linux"}
     prof_rows = []
     for p in profiles[:30]:
         win = p.get("window") or [1366, 768]
-        eng_str = f'{p.get("browser_engine") or "chromium"} ({p.get("os_fingerprint") or "macos"})'
+        eng_raw = str(p.get("browser_engine") or "chromium").strip().lower()
+        os_raw = str(p.get("os_fingerprint") or "macos").strip().lower()
+        eng_str = f"{_ENG_MAP.get(eng_raw, eng_raw.capitalize())} · {_OS_MAP.get(os_raw, os_raw)}"
         net_str = ("已绑独立代理" if p.get("proxy") else "直连") + (f' · 收码:{p.get("mailbox_ref")}' if p.get("mailbox_ref") else "")
         prof_rows.append(
             f"<tr>"
-            f'<th scope="row" class="mono">{html.escape(str(p.get("name") or ""))}</th>'
+            f'<th scope="row" class="mono">{html.escape(_display_profile_name(p.get("name")))}</th>'
             f'<td class="mono">{html.escape(eng_str)}</td>'
             f'<td class="mono">{int(win[0])}×{int(win[1])}</td>'
             f'<td class="mono">{html.escape(str(p.get("timezone_id") or "UTC"))}</td>'
@@ -787,7 +840,7 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
             f"</tr>"
         )
     if not prof_rows:
-        prof_rows.append('<tr><th scope="row">暂无身份</th><td colspan="5" class="reason">调用 <code class="mono">sky_profile_upsert</code> 创建持久化隔离身份（休眠占 0 MB 内存）。</td></tr>')
+        prof_rows.append('<tr><th scope="row">暂无账号</th><td colspan="5" class="reason">在工作台的「账号空间」连接托管账号后将在此显示（休眠占 0 MB 内存）。</td></tr>')
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -795,12 +848,33 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>skydive-open 调度与计量台 · 租户 {tenant_id}</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23121215'/%3E%3Cpath d='M12 5 6 9.5l6 4.5 6-4.5L12 5Zm-6 9.5 6 4.5 6-4.5' fill='none' stroke='%23f9f8f5' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <title>Skydive 运行概览 · {workspace_badge}</title>
   <style>{_SHARED_CSS}
     .shell {{ max-width: 1320px; margin: 0 auto; padding: 24px 20px 56px; }}
     .hdr {{
-      display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border-subtle);
+    }}
+    html[data-theme="light"] {{
+      --bg-canvas: var(--bg-canvas-light); --bg-surface: var(--bg-surface-light); --bg-elevated: var(--bg-elevated-light);
+      --border-subtle: var(--border-subtle-light); --border-strong: var(--border-strong-light);
+      --text-primary: var(--text-primary-light); --text-muted: var(--text-muted-light);
+      --accent: var(--accent-light); --accent-fg: var(--accent-fg-light);
+      --ok-bg: var(--ok-bg-light); --ok-fg: var(--ok-fg-light);
+      --warn-bg: var(--warn-bg-light); --warn-fg: var(--warn-fg-light);
+      --err-bg: var(--err-bg-light); --err-fg: var(--err-fg-light);
+      color-scheme: light;
+    }}
+    html[data-theme="dark"] {{
+      --bg-canvas: var(--bg-canvas-dark); --bg-surface: var(--bg-surface-dark); --bg-elevated: var(--bg-elevated-dark);
+      --border-subtle: var(--border-subtle-dark); --border-strong: var(--border-strong-dark);
+      --text-primary: var(--text-primary-dark); --text-muted: var(--text-muted-dark);
+      --accent: var(--accent-dark); --accent-fg: var(--accent-fg-dark);
+      --ok-bg: var(--ok-bg-dark); --ok-fg: var(--ok-fg-dark);
+      --warn-bg: var(--warn-bg-dark); --warn-fg: var(--warn-fg-dark);
+      --err-bg: var(--err-bg-dark); --err-fg: var(--err-fg-dark);
+      color-scheme: dark;
     }}
     .hdr h1 {{ margin: 0; font-size: 20px; letter-spacing: -0.01em; }}
     .strip {{
@@ -823,7 +897,7 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
       max-block-size: min(460px, 72vh);
       container-type: inline-size;
       border: 1px solid var(--border-subtle);
-      border-radius: 6px;
+      border-radius: 14px;
       background: var(--bg-surface);
     }}
     table {{
@@ -899,43 +973,56 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
       .prof-tbl td:nth-child(6)::before {{ content: var(--p6) "："; color: var(--text-muted); }}
     }}
   </style>
+  <script>try{{const t=localStorage.getItem('sky_muse_theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}}catch(_e){{}}</script>
 </head>
 <body>
   <div class="shell">
     <header class="hdr">
-      <h1>skydive-open 纯视觉云桌面工作台 <span class="badge mono">租户 {tenant_id}</span></h1>
-      <span class="reason">零 CDP 物理键鼠 · 后端 <code class="mono">{html.escape(str(slots.get("backend") or "auto"))}</code> · 双层攻略数 <span class="mono">{len(playbooks)}</span> · 收码源 <span class="mono">{len(mailboxes)}</span></span>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
+        <a href="/" class="back-link">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          返回工作台
+        </a>
+        <h1>Skydive 运行概览 <span class="badge">{workspace_badge}</span></h1>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+        <span class="reason" style="font-size:12.5px;color:var(--text-muted);">隔离云浏览器 · 已学技巧 <span class="mono">{len(playbooks)}</span> · 验证码邮箱 <span class="mono">{len(mailboxes)}</span></span>
+        <a href="/canvas" class="back-link">无限画布</a>
+        <button type="button" id="con-theme-btn" onclick="toggleConsoleTheme()" class="back-link" style="padding:0;width:32px;justify-content:center;cursor:pointer;" title="切换外观" aria-label="切换外观">
+          <svg id="con-theme-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+      </div>
     </header>
 
     <div class="strip" role="region" aria-label="关键运行与成本读数">
       <div class="metric">
         <span class="metric-label">活跃计算槽位</span>
-        <span class="metric-val mono">{int(slots.get("active_slots") or 0)} / {int(slots.get("max_active_slots") or 2)}</span>
+        <span class="metric-val mono">{active_cnt} / {int(slots.get("max_active_slots") or 2)}<span style="font-size:12px;font-weight:400;color:var(--text-muted);">{slot_sub}</span></span>
       </div>
       <div class="metric">
-        <span class="metric-label">冰封/零内存待解封槽</span>
+        <span class="metric-label">待恢复会话</span>
         <span class="metric-val mono">{int(slots.get("frozen_rescue_slots") or 0)} / {int(slots.get("max_frozen_rescue_slots") or 8)}{f" (休眠 {hib_slots})" if hib_slots else ""}</span>
       </div>
       <div class="metric">
-        <span class="metric-label">休眠保权身份 (0 MB RAM)</span>
-        <span class="metric-val mono">{len(profiles)}</span>
+        <span class="metric-label">休眠保权账号</span>
+        <span class="metric-val mono">{dormant_cnt}</span>
       </div>
       <div class="metric">
-        <span class="metric-label">VSCR 零 Token 反射步数</span>
+        <span class="metric-label">本地快步复用</span>
         <span class="metric-val mono">{int(usage.get("reflex_steps") or 0)}</span>
       </div>
       <div class="metric">
-        <span class="metric-label">DeepSeek 前缀缓存命中</span>
+        <span class="metric-label">上下文缓存命中</span>
         <span class="metric-val mono">{cache_pct}</span>
       </div>
       <div class="metric">
         <span class="metric-label">累计活跃桌面时长</span>
-        <span class="metric-val mono">{float(usage.get("desktop_seconds") or 0.0):.1f} s</span>
+        <span class="metric-val mono">{float(usage.get("desktop_seconds") or 0.0):.1f}s</span>
       </div>
     </div>
 
     <section>
-      <h2>批量战役与先遣双层攻略编排（1 号探路固化 · 2..N 号泊松错峰零算力量产）</h2>
+      <h2>批量任务编排</h2>
       <div tabindex="0" role="region" aria-labelledby="cap-camps" class="table-wrapper">
         <table class="camp-tbl">
           <caption id="cap-camps">客户专属总管战役波次与先遣双层攻略进度</caption>
@@ -943,10 +1030,10 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
             <tr>
               <th scope="col">战役编号与名称</th>
               <th scope="col">阶段</th>
-              <th scope="col">目标站与视口桶</th>
-              <th scope="col">双层攻略状态</th>
+              <th scope="col">站点与分辨率</th>
+              <th scope="col">技巧状态</th>
               <th scope="col" class="num">错峰间隔</th>
-              <th scope="col" class="num">工位完成度</th>
+              <th scope="col" class="num">完成进度</th>
             </tr>
           </thead>
           <tbody>{"".join(camp_rows)}</tbody>
@@ -975,7 +1062,7 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
     </section>
 
     <section>
-      <h2>持久化账号身份保险柜</h2>
+      <h2>已连接浏览器环境</h2>
       <div tabindex="0" role="region" aria-labelledby="cap-profs" class="table-wrapper">
         <table class="prof-tbl">
           <caption id="cap-profs">隔离浏览器身份与媒体暂存盘列表</caption>
@@ -994,5 +1081,23 @@ def render_console_html(snapshot: dict[str, Any]) -> str:
       </div>
     </section>
   </div>
+  <script>
+    function syncConThemeIco(eff) {{
+      const ico = document.getElementById('con-theme-ico');
+      if (!ico) return;
+      ico.innerHTML = eff === 'dark'
+        ? '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>'
+        : '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>';
+    }}
+    function toggleConsoleTheme() {{
+      const root = document.documentElement;
+      const cur = root.getAttribute('data-theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      try {{ localStorage.setItem('sky_muse_theme', next); }} catch (_e) {{}}
+      syncConThemeIco(next);
+    }}
+    syncConThemeIco(document.documentElement.getAttribute('data-theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  </script>
 </body>
 </html>"""

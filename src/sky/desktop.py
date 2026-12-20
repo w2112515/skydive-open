@@ -511,7 +511,11 @@ def clean_singleton_locks(user_data_dir: str | Path) -> list[str]:
     if not root.exists():
         return []
     removed: list[str] = []
-    my_host = os.uname().nodename
+    if hasattr(os, "uname"):
+        my_host = os.uname().nodename
+    else:
+        import platform as _platform
+        my_host = _platform.node()
     for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", ".parentlock", "parent.lock", "lock"):
         p = root / name
         if not (p.exists() or p.is_symlink()):

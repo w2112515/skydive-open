@@ -580,7 +580,12 @@ class DualTierSlotManager:
                     break
                 time.sleep(0.03)
             host_link.unlink(missing_ok=True)
-            host_link.symlink_to(xsock)
+            try:
+                host_link.symlink_to(xsock)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                host_link.write_text(str(xsock), encoding="utf-8")
             return {
                 "warm_id": warm_id,
                 "image": warm_image,
@@ -703,8 +708,9 @@ class DualTierSlotManager:
 
                 proxy_sock = warm_item["proxy_dir"] / "proxy.sock"
                 in_container_proxy = None
-                if profile.proxy:
-                    lease.proxy_bridge = LocalProxyBridge(profile.proxy, unix_socket_path=proxy_sock).start()
+                eff_proxy = profile.proxy or ("direct://" if os.environ.get("SKY_ALLOW_DIRECT_DOCKER_EGRESS") == "1" else None)
+                if eff_proxy:
+                    lease.proxy_bridge = LocalProxyBridge(eff_proxy, unix_socket_path=proxy_sock).start()
                     in_container_proxy = "http://127.0.0.1:31280"
 
                 staged_bdir = warm_item["ws_dir"] / "browser_data"
@@ -770,8 +776,9 @@ class DualTierSlotManager:
 
             proxy_sock = proxy_dir / "proxy.sock"
             in_container_proxy = None
-            if profile.proxy:
-                lease.proxy_bridge = LocalProxyBridge(profile.proxy, unix_socket_path=proxy_sock).start()
+            eff_proxy = profile.proxy or ("direct://" if os.environ.get("SKY_ALLOW_DIRECT_DOCKER_EGRESS") == "1" else None)
+            if eff_proxy:
+                lease.proxy_bridge = LocalProxyBridge(eff_proxy, unix_socket_path=proxy_sock).start()
                 in_container_proxy = "http://127.0.0.1:31280"
 
             is_chromium = (profile.browser_engine or "chromium").lower() == "chromium"
@@ -844,7 +851,12 @@ class DualTierSlotManager:
                     break
                 time.sleep(0.03)
             host_link.unlink(missing_ok=True)
-            host_link.symlink_to(xsock)
+            try:
+                host_link.symlink_to(xsock)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                host_link.write_text(str(xsock), encoding="utf-8")
             # Connect host Desktop via standard `:{disp_num}` (100% compatible with python-xlib, mss & xclip!)
             desk = Desktop(
                 lease.width, lease.height,
@@ -1326,6 +1338,9 @@ class _MockDesktop:
         d.rectangle((140, 220, self.width - 140, 256), fill=(248, 250, 252))
         font = None
         for fp in (
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/simhei.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
             "/System/Library/Fonts/PingFang.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -1361,3 +1376,134 @@ class _MockDesktop:
 
     def read_clipboard(self) -> str:
         return self._clip
+
+    def render_browser_scene(
+        self,
+        url: str = "",
+        title: str = "",
+        stage_hint: str = "",
+        *,
+        mode: str = "ready",
+        lines: list[str] | None = None,
+    ) -> None:
+        """Render a crisp, high-craft simulated browser viewport onto `_MockDesktop._img` (opt-in only)."""
+        from PIL import Image, ImageDraw, ImageFont
+
+        w, h = self.width, self.height
+        self._titles = [title or "skydive-open"]
+        img = Image.new("RGB", (w, h), (247, 248, 250))
+        d = ImageDraw.Draw(img)
+
+        def _load_font(sz: int):
+            for fp in (
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+                "C:/Windows/Fonts/segoeui.ttf",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ):
+                if Path(fp).exists():
+                    try:
+                        return ImageFont.truetype(fp, sz)
+                    except Exception:  # noqa: BLE001
+                        continue
+            return ImageFont.load_default()
+
+        f_sm = _load_font(26)
+        f_md = _load_font(30)
+        f_lg = _load_font(44)
+        f_xs = _load_font(22)
+
+        # Clean browser chrome bar
+        bar_h = 68
+        d.rectangle((0, 0, w, bar_h), fill=(241, 243, 246))
+        d.line((0, bar_h, w, bar_h), fill=(214, 219, 226), width=2)
+        for i, col in enumerate(((239, 98, 92), (242, 189, 73), (92, 198, 108))):
+            cx = 28 + i * 24
+            d.ellipse((cx - 7, 27, cx + 7, 41), fill=col)
+
+        # URL omnibox
+        d.rounded_rectangle((116, 14, w - 186, 54), radius=10, fill=(255, 255, 255), outline=(210, 216, 224), width=2)
+        display_url = (url or "https://app.skydive-open.local").strip()[:68]
+        d.text((138, 21), display_url, fill=(52, 60, 74), font=f_sm)
+
+        # Stealth badge
+        d.rounded_rectangle((w - 170, 15, w - 20, 53), radius=9, fill=(224, 243, 232), outline=(176, 224, 196), width=1)
+        d.text((w - 150, 21), "Camoufox", fill=(18, 107, 58), font=f_xs)
+
+        # Content surface
+        pad_x = max(48, int(w * 0.05))
+        card_top = 104
+        card_bot = h - 72
+        d.rounded_rectangle(
+            (pad_x, card_top, w - pad_x, card_bot),
+            radius=18,
+            fill=(255, 255, 255),
+            outline=(214, 220, 228),
+            width=2,
+        )
+
+        accent = (24, 24, 27)
+        if mode == "login":
+            d.text((pad_x + 56, card_top + 48), title or "账号安全登录", fill=(18, 22, 29), font=f_lg)
+            d.text((pad_x + 56, card_top + 104), (stage_hint or "扫码或输入一次凭据后，Cookie 将安全托管于独立云工位。")[:56], fill=(92, 100, 114), font=f_sm)
+            # Crisp QR pattern on left
+            qr_x, qr_y, qr_sz = pad_x + 56, card_top + 178, 260
+            d.rounded_rectangle((qr_x, qr_y, qr_x + qr_sz, qr_y + qr_sz), radius=14, fill=(248, 249, 251), outline=(210, 216, 224), width=2)
+            cell = 19
+            seed_val = sum(ord(c) for c in (display_url + (title or "")))
+            for r in range(11):
+                for c in range(11):
+                    in_finder = (r < 3 and c < 3) or (r < 3 and c >= 8) or (r >= 8 and c < 3)
+                    on = in_finder or (((r * 17 + c * 31 + seed_val) % 7) in (0, 2, 4))
+                    if on:
+                        px0 = qr_x + 26 + c * cell
+                        py0 = qr_y + 26 + r * cell
+                        d.rectangle((px0, py0, px0 + cell - 3, py0 + cell - 3), fill=(24, 28, 36))
+            d.text((qr_x + 22, qr_y + qr_sz + 20), "手机 App 扫一扫确认登录", fill=(82, 90, 104), font=f_xs)
+
+            # Password input fields on right
+            fx = qr_x + qr_sz + 76
+            fw = max(280, w - pad_x - 56 - fx)
+            d.text((fx, card_top + 180), "账号 / 邮箱", fill=(50, 58, 70), font=f_sm)
+            d.rounded_rectangle((fx, card_top + 220, fx + fw, card_top + 286), radius=10, fill=(250, 251, 252), outline=(196, 203, 214), width=2)
+            d.text((fx + 20, card_top + 239), "仅存本机密库 · 不经模型", fill=(138, 146, 160), font=f_sm)
+            d.text((fx, card_top + 314), "密码 / 二次验证码", fill=(50, 58, 70), font=f_sm)
+            d.rounded_rectangle((fx, card_top + 354, fx + fw, card_top + 420), radius=10, fill=(250, 251, 252), outline=(196, 203, 214), width=2)
+            d.rounded_rectangle((fx, card_top + 456, fx + min(260, fw), card_top + 522), radius=10, fill=accent)
+            d.text((fx + 62, card_top + 474), "登录并托管", fill=(255, 255, 255), font=f_md)
+        else:
+            d.text((pad_x + 56, card_top + 48), title or "隔离云端浏览器 · 零 CDP 物理渲染", fill=(18, 22, 28), font=f_lg)
+            d.text((pad_x + 56, card_top + 106), (stage_hint or "纯视觉像素感知 + XTEST 拟人键鼠 · 无自动化调试协议注入")[:62], fill=(95, 103, 118), font=f_sm)
+            d.line((pad_x + 56, card_top + 158, w - pad_x - 56, card_top + 158), fill=(228, 232, 238), width=2)
+
+            body_lines = lines or [
+                "当前站点处于安全隔离视窗，可随时点击「我来接管」直接点击、滚轮或拖动滑块。",
+                "高风险动作（发帖、回复、发私信、发邮件）执行前自动挂起等待对话内安全审批。",
+            ]
+            yy = card_top + 194
+            for idx_ln, ln in enumerate(body_lines[:4]):
+                fill_bg = (254, 248, 236) if idx_ln == 2 else (246, 247, 250)
+                out_bg = (239, 208, 148) if idx_ln == 2 else (222, 227, 235)
+                txt_fg = (138, 82, 8) if idx_ln == 2 else (36, 42, 52)
+                d.rounded_rectangle((pad_x + 56, yy, w - pad_x - 56, yy + 96), radius=12, fill=fill_bg, outline=out_bg, width=2)
+                d.text((pad_x + 84, yy + 31), ln[:50], fill=txt_fg, font=f_md)
+                yy += 118
+
+            # Realistic interactive publish / verification bar at bottom
+            if mode == "verify":
+                sx0, sy0, sx1 = pad_x + 56, min(card_bot - 120, yy + 24), min(w - pad_x - 56, pad_x + 680)
+                d.rounded_rectangle((sx0, sy0, sx1, sy0 + 72), radius=12, fill=(242, 244, 247), outline=(196, 203, 214), width=2)
+                d.rounded_rectangle((sx0 + 8, sy0 + 8, sx0 + 96, sy0 + 64), radius=9, fill=(255, 255, 255), outline=(136, 145, 162), width=2)
+                d.text((sx0 + 124, sy0 + 21), "请按住滑块拖动至右侧完成验证", fill=(86, 95, 110), font=f_md)
+            else:
+                bx1 = w - pad_x - 56
+                by0 = min(card_bot - 118, yy + 20)
+                d.rounded_rectangle((bx1 - 240, by0, bx1, by0 + 68), radius=12, fill=(24, 24, 27))
+                d.text((bx1 - 190, by0 + 19), "等待审批后发布", fill=(255, 255, 255), font=f_sm)
+
+        # Clean status footer
+        d.text((pad_x, h - 46), f"Zero-CDP X11 Display · {w}x{h} · Host-Only Vault", fill=(116, 124, 138), font=f_xs)
+        self._img = img
+        self._seq += 1

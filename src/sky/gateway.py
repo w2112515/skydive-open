@@ -7,6 +7,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,14 @@ from .rescue import normalize_public_base_url
 from .scheduler import SkyServiceEngine
 from .tasks import TaskStore
 from .ui import render_console_html, render_rescue_html
+from .workspace import WorkspaceCoordinator
+from .workspace_ui import render_workspace_html
+
+
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
 
 
 def create_gateway_server(
@@ -33,6 +43,7 @@ def create_gateway_server(
     rescue_ttl_seconds: float = 900.0,
     admin_token: str | None = None,
     require_auth: bool = True,
+    access_passcode: str | None = None,
     backend: str | None = None,
     planner_factory=None,
     decision_factory=None,
@@ -56,9 +67,22 @@ def create_gateway_server(
     ).start()
     mcp = SkyMcpDispatcher(engine, allow_local_paths=False)
     master_admin = admin_token or os.environ.get("SKY_ADMIN_TOKEN")
+    ws = WorkspaceCoordinator(
+        engine,
+        require_auth=require_auth,
+        owner_passcode=access_passcode,
+    )
+    engine.workspace = ws
 
     class GatewayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
         def log_message(self, *args):  # noqa: D401
             pass
@@ -81,12 +105,16 @@ def create_gateway_server(
             *,
             extra_headers: dict[str, str] | None = None,
         ) -> None:
-            raw = body.encode("utf-8") if isinstance(body, str) else body
+            raw = b"" if code in (204, 304) else (body.encode("utf-8") if isinstance(body, str) else body)
             self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(raw)))
+            if code not in (204, 304):
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if ctype.startswith("text/html"):
+                self.send_header("X-Frame-Options", "SAMEORIGIN")
+                self.send_header("Referrer-Policy", "no-referrer")
             cors_orig = self._allowed_cors_origin()
             if cors_orig:
                 self.send_header("Access-Control-Allow-Origin", cors_orig)
@@ -130,6 +158,26 @@ def create_gateway_server(
                 return auth[7:].strip()
             return self.headers.get("X-Sky-Api-Key") or self.headers.get("X-Sky-Token")
 
+        def _resolve_ws_session(self) -> dict[str, Any] | None:
+            cookie_hdr = self.headers.get("Cookie") or ""
+            sess = ws.gate.verify_cookie(cookie_hdr)
+            if sess is not None:
+                return sess
+            tok = self._extract_bearer()
+            if master_admin and tok == master_admin:
+                return {"role": "owner", "tenant_id": self.headers.get("X-Sky-Tenant") or "default", "label": "主人工作台", "via_bearer": True}
+            rec = store.authenticate_api_key(tok)
+            if rec:
+                return {"role": "owner", "tenant_id": str(rec["id"]), "label": str(rec.get("name") or "成员"), "via_bearer": True}
+            if not ws.gate.passcode_required():
+                return {"role": "owner", "tenant_id": "default", "label": "主人工作台", "via_open_dev": True}
+            return None
+
+        def _require_ws_csrf_if_cookie(self, sess: dict[str, Any]) -> bool:
+            if sess.get("via_bearer") or sess.get("via_open_dev"):
+                return True
+            return (self.headers.get("X-Sky-Workspace") or "").strip() == "1"
+
         def _resolve_tenant(self) -> str | None:
             tok = self._extract_bearer()
             if master_admin and tok == master_admin:
@@ -137,7 +185,7 @@ def create_gateway_server(
             rec = store.authenticate_api_key(tok)
             if rec:
                 return str(rec["id"])
-            if not require_auth and not tok:
+            if not require_auth and not ws.gate.passcode_required() and not tok:
                 return "default"
             return None
 
@@ -227,27 +275,206 @@ def create_gateway_server(
                     extra_headers={"Allow": "POST, OPTIONS"},
                 )
 
-            # Open-source infinite canvas direct bridge UI (`/canvas`)
+            # Open-source infinite canvas direct bridge UI (`/canvas`) — accepts API key OR valid Workspace cookie!
             if u.path == "/canvas":
                 tid = self._resolve_tenant()
                 if tid is None and (q.get("api_key") or [None])[0]:
                     rec = store.authenticate_api_key(q["api_key"][0])
                     tid = str(rec["id"]) if rec else None
                 if tid is None:
+                    ws_sess = ws.gate.verify_cookie(self.headers.get("Cookie") or "")
+                    if ws_sess is not None:
+                        tid = str(ws_sess["tenant_id"])
+                if tid is None:
                     return self._json(401, {"error": "Missing or invalid tenant API key"})
-                cfgs = generate_canvas_mcp_configs(engine.rescue.base_url)
+                req_host = (self.headers.get("Host") or "").strip()
+                if req_host and re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,120}", req_host):
+                    xf_proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+                    req_scheme = xf_proto if xf_proto in ("http", "https") else "http"
+                    req_base = f"{req_scheme}://{req_host}"
+                else:
+                    req_base = engine.rescue.base_url
+                cfgs = generate_canvas_mcp_configs(req_base)
                 return self._send(200, render_canvas_mcp_app_html({"tenant_id": tid, "configs": cfgs}), "text/html; charset=utf-8")
 
-            # Operator / tenant console
-            if u.path in ("/", "/console"):
+            # Official v1.5 Muse-style Super-Agent Web Workspace (`/` and `/app`)
+            if u.path in ("/", "/app"):
+                ws_sess = self._resolve_ws_session()
+                return self._send(
+                    200,
+                    render_workspace_html({
+                        "authenticated": ws_sess is not None,
+                        "gate": ws.gate.status_summary(is_owner=bool(ws_sess and ws_sess.get("role") == "owner")),
+                        "ai_live_enabled": bool(os.environ.get("DEEPSEEK_API_KEY")),
+                    }),
+                    "text/html; charset=utf-8",
+                )
+
+            # v1.5 Workspace API (GET)
+            if u.path == "/api/v1/workspace/bootstrap":
+                ws_sess = self._resolve_ws_session()
+                if ws_sess is None:
+                    return self._json(200, {
+                        "ok": True,
+                        "authenticated": False,
+                        "gate": ws.gate.status_summary(is_owner=False),
+                    })
+                return self._json(200, ws.bootstrap(
+                    str(ws_sess["tenant_id"]),
+                    role=str(ws_sess["role"]),
+                    label=str(ws_sess["label"]),
+                ))
+
+            if u.path.startswith("/api/v1/workspace/"):
+                ws_sess = self._resolve_ws_session()
+                if ws_sess is None:
+                    return self._json(401, {"error": "请先输入访问口令或邀请令牌"})
+                ws_tid = str(ws_sess["tenant_id"])
+
+                if u.path == "/api/v1/workspace/gate":
+                    if ws_sess.get("role") != "owner":
+                        return self._json(403, {"error": "仅工作台主人可管理访问门禁"})
+                    return self._json(200, {"ok": True, "gate": ws.gate.status_summary(is_owner=True)})
+
+                if u.path == "/api/v1/workspace/stage/state":
+                    return self._json(200, {"ok": True, "stage": ws.get_stage_state(ws_tid)})
+
+                if u.path == "/api/v1/workspace/memory":
+                    return self._json(200, ws.get_memory(ws_tid))
+
+                if u.path == "/api/v1/workspace/stage/frame":
+                    raw_seq = (q.get("seq") or ["-1"])[0]
+                    try:
+                        c_seq = int(raw_seq)
+                    except ValueError:
+                        c_seq = -1
+                    raw_wait = (q.get("wait_ms") or ["0"])[0]
+                    try:
+                        w_ms = max(0, min(1500, int(raw_wait)))
+                    except ValueError:
+                        w_ms = 0
+                    code, jpg, hdrs = ws.grab_stage_frame(ws_tid, client_seq=c_seq, wait_ms=w_ms)
+                    if code == 304:
+                        if (q.get("unchanged") or [""])[0] == "json":
+                            hdrs2 = dict(hdrs)
+                            hdrs2["X-Unchanged"] = "1"
+                            return self._send(200, b'{"unchanged":true}', "application/json; charset=utf-8", extra_headers=hdrs2)
+                        if (q.get("unchanged") or [""])[0] == "204":
+                            hdrs2 = dict(hdrs)
+                            hdrs2["X-Unchanged"] = "1"
+                            return self._send(204, b"", "text/plain; charset=utf-8", extra_headers=hdrs2)
+                        return self._send(304, b"", "image/jpeg", extra_headers=hdrs)
+                    if code == 204:
+                        return self._send(204, b"", "text/plain; charset=utf-8", extra_headers=hdrs)
+                    return self._send(200, jpg, "image/jpeg", extra_headers=hdrs)
+
+                m_thr = u.path.split("/api/v1/workspace/threads/", 1)
+                if len(m_thr) == 2:
+                    rest = m_thr[1].strip("/")
+                    if rest.endswith("/stream"):
+                        tid_s = rest.rsplit("/stream", 1)[0].strip("/")
+                        if not tid_s.isdigit():
+                            return self._json(400, {"error": "无效会话"})
+                        thr_id = int(tid_s)
+                        if store.get_workspace_thread(thr_id, tenant_id=ws_tid) is None:
+                            return self._json(404, {"error": "会话不存在"})
+                        last_eid_hdr = self.headers.get("Last-Event-ID") or (q.get("last_event_id") or ["0"])[0]
+                        try:
+                            last_eid = int(last_eid_hdr or 0)
+                        except ValueError:
+                            last_eid = 0
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Connection", "keep-alive")
+                        self.send_header("X-Accel-Buffering", "no")
+                        self.end_headers()
+                        try:
+                            self.wfile.write(b"retry: 1200\n: connected\n\n")
+                            self.wfile.flush()
+                            deadline = __import__("time").time() + 3600.0
+                            while __import__("time").time() < deadline:
+                                evs = ws.bus.wait_events(thr_id, last_eid, timeout=10.0)
+                                if not evs:
+                                    self.wfile.write(b": ping\n\n")
+                                    self.wfile.flush()
+                                    continue
+                                for ev in evs:
+                                    last_eid = int(ev["id"])
+                                    chunk = (
+                                        f"id: {last_eid}\n"
+                                        f"event: {ev['event']}\n"
+                                        f"data: {json.dumps(ev['data'], ensure_ascii=False)}\n\n"
+                                    ).encode("utf-8")
+                                    self.wfile.write(chunk)
+                                self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            pass
+                        return
+
+                    if rest.endswith("/keyframes"):
+                        tid_s = rest.rsplit("/keyframes", 1)[0].strip("/")
+                        if not tid_s.isdigit():
+                            return self._json(400, {"error": "无效会话"})
+                        thr_id = int(tid_s)
+                        if store.get_workspace_thread(thr_id, tenant_id=ws_tid) is None:
+                            return self._json(404, {"error": "会话不存在"})
+                        return self._json(200, {"ok": True, "keyframes": ws.list_thread_keyframes(thr_id, ws_tid)})
+
+                    if "/keyframes/" in rest:
+                        tid_s, kf_part = rest.split("/keyframes/", 1)
+                        tid_s = tid_s.strip("/")
+                        kf_part = kf_part.strip("/").removesuffix(".jpg")
+                        if not tid_s.isdigit() or not kf_part.isdigit():
+                            return self._json(400, {"error": "无效帧序号"})
+                        thr_id = int(tid_s)
+                        if store.get_workspace_thread(thr_id, tenant_id=ws_tid) is None:
+                            return self._json(404, {"error": "会话不存在"})
+                        jpg = ws.get_thread_keyframe_jpeg(thr_id, ws_tid, int(kf_part))
+                        if not jpg:
+                            return self._json(404, {"error": "帧不存在"})
+                        return self._send(200, jpg, "image/jpeg")
+
+                    if rest.isdigit():
+                        det = ws.get_thread_detail(int(rest), ws_tid)
+                        if det is None:
+                            return self._json(404, {"error": "会话不存在"})
+                        return self._json(200, det)
+
+                return self._json(404, {"error": "not found"})
+
+            # Operator / tenant telemetry console (`/console` remains 100% intact)
+            if u.path == "/console":
                 tid = self._resolve_tenant()
                 if tid is None and (q.get("api_key") or [None])[0]:
                     rec = store.authenticate_api_key(q["api_key"][0])
                     tid = str(rec["id"]) if rec else None
                 if tid is None:
+                    ws_sess = ws.gate.verify_cookie(self.headers.get("Cookie") or "")
+                    if ws_sess is not None and ws_sess.get("role") == "owner":
+                        tid = str(ws_sess["tenant_id"])
+                if tid is None:
                     return self._json(401, {"error": "Missing or invalid tenant API key"})
                 snap = self._console_snapshot(tid)
                 return self._send(200, render_console_html(snap), "text/html; charset=utf-8")
+
+            # `/api/v1/canvas` accepts API key OR valid Workspace cookie (read-only GET)
+            if u.path == "/api/v1/canvas":
+                tid = self._resolve_tenant()
+                if tid is None:
+                    ws_sess = ws.gate.verify_cookie(self.headers.get("Cookie") or "")
+                    if ws_sess is not None:
+                        tid = str(ws_sess["tenant_id"])
+                if tid is None:
+                    return self._json(401, {"error": "Unauthorized"})
+                return self._json(
+                    200,
+                    mcp.call_tool(
+                        "sky_canvas_bridge",
+                        {"action": (q.get("action") or ["mcp_config"])[0]},
+                        tenant_id=tid,
+                    ),
+                )
 
             # Authenticated tenant REST endpoints
             tid = self._resolve_tenant()
@@ -333,16 +560,6 @@ def create_gateway_server(
 
             if u.path == "/api/v1/quotas":
                 return self._json(200, mcp.call_tool("sky_commander_run", {"action": "get_quotas"}, tenant_id=tid))
-
-            if u.path == "/api/v1/canvas":
-                return self._json(
-                    200,
-                    mcp.call_tool(
-                        "sky_canvas_bridge",
-                        {"action": (q.get("action") or ["mcp_config"])[0]},
-                        tenant_id=tid,
-                    ),
-                )
 
             if u.path.startswith("/api/v1/artifacts/"):
                 aid = unquote(u.path.split("/api/v1/artifacts/", 1)[1].strip("/"))
@@ -516,6 +733,157 @@ def create_gateway_server(
                     return self._json(400, {"error": str(exc)})
                 return self._json(404, {"error": "unknown rescue endpoint"})
 
+            # v1.5 Workspace auth endpoints (login / logout)
+            if u.path == "/api/v1/workspace/auth/login":
+                try:
+                    body = self._read_json()
+                    client_ip = str((self.client_address or ("",))[0] or "local")
+                    res = ws.gate.login(str(body.get("secret") or body.get("passcode") or ""), client_ip=client_ip)
+                    set_ck = res.pop("set_cookie")
+                    return self._send(
+                        200,
+                        json.dumps(res, ensure_ascii=False),
+                        extra_headers={"Set-Cookie": set_ck},
+                    )
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": str(exc)})
+
+            if u.path == "/api/v1/workspace/auth/logout":
+                return self._send(
+                    200,
+                    json.dumps({"ok": True}, ensure_ascii=False),
+                    extra_headers={"Set-Cookie": ws.gate.clear_cookie()},
+                )
+
+            # v1.5 Workspace authenticated mutating endpoints (CSRF header protected for cookie sessions)
+            if u.path.startswith("/api/v1/workspace/"):
+                ws_sess = self._resolve_ws_session()
+                if ws_sess is None:
+                    return self._json(401, {"error": "请先登录工作台"})
+                if not self._require_ws_csrf_if_cookie(ws_sess):
+                    return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
+                ws_tid = str(ws_sess["tenant_id"])
+                try:
+                    body = self._read_json()
+                    if u.path == "/api/v1/workspace/gate":
+                        if ws_sess.get("role") != "owner":
+                            return self._json(403, {"error": "仅工作台主人可修改访问门禁"})
+                        g_act = str(body.get("action") or "update").lower()
+                        if g_act == "create_invite":
+                            inv = store.create_workspace_invite(
+                                str(body.get("label") or "受邀成员"),
+                                max_uses=int(body.get("max_uses") if body.get("max_uses") is not None else 1),
+                                ttl_hours=float(body.get("ttl_hours") if body.get("ttl_hours") is not None else 168.0),
+                            )
+                            inv.pop("tenant_id", None)
+                            return self._json(200, {"ok": True, "invite": inv, "gate": ws.gate.status_summary(is_owner=True)})
+                        if g_act == "revoke_invite":
+                            store.revoke_workspace_invite(str(body.get("invite_id") or ""))
+                            return self._json(200, {"ok": True, "gate": ws.gate.status_summary(is_owner=True)})
+                        updated_g = ws.gate.update_config(
+                            mode=body.get("mode"),
+                            new_passcode=body.get("new_passcode"),
+                            disable_passcode=bool(body.get("disable_passcode", False)),
+                        )
+                        return self._json(200, {"ok": True, "gate": updated_g})
+
+                    if u.path == "/api/v1/workspace/threads":
+                        t_act = str(body.get("action") or "create").lower()
+                        if t_act == "create":
+                            return self._json(200, ws.create_thread(
+                                ws_tid,
+                                title=str(body.get("title") or "新对话"),
+                                mode=str(body.get("mode") or "single"),
+                                active_profile=str(body.get("active_profile") or ""),
+                            ))
+                        thr_id = int(body["id"])
+                        if t_act == "delete":
+                            return self._json(200, ws.delete_thread(thr_id, ws_tid))
+                        if t_act == "rename":
+                            return self._json(200, ws.update_thread(thr_id, ws_tid, title=str(body.get("title") or "新对话")))
+                        if t_act == "pin":
+                            return self._json(200, ws.update_thread(thr_id, ws_tid, pinned=bool(body.get("pinned", True))))
+                        return self._json(400, {"error": f"unknown thread action: {t_act}"})
+
+                    if u.path.startswith("/api/v1/workspace/threads/"):
+                        tail = u.path.split("/api/v1/workspace/threads/", 1)[1].strip("/")
+                        if "/" not in tail:
+                            return self._json(404, {"error": "not found"})
+                        tid_s, t_op = tail.split("/", 1)
+                        if not tid_s.isdigit():
+                            return self._json(400, {"error": "无效会话"})
+                        thr_id = int(tid_s)
+                        if t_op == "messages":
+                            return self._json(200, ws.send_message(
+                                thr_id,
+                                ws_tid,
+                                str(body.get("text") or ""),
+                                mode=str(body.get("mode") or "single"),
+                                profile_name=str(body.get("profile") or ""),
+                                profiles=list(body.get("profiles") or []),
+                                channel_override=str(body.get("channel") or "auto"),
+                                planner_mode=str(body.get("planner") or "auto"),
+                            ))
+                        if t_op == "steer":
+                            return self._json(200, ws.steer_thread(thr_id, ws_tid, str(body.get("text") or "")))
+                        if t_op == "stop":
+                            return self._json(200, ws.stop_thread(thr_id, ws_tid))
+                        return self._json(404, {"error": "not found"})
+
+                    if u.path.startswith("/api/v1/workspace/approvals/") and u.path.endswith("/resolve"):
+                        aid = u.path.split("/api/v1/workspace/approvals/", 1)[1].rsplit("/resolve", 1)[0].strip("/")
+                        return self._json(200, ws.resolve_approval(
+                            aid,
+                            ws_tid,
+                            action=str(body.get("action") or "reject"),
+                            edited_text=body.get("edited_text"),
+                        ))
+
+                    if u.path == "/api/v1/workspace/accounts/connect":
+                        return self._json(200, ws.connect_account(
+                            ws_tid,
+                            site=str(body.get("site") or "xiaohongshu.com"),
+                            label=str(body.get("label") or ""),
+                            os_fingerprint=str(body.get("os_fingerprint") or "macos"),
+                            proxy=str(body.get("proxy") or ""),
+                            username=str(body.get("username") or ""),
+                            password=str(body.get("password") or ""),
+                            totp_secret=str(body.get("totp_secret") or ""),
+                        ))
+                    if u.path == "/api/v1/workspace/accounts/complete-login":
+                        return self._json(200, ws.complete_account_login(ws_tid, str(body.get("account_id") or "")))
+                    if u.path == "/api/v1/workspace/accounts/delete":
+                        return self._json(200, ws.delete_account(ws_tid, str(body.get("account_id") or "")))
+
+                    if u.path == "/api/v1/workspace/pulses":
+                        return self._json(200, ws.manage_pulse(ws_tid, body))
+
+                    if u.path == "/api/v1/workspace/memory":
+                        return self._json(200, ws.update_memory(ws_tid, body))
+
+                    if u.path == "/api/v1/workspace/stage/open":
+                        return self._json(200, ws.open_stage(
+                            ws_tid,
+                            profile_name=str(body.get("account_id") or body.get("profile") or ""),
+                            site=str(body.get("site") or ""),
+                            url=str(body.get("url") or ""),
+                        ))
+                    if u.path == "/api/v1/workspace/stage/takeover":
+                        return self._json(200, ws.begin_takeover(ws_tid))
+                    if u.path == "/api/v1/workspace/stage/input":
+                        return self._json(200, ws.send_stage_input(ws_tid, body))
+                    if u.path == "/api/v1/workspace/stage/handback":
+                        return self._json(200, ws.handback_to_ai(ws_tid))
+                    if u.path == "/api/v1/workspace/stage/close":
+                        return self._json(200, ws.close_stage(ws_tid))
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": str(exc)})
+                return self._json(404, {"error": "not found"})
+
             # Admin tenant creation
             if u.path == "/api/admin/tenants":
                 tok = self._extract_bearer()
@@ -530,6 +898,25 @@ def create_gateway_server(
                 except Exception as exc:  # noqa: BLE001
                     return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
                 return self._json(201, created)
+
+            # `/api/v1/canvas` accepts API key OR valid Workspace cookie + CSRF header
+            if u.path == "/api/v1/canvas":
+                tid = self._resolve_tenant()
+                if tid is None:
+                    ws_sess = ws.gate.verify_cookie(self.headers.get("Cookie") or "")
+                    if ws_sess is not None:
+                        if (self.headers.get("X-Sky-Workspace") or "").strip() != "1":
+                            return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
+                        tid = str(ws_sess["tenant_id"])
+                if tid is None:
+                    return self._json(401, {"error": "Unauthorized"})
+                try:
+                    body = self._read_json()
+                    return self._json(200, mcp.call_tool("sky_canvas_bridge", body, tenant_id=tid))
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
 
             tid = self._resolve_tenant()
             if tid is None:
@@ -571,8 +958,6 @@ def create_gateway_server(
                     return self._json(200, mcp.call_tool("sky_leads_manage", body, tenant_id=tid))
                 if u.path == "/api/v1/checkin":
                     return self._json(200, mcp.call_tool("sky_checkin_manage", body, tenant_id=tid))
-                if u.path == "/api/v1/canvas":
-                    return self._json(200, mcp.call_tool("sky_canvas_bridge", body, tenant_id=tid))
             except PermissionError as exc:
                 return self._json(403, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -629,23 +1014,25 @@ def create_gateway_server(
                         return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
             return self._json(404, {"error": "not found"})
 
-    srv = ThreadingHTTPServer((host, port), GatewayHandler)
+    srv = _DaemonThreadingHTTPServer((host, port), GatewayHandler)
     actual_port = int(srv.server_address[1])
     engine.rescue.base_url = normalize_public_base_url(
         f"http://{host}:{actual_port}", fallback_port=actual_port
     )
+    srv.workspace = ws  # type: ignore[attr-defined]
     srv_holder.append(srv)
     return srv, engine, store
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="skydive-open Multi-Tenant SaaS Gateway & Streamable MCP Server")
+    ap = argparse.ArgumentParser(description="skydive-open Official Muse Workspace & Multi-Tenant SaaS Gateway")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--db", default=str(Path.cwd() / ".state" / "skydive.db"))
     ap.add_argument("--tenants-dir", default=str(Path.cwd() / ".tenants"))
     ap.add_argument("--max-active-slots", type=int, default=int(os.environ.get("SKY_MAX_ACTIVE_SLOTS", "2")))
     ap.add_argument("--max-rescue-slots", type=int, default=8)
+    ap.add_argument("--passcode", default=None, help="Set owner access passcode for / and /app")
     ap.add_argument("--dev-no-auth", action="store_true", help="Allow unauthenticated default tenant in local dev")
     args = ap.parse_args()
 
@@ -657,9 +1044,13 @@ def main() -> int:
         max_active_slots=args.max_active_slots,
         max_frozen_rescue_slots=args.max_rescue_slots,
         require_auth=not args.dev_no_auth,
+        access_passcode=args.passcode,
     )
     actual_port = srv.server_address[1]
-    print(f"skydive-open gateway listening on http://{args.host}:{actual_port} (MCP: POST /mcp, Console: /console)", flush=True)
+    print(f"skydive-open v1.5 listening on http://{args.host}:{actual_port} (Workspace: /app, Canvas: /canvas, Console: /console, MCP: POST /mcp)", flush=True)
+    ws_obj = getattr(srv, "workspace", None)
+    if ws_obj is not None and ws_obj.gate.generated_passcode:
+        print(f"  [Access Gate] Initial owner passcode: {ws_obj.gate.generated_passcode}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

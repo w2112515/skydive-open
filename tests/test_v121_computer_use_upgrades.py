@@ -594,17 +594,22 @@ def test_p1b_dangerous_download_firewall_and_orchestrator_host_facts(tmp_path: P
     (media_dir / "stealer.Ps1").write_text("Invoke-WebRequest", encoding="utf-8")
     (media_dir / "legacy.COM").write_bytes(b"dos-com")
     (media_dir / "crypto_miner.WASM").write_bytes(b"\x00asm")
-    os.symlink(outside_secret, media_dir / "escaped_link.txt")
-
-    removed = quarantine_dangerous_downloads(media_dir)
-    assert set(removed) == {
+    expected_removed = {
         "Update_Patch.EXE",
         "runner.appimage",
         "stealer.Ps1",
         "legacy.COM",
         "crypto_miner.WASM",
-        "escaped_link.txt",
     }
+    try:
+        os.symlink(outside_secret, media_dir / "escaped_link.txt")
+        expected_removed.add("escaped_link.txt")
+    except OSError:
+        if os.name != "nt":
+            raise
+
+    removed = quarantine_dangerous_downloads(media_dir)
+    assert set(removed) == expected_removed
     # Safe artifacts AND the external file targeted by the unlinked symlink MUST remain intact!
     assert (media_dir / "invoice.pdf").exists()
     assert (media_dir / "x.com.png").exists()
