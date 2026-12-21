@@ -419,28 +419,33 @@ class DualTierSlotManager:
                 self._cond.notify_all()
 
     def release(self, lease: DesktopSlotLease) -> None:
-        """Gracefully flush browser cookies, destroy sandbox, prune caches, and wake next queued task."""
+        """Gracefully flush browser cookies, destroy sandbox, prune caches, and THEN wake next queued task."""
         with self._cond:
             while lease.state in ("hibernating", "thawing"):
                 self._cond.wait(0.2)
-            if lease.state == "closed":
+            if lease.state in ("closing", "closed"):
                 return
             was_frozen = lease.state == "frozen_rescue"
-            lease.state = "closed"
-            self._active.pop(lease.slot_id, None)
-            self._frozen.pop(lease.slot_id, None)
-            if self._profile_leases.get(lease.profile_key) == lease.slot_id:
-                self._profile_leases.pop(lease.profile_key, None)
-            self._cond.notify_all()
+            lease.state = "closing"
 
-        if was_frozen:
-            # Must unfreeze briefly so Chromium can handle WM_DELETE_WINDOW & flush SQLite WAL cleanly!
-            self._resume_compute(lease)
-        self._teardown_sandbox(lease)
-        quarantine_dangerous_downloads(
-            self.profile_store.media_dir(lease.profile_name, tenant_id=lease.tenant_id)
-        )
-        self.profile_store.prune_volatile_caches(lease.profile_name, tenant_id=lease.tenant_id)
+        try:
+            if was_frozen:
+                # Must unfreeze briefly so Chromium/Camoufox can handle SIGTERM & flush SQLite WAL cleanly!
+                self._resume_compute(lease)
+            self._teardown_sandbox(lease)
+            quarantine_dangerous_downloads(
+                self.profile_store.media_dir(lease.profile_name, tenant_id=lease.tenant_id)
+            )
+            self.profile_store.prune_volatile_caches(lease.profile_name, tenant_id=lease.tenant_id)
+        finally:
+            with self._cond:
+                lease.state = "closed"
+                self._active.pop(lease.slot_id, None)
+                self._frozen.pop(lease.slot_id, None)
+                if self._profile_leases.get(lease.profile_key) == lease.slot_id:
+                    self._profile_leases.pop(lease.profile_key, None)
+                self._cond.notify_all()
+
         if self.backend == "docker" and self.warm_pool_size > 0 and not self._closed:
             threading.Thread(target=self.replenish_warm_pool, name="sky-warm-replenish", daemon=True).start()
 
@@ -1115,8 +1120,8 @@ class DualTierSlotManager:
             else lease.persistent_browser_dir
         )
         if lease.container_name:
-            if lease.warm_claimed:
-                # Explicitly SIGTERM detached `docker exec -d` browser inside standby container so SQLite WAL checkpoints!
+            # Always SIGTERM browser cleanly inside container (direct OR warm-standby) so Firefox/Camoufox & Chromium flush SQLite WAL cookies!
+            try:
                 subprocess.run(
                     [
                         "docker", "exec", lease.container_name,
@@ -1128,10 +1133,12 @@ class DualTierSlotManager:
                     timeout=3.0,
                     check=False,
                 )
-                self._wait_sqlite_wal_settled(active_bdir, timeout_s=2.0)
-            subprocess.run(["docker", "stop", "-t", "3", lease.container_name],
+            except Exception:  # noqa: BLE001
+                pass
+            self._wait_sqlite_wal_settled(active_bdir, timeout_s=3.0)
+            subprocess.run(["docker", "stop", "-t", "4", lease.container_name],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            self._wait_sqlite_wal_settled(active_bdir, timeout_s=1.2)
+            self._wait_sqlite_wal_settled(active_bdir, timeout_s=1.5)
             subprocess.run(["docker", "rm", "-f", lease.container_name],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             lease.container_name = None

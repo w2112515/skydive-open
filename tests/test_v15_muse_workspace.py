@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from pathlib import Path
@@ -11,11 +12,13 @@ from urllib import request as urlrequest
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from sky.gateway import create_gateway_server
 from sky.orchestrator import run_task
 from sky.planner_deepseek import DeepSeekPlanner
 from sky.slot_executor import _MockDesktop
-from sky.workspace import classify_workspace_intent
+from sky.workspace import WorkspaceService, classify_workspace_intent
 
 
 def _http_call(
@@ -1048,11 +1051,11 @@ def test_workspace_wcag_aa_contrast_and_mobile_responsive_invariants() -> None:
     light = _extract_vars(":root")
     dark = _extract_vars('html[data-theme="dark"]')
     for name, tok in (("light", light), ("dark", dark)):
-        bgs = [tok["--bg"], tok["--bg-rail"], tok["--bg-elevated"], tok["--bg-subtle"], tok["--bg-pill"]]
+        bgs = [tok["--bg"], tok["--surface"], tok["--bg-rail"], tok["--bg-elevated"], tok["--bg-subtle"], tok["--bg-pill"]]
         for fg_k in ("--ink", "--ink-2", "--ink-3"):
             for bg_v in bgs:
                 ratio = _cr(tok[fg_k], bg_v)
-                assert ratio >= 4.5, f"{name} {fg_k}={tok[fg_k]} on {bg_v} contrast={ratio:.2f} < 4.5"
+                assert ratio >= 4.6, f"{name} {fg_k}={tok[fg_k]} on {bg_v} contrast={ratio:.2f} < 4.6"
         for sem_k in ("--ok", "--warn", "--err"):
             for bg_v in bgs:
                 ratio = _cr(tok[sem_k], bg_v)
@@ -1063,5 +1066,869 @@ def test_workspace_wcag_aa_contrast_and_mobile_responsive_invariants() -> None:
 
     assert 'id="stage-scrim"' in html_src
     assert 'id="lw-approval-banner"' in html_src
+    assert 'id="turbo-toggle-btn"' in html_src
+    assert 'aria-pressed="false"' in html_src
+    assert "开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认" in html_src
+    assert 'id="mem-turbo-switch"' in html_src
+    assert "⚡ 全自动" in html_src
+    assert "⚡ 自审通过 · 已自动执行" in html_src
+    assert "⚡ 自审拦截 · 已退回重拟" in html_src
     assert "@media (max-width: 600px)" in html_src
     assert "grid-2" in html_src and "grid-3" in html_src
+
+
+def test_turbo_mode_persistence_auto_unblock_pending_and_zero_pause_approval(tmp_path: Path, monkeypatch) -> None:
+    """Covers (1) & (2): POST /api/v1/workspace/turbo + bootstrap() + auto-unblocking pending approval + zero-pause post & reply."""
+    monkeypatch.setenv("SKY_WS_DISABLE_LIVE_LLM", "1")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    class _PostAndReplyPlanner:
+        def plan_batch(self, goal, frame, history, n=3, **kw):
+            del frame, n, kw
+            steps_done = len(history)
+            if steps_done == 0:
+                return [
+                    {"type": "click", "target": "What is happening?! text input", "approx_box": [220, 200, 620, 260], "is_text_input": True},
+                    {"type": "type", "text": "Amazon trailing FCF hit -$80.6B as AWS AI CapEx surged to $92B."},
+                    {"type": "click", "target": "Post button", "approx_box": [560, 320, 650, 360]},
+                ]
+            if steps_done < 6 and "self-reply" in goal.lower():
+                return [
+                    {"type": "click", "target": "Post your reply text input", "approx_box": [220, 380, 620, 430], "is_text_input": True},
+                    {"type": "type", "text": "Source filing (SEC EDGAR 10-K): https://www.sec.gov/ix?doc=/Archives/edgar/data/1018724"},
+                    {"type": "click", "target": "Reply button", "approx_box": [560, 450, 650, 490]},
+                ]
+            return [{"type": "done", "result": {"ok": True, "summary": "已自动完成主帖与首条回复发布"}}]
+
+        def plan(self, goal, frame, history, **kw):
+            return self.plan_batch(goal, frame, history, 1, **kw)[0]
+
+        def verify_goal(self, *a, **kw):
+            return {"done": True, "confidence": 0.99, "reason": "ok"}
+
+    srv, engine, store = create_gateway_server(
+        tmp_path / "ws_turbo_1.db",
+        tmp_path / "tenants_turbo_1",
+        host="127.0.0.1",
+        port=0,
+        max_active_slots=1,
+        access_passcode="turbo-pass-2026",
+        require_auth=True,
+        backend="mock",
+        planner_factory=_PostAndReplyPlanner,
+    )
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        st_login, hdrs_ok, _ = _http_call(
+            f"{base}/api/v1/workspace/auth/login",
+            method="POST",
+            body={"secret": "turbo-pass-2026"},
+        )
+        assert st_login == 200
+        ck = _extract_cookie_pair(hdrs_ok)
+        auth_h = {"Cookie": ck, "X-Sky-Workspace": "1"}
+
+        # Default brand-new tenant has turbo_mode == False everywhere
+        boot0 = json.loads(_http_call(f"{base}/api/v1/workspace/bootstrap", headers={"Cookie": ck})[2])
+        assert boot0["turbo_mode"] is False
+        assert boot0["memory"]["turbo_mode"] is False
+        assert "tenant_id" not in json.dumps(boot0)
+        thread_id = int(boot0["threads"][0]["id"])
+
+        # Configure strict English-only + no main-post link rules via /api/v1/workspace/memory
+        st_mem, _, mem_raw = _http_call(
+            f"{base}/api/v1/workspace/memory",
+            method="POST",
+            body={
+                "brand_voice": "Institutional equity research, 100% English, crisp numbers.",
+                "rules_md": "100% English, zero Chinese. Never put external links in the main post; place source URLs in the 1st self-reply.",
+            },
+            headers=auth_h,
+        )
+        assert st_mem == 200 and json.loads(mem_raw)["turbo_mode"] is False
+
+        #CSRF required on POST /api/v1/workspace/turbo
+        st_csrf, _, _ = _http_call(
+            f"{base}/api/v1/workspace/turbo",
+            method="POST",
+            body={"enabled": True},
+            headers={"Cookie": ck},
+        )
+        assert st_csrf == 403
+
+        # Start outbound X post while turbo_mode=False -> must pause at `awaiting_approval`
+        st_m1, _, m1_raw = _http_call(
+            f"{base}/api/v1/workspace/threads/{thread_id}/messages",
+            method="POST",
+            body={"text": "到 x.com 发布主帖", "channel": "browser", "planner": "auto"},
+            headers=auth_h,
+        )
+        assert st_m1 == 200
+        m1_asst_id = int(json.loads(m1_raw)["assistant_message"]["id"])
+
+        dl_pause = time.time() + 8.0
+        pending_apr_id = ""
+        while time.time() < dl_pause:
+            det = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{thread_id}", headers={"Cookie": ck})[2])
+            pend = [a for a in det.get("approvals") or [] if a.get("status") == "pending"]
+            if pend and det["thread"]["status"] == "awaiting_approval":
+                pending_apr_id = pend[0]["approval_id"]
+                break
+            time.sleep(0.08)
+        assert pending_apr_id, "Expected thread to pause at awaiting_approval when turbo_mode=False"
+
+        # Toggle Turbo Mode ON -> automatically self-reviews & unblocks the pending approval without manual click!
+        st_ton, _, ton_raw = _http_call(
+            f"{base}/api/v1/workspace/turbo",
+            method="POST",
+            body={"enabled": True},
+            headers=auth_h,
+        )
+        assert st_ton == 200
+        ton_obj = json.loads(ton_raw)
+        assert ton_obj["turbo_mode"] is True
+        assert ton_obj["resolved_count"] == 1
+        assert ton_obj["resolved_approvals"][0]["approval_id"] == pending_apr_id
+        assert ton_obj["resolved_approvals"][0]["status"] == "approved"
+        assert ton_obj["resolved_approvals"][0]["auto_turbo"] is True
+        assert ton_obj["resolved_approvals"][0]["meta"]["auto_turbo"] is True
+        assert ton_obj["resolved_approvals"][0]["meta"]["review_note"]
+
+        # Thread finishes `done` automatically!
+        dl_done1 = time.time() + 8.0
+        while time.time() < dl_done1:
+            det = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{thread_id}", headers={"Cookie": ck})[2])
+            m_cur = next((x for x in det["messages"] if int(x["id"]) == m1_asst_id), None)
+            if m_cur and (m_cur.get("meta") or {}).get("status") == "done":
+                assert any(s.get("phase") == "turbo_approved" for s in (m_cur.get("meta") or {}).get("steps") or []), m_cur
+                break
+            time.sleep(0.08)
+        else:
+            raise AssertionError("Paused thread did not complete after toggling Turbo Mode ON")
+
+        boot1 = json.loads(_http_call(f"{base}/api/v1/workspace/bootstrap", headers={"Cookie": ck})[2])
+        assert boot1["turbo_mode"] is True and boot1["memory"]["turbo_mode"] is True
+
+        # Now run a full Main Post + 1st Self-Reply with SEC EDGAR URL while turbo_mode=True -> ZERO pause!
+        thr2_id = json.loads(_http_call(
+            f"{base}/api/v1/workspace/threads",
+            method="POST",
+            body={"action": "create", "title": "Turbo 直发验证"},
+            headers=auth_h,
+        )[2])["thread"]["id"]
+        st_m2, _, m2_raw = _http_call(
+            f"{base}/api/v1/workspace/threads/{thr2_id}/messages",
+            method="POST",
+            body={"text": "打开 https://x.com/home 发布主帖并跟一条 self-reply 附 SEC 链接", "channel": "browser", "planner": "auto"},
+            headers=auth_h,
+        )
+        assert st_m2 == 200
+        m2_asst_id = int(json.loads(m2_raw)["assistant_message"]["id"])
+
+        saw_awaiting = False
+        dl_done2 = time.time() + 8.0
+        det2: dict[str, Any] = {}
+        while time.time() < dl_done2:
+            det2 = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{thr2_id}", headers={"Cookie": ck})[2])
+            if det2["thread"]["status"] == "awaiting_approval":
+                saw_awaiting = True
+            m_cur2 = next((x for x in det2["messages"] if int(x["id"]) == m2_asst_id), None)
+            if m_cur2 and (m_cur2.get("meta") or {}).get("status") in ("done", "blocked", "error"):
+                assert (m_cur2.get("meta") or {}).get("status") == "done", m_cur2
+                break
+            time.sleep(0.06)
+        else:
+            raise AssertionError("Turbo run did not finish")
+
+        assert saw_awaiting is False, "Turbo Mode must NOT pause at awaiting_approval on valid post + self-reply!"
+        aprs2 = det2.get("approvals") or []
+        submit_aprs2 = [a for a in aprs2 if a["action_kind"] == "outbound_submit"]
+        assert len(submit_aprs2) == 2, f"Expected 2 outbound_submit auto_turbo approvals (main post + 1st self-reply), got: {aprs2}"
+        for a_row in aprs2:
+            assert a_row["status"] == "approved"
+            assert a_row["auto_turbo"] is True
+            assert a_row["meta"]["auto_turbo"] is True
+            assert len(str(a_row["meta"].get("review_note") or "")) >= 4
+        m2_final = next(x for x in det2["messages"] if int(x["id"]) == m2_asst_id)
+        step_summaries = [s.get("summary", "") for s in (m2_final.get("meta") or {}).get("steps") or []]
+        assert any("⚡ 自审通过" in s for s in step_summaries), step_summaries
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        engine.stop()
+        store.close()
+
+
+def test_turbo_self_review_rejects_violations_feeds_back_to_planner_and_vetoes_redlines(tmp_path: Path, monkeypatch) -> None:
+    """Covers (3), (4) & Autopilot Pulse self-review: rejects 'em', Chinese leak, main-post URL, feeds critique back, and NEVER auto-approves Delete Account / 确认支付."""
+    monkeypatch.setenv("SKY_WS_DISABLE_LIVE_LLM", "1")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    observed_Rejection_histories: list[list[dict[str, Any]]] = []
+
+    class _SelfCorrectingPlanner:
+        def __init__(self) -> None:
+            self.stage = 0
+
+        def plan_batch(self, goal, frame, history, n=3, **kw):
+            del frame, n
+            if "delete_account_test" in goal:
+                if not history:
+                    return [{"type": "click", "target": "Delete Account", "approx_box": [400, 420, 560, 470]}]
+                return [{"type": "done", "result": {"ok": True}}]
+            if "payment_test" in goal:
+                if not history:
+                    return [{"type": "click", "target": "确认支付", "approx_box": [400, 420, 560, 470]}]
+                return [{"type": "done", "result": {"ok": True}}]
+            if "logout_test" in goal:
+                if not history:
+                    return [{"type": "click", "target": "Log out", "approx_box": [400, 420, 560, 470]}]
+                return [{"type": "done", "result": {"ok": True}}]
+            if "save_handle_test" in goal:
+                if not history:
+                    return [
+                        {"type": "click", "target": "Username input field", "approx_box": [220, 220, 560, 260], "is_text_input": True, "clear_first": True},
+                        {"type": "type", "text": "LineItemHQ"},
+                        {"type": "click", "target": "Save", "approx_box": [560, 320, 640, 360]},
+                    ]
+                return [{"type": "done", "result": {"ok": True, "summary": "已保存用户名"}}]
+
+            rej_errors = [
+                str((e.get("outcome") or {}).get("error") or "")
+                for e in history
+                if (e.get("outcome") or {}).get("auto_turbo") and (e.get("outcome") or {}).get("vetoed")
+            ]
+            if len(rej_errors) == 0 and not history:
+                # Attempt 1: stray 2-char broken fragment `"em"`
+                return [
+                    {"type": "click", "target": "Post text input", "approx_box": [200, 200, 620, 260], "is_text_input": True},
+                    {"type": "type", "text": "em"},
+                    {"type": "click", "target": "Post button", "approx_box": [560, 320, 650, 360]},
+                ]
+            if len(rej_errors) == 1:
+                observed_Rejection_histories.append(list(history))
+                assert "turbo_self_review_rejected:" in rej_errors[-1]
+                assert "fragment" in rej_errors[-1].lower()
+                # Attempt 2: Chinese leak under 100% English rule
+                return [
+                    {"type": "click", "target": "Post text input", "approx_box": [200, 200, 620, 260], "is_text_input": True, "clear_first": True},
+                    {"type": "type", "text": "亚马逊自由现金流因资本开支激增转为负值"},
+                    {"type": "click", "target": "Post button", "approx_box": [560, 320, 650, 360]},
+                ]
+            if len(rej_errors) == 2:
+                observed_Rejection_histories.append(list(history))
+                assert "Chinese characters" in rej_errors[-1] and "100% English" in rej_errors[-1]
+                assert "TURBO SELF-REVIEW REJECTED" in str(kw.get("hint") or "")
+                # Attempt 3: External URL in main X post
+                return [
+                    {"type": "click", "target": "Post text input", "approx_box": [200, 200, 620, 260], "is_text_input": True, "clear_first": True},
+                    {"type": "type", "text": "Amazon trailing FCF hit -$80.6B: https://www.sec.gov/edgar"},
+                    {"type": "click", "target": "Post button", "approx_box": [560, 320, 650, 360]},
+                ]
+            already_posted_clean = any(
+                (e.get("action") or {}).get("target") == "Post button" and not (e.get("outcome") or {}).get("vetoed")
+                for e in history
+            )
+            if len(rej_errors) == 3 and not already_posted_clean:
+                observed_Rejection_histories.append(list(history))
+                assert "external URL in main X post" in rej_errors[-1]
+                # Attempt 4: Clean compliant 100% English main post without external URL!
+                return [
+                    {"type": "click", "target": "Post text input", "approx_box": [200, 200, 620, 260], "is_text_input": True, "clear_first": True},
+                    {"type": "type", "text": "Amazon trailing 12M free cash flow flipped to -$80.6B after $92B in AI infrastructure CapEx."},
+                    {"type": "click", "target": "Post button", "approx_box": [560, 320, 650, 360]},
+                ]
+            return [{"type": "done", "result": {"ok": True, "summary": "自审纠偏后已成功发布纯英文主帖"}}]
+
+        def plan(self, goal, frame, history, **kw):
+            return self.plan_batch(goal, frame, history, 1, **kw)[0]
+
+        def verify_goal(self, *a, **kw):
+            return {"done": True, "confidence": 0.99, "reason": "ok"}
+
+    reviewer_calls: list[dict[str, Any]] = []
+
+    def _custom_chief_editor(ctx: dict[str, Any]) -> dict[str, Any]:
+        reviewer_calls.append(ctx)
+        return {"approved": True, "reason": "主编模型复核通过：全英文财务拆解表达完整"}
+
+    srv, engine, store = create_gateway_server(
+        tmp_path / "ws_turbo_2.db",
+        tmp_path / "tenants_turbo_2",
+        host="127.0.0.1",
+        port=0,
+        max_active_slots=1,
+        access_passcode="turbo-audit-2026",
+        require_auth=True,
+        backend="mock",
+        planner_factory=_SelfCorrectingPlanner,
+        turbo_reviewer=_custom_chief_editor,
+    )
+    assert isinstance(srv.workspace, WorkspaceService)  # type: ignore[attr-defined]
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        _, hdrs_ok, _ = _http_call(
+            f"{base}/api/v1/workspace/auth/login",
+            method="POST",
+            body={"secret": "turbo-audit-2026"},
+        )
+        ck = _extract_cookie_pair(hdrs_ok)
+        auth_h = {"Cookie": ck, "X-Sky-Workspace": "1"}
+
+        _http_call(
+            f"{base}/api/v1/workspace/memory",
+            method="POST",
+            body={
+                "brand_voice": "English-only institutional teardown",
+                "rules_md": "Write 100% English (zero Chinese). Never put external links in the main post.",
+                "turbo_mode": True,
+            },
+            headers=auth_h,
+        )
+        ws: WorkspaceService = srv.workspace  # type: ignore[attr-defined]
+
+        # Direct unit checks on placeholder/secret leaks & redline targets
+        r_leak = ws.review_outbound_with_turbo("default", {
+            "action_kind": "outbound_submit",
+            "site": "x.com",
+            "target_label": "Post",
+            "proposed_text": "Check my key sk-live123456789 and {{UNREPLACED}}",
+        })
+        assert r_leak["decision"] == "rejected"
+        # Hyphenated finance word `risk-adjusted` must NOT false-positive on `sk-`!
+        r_finance = ws.review_outbound_with_turbo("default", {
+            "action_kind": "outbound_submit",
+            "site": "x.com",
+            "target_label": "Post",
+            "proposed_text": "Amazon's risk-adjusted FCF yield compressed sharply in Q4.",
+        })
+        assert r_finance["decision"] == "approved"
+        # Save @username handle is eligible for Turbo Self-Review
+        r_handle = ws.review_outbound_with_turbo("default", {
+            "action_kind": "outbound_submit",
+            "site": "x.com",
+            "target_label": "Save",
+            "proposed_text": "LineItemHQ",
+        })
+        assert r_handle["decision"] == "approved"
+        for danger_lbl in ("Delete Account", "注销账号", "Log out", "退出登录", "Checkout", "Place order", "确认支付", "立即付款", "Disable 2FA"):
+            r_red = ws.review_outbound_with_turbo("default", {
+                "action_kind": "outbound_submit",
+                "site": "x.com",
+                "target_label": danger_lbl,
+                "proposed_text": "test",
+            })
+            assert r_red["decision"] == "manual_required", f"Redline {danger_lbl} was NOT manual_required: {r_red}"
+
+        # End-to-end self-correction run: 3 rejections ('em', Chinese, main-post URL) -> 4th clean English post approved!
+        boot = json.loads(_http_call(f"{base}/api/v1/workspace/bootstrap", headers={"Cookie": ck})[2])
+        tid1 = int(boot["threads"][0]["id"])
+        st_run, _, run_raw = _http_call(
+            f"{base}/api/v1/workspace/threads/{tid1}/messages",
+            method="POST",
+            body={"text": "打开 https://x.com/compose/post 发布今日财务拆解主帖", "channel": "browser", "planner": "auto"},
+            headers=auth_h,
+        )
+        assert st_run == 200
+        asst_id = int(json.loads(run_raw)["assistant_message"]["id"])
+
+        dl = time.time() + 10.0
+        det_final: dict[str, Any] = {}
+        while time.time() < dl:
+            det_final = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{tid1}", headers={"Cookie": ck})[2])
+            assert det_final["thread"]["status"] != "awaiting_approval"
+            m_c = next((x for x in det_final["messages"] if int(x["id"]) == asst_id), None)
+            if m_c and (m_c.get("meta") or {}).get("status") in ("done", "blocked", "error"):
+                assert (m_c.get("meta") or {}).get("status") == "done", m_c
+                break
+            time.sleep(0.08)
+        else:
+            raise AssertionError("Self-correcting Turbo run did not complete")
+
+        assert len(observed_Rejection_histories) == 3
+        aprs_all = det_final.get("approvals") or []
+        assert [a["status"] for a in aprs_all] == ["rejected", "rejected", "rejected", "approved"]
+        assert all(a["meta"].get("auto_turbo") is True for a in aprs_all)
+        assert aprs_all[-1]["meta"]["review_note"] == "主编模型复核通过：全英文财务拆解表达完整"
+        assert len(reviewer_calls) >= 1  # Layer-2 reviewer only invoked after Layer-1 passed!
+
+        # Background 7x24 Autopilot Pulse (`scheduler.py`) also enforces `review_outbound_with_turbo`!
+        prof_p = ws._ensure_profile("default", "x_pulse_acct", "x.com", "https://x.com/home")
+        store.upsert_roster_account(tenant_id="default", profile=prof_p.name, site="x.com", stage="active")
+        mid = store.create_mission(
+            tenant_id="default",
+            profile=prof_p.name,
+            site="x.com",
+            goal="Publish X pulse analysis",
+            interval_min_s=600,
+            interval_max_s=900,
+            active_hour_start=0,
+            active_hour_end=24,
+            timezone_id="UTC",
+            wake_immediately=True,
+        )
+        spawned_tids = store.trigger_due_missions(time.time(), tenant_id="default")
+        assert len(spawned_tids) == 1
+        pulse_tid = spawned_tids[0]
+        dl_pulse = time.time() + 10.0
+        while time.time() < dl_pulse:
+            p_row = store.get(pulse_tid, tenant_id="default")
+            if p_row and p_row["status"] in ("done", "blocked", "failed"):
+                assert p_row["status"] == "done", p_row
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(f"Autopilot pulse #{mid} task {pulse_tid} did not finish")
+        pulse_steps = store.list_steps(pulse_tid)
+        vetoed_pulse_steps = []
+        for s in pulse_steps:
+            raw_out = s.get("outcome")
+            out_d = json.loads(raw_out) if isinstance(raw_out, str) and raw_out else (raw_out if isinstance(raw_out, dict) else {})
+            if out_d.get("auto_turbo") and out_d.get("vetoed"):
+                vetoed_pulse_steps.append(out_d)
+        assert len(vetoed_pulse_steps) == 3, f"Expected 3 self-review rejections before clean publish in pulse, got: {pulse_steps}"
+
+        # Profile `Save` handle end-to-end auto-approval under Turbo Mode (zero pause!)
+        tid_save = json.loads(_http_call(
+            f"{base}/api/v1/workspace/threads",
+            method="POST",
+            body={"action": "create", "title": "Save-Handle"},
+            headers=auth_h,
+        )[2])["thread"]["id"]
+        asst_save = int(json.loads(_http_call(
+            f"{base}/api/v1/workspace/threads/{tid_save}/messages",
+            method="POST",
+            body={"text": "打开 https://x.com/settings/screen_name 执行 save_handle_test", "channel": "browser", "planner": "auto"},
+            headers=auth_h,
+        )[2])["assistant_message"]["id"])
+        dl_s = time.time() + 8.0
+        det_s: dict[str, Any] = {}
+        while time.time() < dl_s:
+            det_s = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{tid_save}", headers={"Cookie": ck})[2])
+            assert det_s["thread"]["status"] != "awaiting_approval"
+            m_s = next((x for x in det_s["messages"] if int(x["id"]) == asst_save), None)
+            if m_s and (m_s.get("meta") or {}).get("status") in ("done", "blocked", "error"):
+                assert (m_s.get("meta") or {}).get("status") == "done", m_s
+                break
+            time.sleep(0.08)
+        else:
+            raise AssertionError("Profile Save handle run did not complete")
+        assert any(a["status"] == "approved" and a["meta"].get("auto_turbo") is True for a in (det_s.get("approvals") or []))
+
+        # Hard Redline live thread check: `Delete Account`, `确认支付`, and `Log out` MUST pause at `awaiting_approval` even when turbo_mode=True!
+        for slug, prompt_danger, expected_lbl in (
+            ("del", "打开 https://x.com/settings 执行 delete_account_test", "Delete Account"),
+            ("pay", "打开 https://shop.example.com 执行 payment_test", "确认支付"),
+            ("out", "打开 https://x.com/logout 执行 logout_test", "Log out"),
+        ):
+            tid_d = json.loads(_http_call(
+                f"{base}/api/v1/workspace/threads",
+                method="POST",
+                body={"action": "create", "title": f"Redline-{slug}"},
+                headers=auth_h,
+            )[2])["thread"]["id"]
+            _http_call(
+                f"{base}/api/v1/workspace/threads/{tid_d}/messages",
+                method="POST",
+                body={"text": prompt_danger, "channel": "browser", "planner": "auto"},
+                headers=auth_h,
+            )
+            dl_r = time.time() + 8.0
+            paused_apr = None
+            while time.time() < dl_r:
+                det_r = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{tid_d}", headers={"Cookie": ck})[2])
+                pend_r = [a for a in det_r.get("approvals") or [] if a.get("status") == "pending"]
+                if pend_r and det_r["thread"]["status"] == "awaiting_approval":
+                    paused_apr = pend_r[0]
+                    break
+                time.sleep(0.08)
+            assert paused_apr is not None, f"Redline {expected_lbl} failed to pause in awaiting_approval!"
+            assert expected_lbl.lower() in paused_apr["target_label"].lower()
+            # Re-toggling Turbo ON must STILL refuse to auto-approve the pending destructive/payment approval!
+            ton_again = json.loads(_http_call(
+                f"{base}/api/v1/workspace/turbo",
+                method="POST",
+                body={"enabled": True},
+                headers=auth_h,
+            )[2])
+            assert ton_again["resolved_count"] == 0
+            # Reject manually to clean up thread
+            _http_call(
+                f"{base}/api/v1/workspace/approvals/{paused_apr['approval_id']}/resolve",
+                method="POST",
+                body={"action": "reject"},
+                headers=auth_h,
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        engine.stop()
+        store.close()
+
+
+def test_passcode_enabled_under_dev_no_auth_gates_console_canvas_and_api(tmp_path: Path, monkeypatch) -> None:
+    """Covers (5): `/console`, `/canvas`, and `/api/v1/*` enforce gate when passcode is enabled EVEN IF `require_auth=False` (`--dev-no-auth`)."""
+    monkeypatch.setenv("SKY_WS_DISABLE_LIVE_LLM", "1")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    db_file = tmp_path / "ws_gate_8775.db"
+    t_dir = tmp_path / "tenants_gate_8775"
+
+    # Launch with `require_auth=False` (`--dev-no-auth`) AND `access_passcode="pass-8775"`
+    srv, engine, store = create_gateway_server(
+        db_file,
+        t_dir,
+        host="127.0.0.1",
+        port=0,
+        max_active_slots=1,
+        admin_token="adm_8775",
+        require_auth=False,
+        access_passcode="pass-8775",
+        backend="mock",
+    )
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert srv.workspace.gate.is_passcode_enabled() is True  # type: ignore[attr-defined]
+        # Unauthenticated API/probe requests to `/console`, `/canvas`, `/api/v1/*` -> 401
+        for p in ("/console", "/canvas", "/api/v1/tasks", "/api/v1/overview", "/api/v1/canvas"):
+            st_u, _, _ = _http_call(f"{base}{p}")
+            assert st_u == 401, f"Expected 401 on {p} with passcode enabled under dev_no_auth, got {st_u}"
+
+        # Unauthenticated browser navigation (`Accept: text/html`) -> 401 rendering login gate HTML (NOT dashboard!)
+        for html_p in ("/console", "/canvas"):
+            st_h, hdrs_h, body_h = _http_call(f"{base}{html_p}", headers={"Accept": "text/html"})
+            assert st_h == 401
+            assert "text/html" in (hdrs_h.get("content-type") or "")
+            assert "gate-screen" in body_h.decode("utf-8")
+
+        # Valid Bearer token passes
+        assert _http_call(f"{base}/console", headers={"Authorization": "Bearer adm_8775"})[0] == 200
+        assert _http_call(f"{base}/canvas", headers={"Authorization": "Bearer adm_8775"})[0] == 200
+        assert _http_call(f"{base}/api/v1/tasks", headers={"Authorization": "Bearer adm_8775"})[0] == 200
+
+        # Valid Workspace login cookie passes
+        st_in, hdrs_in, _ = _http_call(
+            f"{base}/api/v1/workspace/auth/login",
+            method="POST",
+            body={"secret": "pass-8775"},
+        )
+        assert st_in == 200
+        ck = _extract_cookie_pair(hdrs_in)
+        assert _http_call(f"{base}/console", headers={"Cookie": ck})[0] == 200
+        assert _http_call(f"{base}/canvas", headers={"Cookie": ck})[0] == 200
+        assert _http_call(f"{base}/api/v1/tasks", headers={"Cookie": ck})[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        engine.stop()
+        store.close()
+
+    # Restart on the SAME DB with `require_auth=False, access_passcode=None` (simulating `--dev-no-auth` restart on a DB with stored passcode)
+    srv2, engine2, store2 = create_gateway_server(
+        db_file,
+        t_dir,
+        host="127.0.0.1",
+        port=0,
+        max_active_slots=1,
+        require_auth=False,
+        access_passcode=None,
+        backend="mock",
+    )
+    port2 = srv2.server_address[1]
+    base2 = f"http://127.0.0.1:{port2}"
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    try:
+        assert srv2.workspace.gate.is_passcode_enabled() is True  # type: ignore[attr-defined]
+        assert _http_call(f"{base2}/console")[0] == 401
+        assert _http_call(f"{base2}/canvas")[0] == 401
+        assert _http_call(f"{base2}/api/v1/tasks")[0] == 401
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+        engine2.stop()
+        store2.close()
+
+
+def test_turbo_layer2_live_deepseek_chief_editor_wire_call(tmp_path: Path, monkeypatch) -> None:
+    """Verify Layer-2 independent DeepSeek Chief-Editor call uses `effort='low'`, `max_tokens=512`, `timeout=15s`, and places `frame` as the final block."""
+    monkeypatch.setenv("SKY_WS_DISABLE_LIVE_LLM", "0")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-turbo-layer2-test")
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _fake_chat_messages(self, messages, *, system="", effort=None, max_tokens=8192, expect_json=True, _allow_rescue=True, call_kind="plan"):
+        captured_calls.append({
+            "timeout": self.timeout,
+            "messages": messages,
+            "system": system,
+            "effort": effort,
+            "max_tokens": max_tokens,
+            "expect_json": expect_json,
+            "call_kind": call_kind,
+        })
+        if len(captured_calls) == 1:
+            return '{"approved": false, "reason": "Turbo self-review rejected: composer screenshot shows truncated headline; rewrite full sentence."}'
+        return '{"approved": true, "reason": "内容完整合规，符合工作区规则"}'
+
+    monkeypatch.setattr(DeepSeekPlanner, "_chat_messages", _fake_chat_messages)
+
+    srv, engine, store = create_gateway_server(
+        tmp_path / "ws_layer2.db",
+        tmp_path / "tenants_layer2",
+        host="127.0.0.1",
+        port=0,
+        max_active_slots=1,
+        require_auth=False,
+        backend="mock",
+    )
+    try:
+        ws: WorkspaceService = srv.workspace  # type: ignore[attr-defined]
+        ws.update_memory("default", {
+            "brand_voice": "100% English institutional research",
+            "rules_md": "100% English, zero Chinese. Never put external links in the main post.",
+            "turbo_mode": True,
+        })
+        sample_jpg = _MockDesktop(640, 360).get_frame(fmt="jpeg")
+
+        # 1st call: Layer-2 Chief-Editor rejects with specific feedback
+        rev1 = ws.review_outbound_with_turbo({
+            "tenant_id": "default",
+            "goal": "Publish Amazon FCF teardown",
+            "action_kind": "outbound_submit",
+            "site": "x.com",
+            "target_label": "Post",
+            "proposed_text": "Amazon trailing FCF hit -$80.6B in Q4.",
+            "planner": "auto",
+            "frame": sample_jpg,
+        })
+        assert rev1["decision"] == "rejected"
+        assert "truncated headline" in rev1["reason"]
+        assert len(captured_calls) == 1
+        c0 = captured_calls[0]
+        assert c0["timeout"] == 15.0
+        assert c0["effort"] == "low"
+        assert c0["max_tokens"] == 512
+        # Verify Append-Only Rule #3: image block is strictly the LAST block of the message!
+        blocks = c0["messages"][0]["content"]
+        assert blocks[0]["type"] == "text"
+        assert blocks[-1]["type"] in ("image", "image_url")
+
+        # 2nd call: Layer-2 Chief-Editor approves
+        rev2 = ws.review_outbound_with_turbo("default", {
+            "goal": "Publish Amazon FCF teardown",
+            "action_kind": "outbound_submit",
+            "site": "x.com",
+            "target_label": "Post",
+            "proposed_text": "Amazon trailing 12M free cash flow hit -$80.6B after $92B AI CapEx.",
+            "planner": "auto",
+            "frame": sample_jpg,
+        })
+        assert rev2["decision"] == "approved"
+        assert len(captured_calls) == 2
+
+        # 3rd call (`outbound_draft` pre-typing): MUST NOT attach pre-type empty-input screenshot to LLM!
+        rev3 = ws.review_outbound_with_turbo("default", {
+            "goal": "Reply with SEC filing breakdown",
+            "action_kind": "outbound_draft",
+            "site": "x.com",
+            "target_label": "Reply composer",
+            "proposed_text": "Full 10-K CapEx footnote is in Table 4.",
+            "planner": "auto",
+            "frame": sample_jpg,
+        })
+        assert rev3["decision"] == "approved"
+        assert len(captured_calls) == 3
+        c2 = captured_calls[2]
+        assert isinstance(c2["messages"][0]["content"], str)
+        assert "Pre-typing draft check" in c2["messages"][0]["content"]
+    finally:
+        srv.server_close()
+        engine.stop()
+        store.close()
+
+
+def test_stage_b_audit_adversarial_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Covers Stage-B audit findings #1-#4: SKILL.md §7.4 regexes, URL/profile `is_x_site` resolution, pending unblock `steps_log`, and `/gate/login` alias."""
+    monkeypatch.setenv("SKY_WS_DISABLE_LIVE_LLM", "1")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    class _XProfileEnglishPromptPlanner:
+        def plan_batch(self, goal, frame, history, n=3, **kw):
+            del goal, frame, n, kw
+            rej = [e for e in history if (e.get("outcome") or {}).get("auto_turbo") and (e.get("outcome") or {}).get("vetoed")]
+            if not history:
+                # Main post with URL on X profile even when prompt omitted "x.com"!
+                return [
+                    {"type": "click", "target": "Post text input", "approx_box": [200, 200, 620, 260], "is_text_input": True},
+                    {"type": "type", "text": "Amazon FCF flipped negative: https://www.sec.gov/edgar"},
+                    {"type": "click", "target": "Post button", "approx_box": [560, 320, 650, 360]},
+                ]
+            if len(rej) >= 1 and not any((e.get("action") or {}).get("target") == "Post button" and not (e.get("outcome") or {}).get("vetoed") for e in history):
+                return [
+                    {"type": "click", "target": "Post text input", "approx_box": [200, 200, 620, 260], "is_text_input": True, "clear_first": True},
+                    {"type": "type", "text": "Amazon trailing 12M free cash flow flipped to -$80.6B on AI CapEx."},
+                    {"type": "click", "target": "Post button", "approx_box": [560, 320, 650, 360]},
+                ]
+            return [{"type": "done", "result": {"ok": True, "summary": "已按规则发布无外链主帖"}}]
+
+        def plan(self, goal, frame, history, **kw):
+            return self.plan_batch(goal, frame, history, 1, **kw)[0]
+
+        def verify_goal(self, *a, **kw):
+            return {"done": True, "confidence": 0.99, "reason": "ok"}
+
+    srv, engine, store = create_gateway_server(
+        tmp_path / "ws_stage_b.db",
+        tmp_path / "tenants_stage_b",
+        host="127.0.0.1",
+        port=0,
+        max_active_slots=1,
+        access_passcode="stage-b-pass",
+        require_auth=True,
+        backend="mock",
+        planner_factory=_XProfileEnglishPromptPlanner,
+    )
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # Bug #4: `/api/v1/workspace/gate/login` and `/api/v1/workspace/gate/logout` aliases
+        st_gl, hdrs_gl, raw_gl = _http_call(
+            f"{base}/api/v1/workspace/gate/login",
+            method="POST",
+            body={"passcode": "stage-b-pass"},
+        )
+        assert st_gl == 200 and json.loads(raw_gl)["ok"] is True
+        ck = _extract_cookie_pair(hdrs_gl)
+        assert ck.startswith("sky_ws_session=")
+        auth_h = {"Cookie": ck, "X-Sky-Workspace": "1"}
+
+        # Bug #1: Exact SKILL.md §7.4 `rules_md` & `#101` `brand_voice` ("100% idiomatic US English" + "main X post" + "(SEC EDGAR, Wayback Machine, official docs) in the 1st self-reply")
+        ws: WorkspaceService = srv.workspace  # type: ignore[attr-defined]
+        ws.update_memory("default", {
+            "brand_voice": "Sharp, institutional, number-first financial & tech business analyst writing 100% idiomatic US English.",
+            "rules_md": "- Language: Write strictly in 100% idiomatic US English (zero Chinese).\n- Link Rule: Never put external links in the main X post; put primary-source URLs (SEC EDGAR, Wayback Machine, official docs) in the 1st self-reply immediately after publishing.",
+            "turbo_mode": False,
+        })
+        assert ws.review_outbound_with_turbo("default", {
+            "action_kind": "outbound_submit",
+            "site": "https://x.com/compose/post",
+            "target_label": "Post",
+            "proposed_text": "中文泄露测试",
+        })["decision"] == "rejected"
+
+        # Bug #2: URL-form `site` (`https://x.com/compose/post` & `x.com/home`) catches main-post external URL!
+        for url_site in ("https://x.com/compose/post", "x.com/home", "https://www.twitter.com/home"):
+            r_u = ws.review_outbound_with_turbo("default", {
+                "action_kind": "outbound_submit",
+                "site": url_site,
+                "target_label": "Post",
+                "proposed_text": "Amazon FCF breakdown https://www.sec.gov/edgar",
+            })
+            assert r_u["decision"] == "rejected" and "external URL in main X post" in r_u["reason"], (url_site, r_u)
+
+        # Bug #3b: Pending approval unblocked by `POST /api/v1/workspace/turbo` records `turbo_approved` in persisted `steps`!
+        prof_x = ws._ensure_profile("default", "x_49ec", "x.com", "https://x.com/i/flow/login")
+        store.upsert_roster_account(tenant_id="default", profile=prof_x.name, site="x.com", handle="X Work", stage="active")
+        # First create a thread & run with `turbo_mode=False` so it pauses on `outbound_submit`
+        tid_p = json.loads(_http_call(
+            f"{base}/api/v1/workspace/threads",
+            method="POST",
+            body={"action": "create", "title": "Pending-Steps-Check"},
+            headers=auth_h,
+        )[2])["thread"]["id"]
+        # Use clean draft by pre-seeding turbo=True for self-correction test AFTER we test pending unblock:
+        # Here, first test `profile="x_49ec"` with English prompt omitting "x.com" when `turbo_mode=True`!
+        _http_call(f"{base}/api/v1/workspace/turbo", method="POST", body={"enabled": True}, headers=auth_h)
+        send_res = json.loads(_http_call(
+            f"{base}/api/v1/workspace/threads/{tid_p}/messages",
+            method="POST",
+            body={
+                "text": "Open composer and publish today's Amazon FCF teardown",
+                "profile": "x_49ec",
+                "channel": "browser",
+                "planner": "auto",
+            },
+            headers=auth_h,
+        )[2])
+        assert send_res["route"]["site"] == "x.com"
+        asst_x_id = int(send_res["assistant_message"]["id"])
+        dl = time.time() + 10.0
+        det_x: dict[str, Any] = {}
+        while time.time() < dl:
+            det_x = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{tid_p}", headers={"Cookie": ck})[2])
+            mx = next((m for m in det_x["messages"] if int(m["id"]) == asst_x_id), None)
+            if mx and (mx.get("meta") or {}).get("status") in ("done", "blocked", "error"):
+                assert (mx.get("meta") or {}).get("status") == "done", mx
+                break
+            time.sleep(0.08)
+        else:
+            raise AssertionError("X profile English prompt run did not complete")
+        # Must have rejected the URL main post first, then approved the clean English main post!
+        assert [a["status"] for a in det_x["approvals"]] == ["rejected", "approved"]
+
+        # Stage-C Finding #1: Zero raw English planner prose in `target_label` / `⚡ 自审通过` receipts!
+        import re
+        from sky.workspace import _humanize_target_label, _is_plain_input_focus_label
+
+        assert _is_plain_input_focus_label("What's happening? text editor placeholder area at top-left of composer modal") is True
+        assert _humanize_target_label(
+            "What's happening? text editor placeholder area at top-left of composer modal",
+            action_kind="outbound_draft",
+        ) == "发帖输入框"
+        assert _humanize_target_label(
+            "solid black pill Reply button at bottom-right of modal",
+            action_kind="outbound_submit",
+        ) == "回复"
+        assert _humanize_target_label(
+            "red Delete button in confirmation dialog",
+            action_kind="outbound_submit",
+        ) == "删除内容"
+        assert _humanize_target_label(
+            "Save button at top-right of Edit profile modal",
+            action_kind="outbound_submit",
+        ) == "保存"
+        assert _humanize_target_label(
+            "primary action widget inside dialog window",
+            action_kind="outbound_submit",
+        ) == "外发操作"
+        assert _humanize_target_label(
+            "editable rich-text region inside modal window",
+            action_kind="outbound_draft",
+        ) == "填写草稿"
+        assert _humanize_target_label("Reply/Repost/Like", action_kind="outbound_submit") == "回复"
+        assert _humanize_target_label("Post/Publish button", action_kind="outbound_submit") == "发布内容"
+        assert _humanize_target_label("/forms/post") == "/forms/post"
+        # Even historical SQLite rows with raw English `target_label` sanitize on `get_thread_detail`!
+        raw_legacy = store.create_workspace_approval(
+            thread_id=tid_p,
+            tenant_id="default",
+            task_id=None,
+            profile="x_49ec",
+            site="x.com",
+            action_kind="outbound_draft",
+            summary="即将在 X 填入内容",
+            target_label="What's happening? text editor placeholder area at top-left of composer modal",
+            proposed_text="Amazon trailing FCF hit -$80.6B.",
+            meta={"auto_turbo": True, "review_note": "内容完整合规"},
+        )
+        store.resolve_workspace_approval(raw_legacy["approval_id"], "default", decision="approved", final_text="Amazon trailing FCF hit -$80.6B.")
+        det_sanitized = json.loads(_http_call(f"{base}/api/v1/workspace/threads/{tid_p}", headers={"Cookie": ck})[2])
+        legacy_row = next(a for a in det_sanitized["approvals"] if a["approval_id"] == raw_legacy["approval_id"])
+        assert legacy_row["target_label"] == "发帖输入框"
+        assert all(not re.search(r"[A-Za-z]{4,}", a["target_label"]) for a in det_sanitized["approvals"])
+
+        # Also test `/api/v1/workspace/gate/logout` alias
+        st_lo, hdrs_lo, _ = _http_call(f"{base}/api/v1/workspace/gate/logout", method="POST", body={}, headers=auth_h)
+        assert st_lo == 200 and "Max-Age=0" in str(hdrs_lo.get("Set-Cookie") or hdrs_lo.get("set-cookie") or "")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        engine.stop()
+        store.close()

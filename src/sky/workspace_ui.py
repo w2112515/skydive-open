@@ -34,6 +34,7 @@ def render_workspace_html(initial_state: dict[str, Any] | None = None) -> str:
 /* ===== Surface Ladder & Design Tokens (Alabaster / Obsidian) ===== */
 :root {{
   --bg: #f9f8f5;
+  --surface: #ffffff;
   --bg-rail: #f4f3ef;
   --bg-canvas: #f4f3ef;
   --bg-elevated: #ffffff;
@@ -48,7 +49,7 @@ def render_workspace_html(initial_state: dict[str, Any] | None = None) -> str:
   --specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
   --ink: #121215;
   --ink-2: #494952;
-  --ink-3: #66666f;
+  --ink-3: #5d5d67;
   --switch-off: #7b7b85;
   --cta-bg: #121215;
   --cta-fg: #f9f8f5;
@@ -79,6 +80,7 @@ def render_workspace_html(initial_state: dict[str, Any] | None = None) -> str:
 
 html[data-theme="dark"] {{
   --bg: #0b0b0e;
+  --surface: #131317;
   --bg-rail: #0f0f13;
   --bg-canvas: #0f0f13;
   --bg-elevated: #131317;
@@ -93,7 +95,7 @@ html[data-theme="dark"] {{
   --specular: inset 0 1px 0 rgba(255, 255, 255, 0.055);
   --ink: #f4f4f7;
   --ink-2: #b4b4be;
-  --ink-3: #8e8e99;
+  --ink-3: #92929e;
   --switch-off: #71717e;
   --cta-bg: #f4f4f7;
   --cta-fg: #0b0b0e;
@@ -692,6 +694,30 @@ textarea.input, #mem-voice, #mem-rules {{
   transition: background 140ms ease-out, color 140ms ease-out;
 }}
 .reopen-live-btn:hover {{ background: var(--bg-subtle); color: var(--ink); }}
+.turbo-toggle-pill {{
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--specular);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, transform 120ms ease-out;
+}}
+.turbo-toggle-pill:hover {{ background: var(--bg-subtle); color: var(--ink); }}
+.turbo-toggle-pill:active {{ transform: scale(0.97); }}
+.turbo-toggle-pill[aria-pressed="true"], .turbo-toggle-pill.active {{
+  background: var(--ok-soft);
+  border-color: var(--ok-ring);
+  color: var(--ok);
+  box-shadow: none;
+}}
 
 /* ===== Empty State (Serene Time-Aware Greeting, Zero Subtitle Clutter) ===== */
 #conv-pane.is-empty #chat-scroll {{ display: none; }}
@@ -950,7 +976,9 @@ textarea.input, #mem-voice, #mem-rules {{
   line-height: 1.3;
 }}
 .sentinel-receipt .ico {{ width: 12.5px; height: 12.5px; flex-shrink: 0; }}
+.sentinel-receipt.ok {{ color: var(--ink-2); }}
 .sentinel-receipt.ok .ico {{ color: var(--ok); }}
+.sentinel-receipt.warn {{ color: var(--warn); }}
 .sentinel-receipt-txt {{
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2304,6 +2332,10 @@ textarea.input, #mem-voice, #mem-rules {{
           <span class="tb-title" id="tb-title"></span>
         </div>
         <div class="tb-right">
+          <button type="button" class="turbo-toggle-pill" id="turbo-toggle-btn" aria-pressed="false" title="开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认" aria-label="开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认">
+            <span class="sdot" id="turbo-dot"></span>
+            <span>⚡ 全自动</span>
+          </button>
           <button type="button" class="reopen-live-btn hidden" id="btn-reopen-live" title="展开云浏览器">
             <span class="sdot" id="reopen-dot"></span>
             <span>云浏览器</span>
@@ -2619,7 +2651,8 @@ textarea.input, #mem-voice, #mem-rules {{
     auth: Boolean(INITIAL.authenticated),
     user: null,
     gate: INITIAL.gate || {{ mode: 'owner_only' }},
-    memory: {{ brand_voice: '', rules_md: '', webhook_url: '' }},
+    turboMode: Boolean(INITIAL.turbo_mode),
+    memory: {{ brand_voice: '', rules_md: '', webhook_url: '', turbo_mode: Boolean(INITIAL.turbo_mode) }},
     memoryLoaded: false,
     space: 'chat', // 'chat' | 'identities' | 'autopilot' | 'memory'
     threads: [],
@@ -2653,6 +2686,8 @@ textarea.input, #mem-voice, #mem-rules {{
     pollAbort: null,
     inputQueue: Promise.resolve(),
     inputRefreshTimer: null,
+    pendingTextBuf: '',
+    pendingTextTimer: null,
     frameSeq: 0,
     lastBlobUrl: null,
     hasDecodedFrame: false,
@@ -2923,6 +2958,10 @@ textarea.input, #mem-voice, #mem-rules {{
       await api('/api/v1/workspace/auth/login', {{ method: 'POST', body: {{ secret: $('gate-secret').value.trim() }} }});
       $('gate-secret').value = '';
       S.auth = true;
+      if (location.pathname === '/console' || location.pathname === '/canvas') {{
+        location.reload();
+        return;
+      }}
       await bootstrap();
     }} catch (err) {{
       $('gate-err').textContent = err.message || '口令无效';
@@ -2940,6 +2979,16 @@ textarea.input, #mem-voice, #mem-rules {{
     S.auth = true;
     S.user = d.user;
     S.gate = d.gate || {{ mode: 'owner_only' }};
+    S.turboMode = Boolean(d.turbo_mode || (d.memory && d.memory.turbo_mode));
+    if (d.memory) {{
+      S.memory = {{
+        brand_voice: String(d.memory.brand_voice || ''),
+        rules_md: String(d.memory.rules_md || ''),
+        webhook_url: String(d.memory.webhook_url || ''),
+        turbo_mode: Boolean(S.turboMode),
+      }};
+    }}
+    syncTurboUI();
     S.threads = d.threads || [];
     S.accounts = d.accounts || [];
     S.pulses = d.pulses || [];
@@ -3347,7 +3396,10 @@ textarea.input, #mem-voice, #mem-rules {{
         brand_voice: String(m.brand_voice || ''),
         rules_md: String(m.rules_md || ''),
         webhook_url: String(m.webhook_url || ''),
+        turbo_mode: Boolean(m.turbo_mode),
       }};
+      S.turboMode = Boolean(m.turbo_mode);
+      syncTurboUI();
       S.memoryLoaded = true;
     }} catch (_e) {{
       S.memoryLoaded = false;
@@ -3406,6 +3458,13 @@ textarea.input, #mem-voice, #mem-rules {{
       <div class="space-hdr"><h2>记忆与偏好</h2></div>
       <section class="space-section">
         <h3>长期记忆与表达风格</h3>
+        <div class="modal-row" style="display:flex;align-items:center;justify-content:space-between;gap:14px;padding-bottom:14px;margin-bottom:14px;border-bottom:1px solid var(--hairline);">
+          <div style="min-width:0;">
+            <div style="font-size:13px;font-weight:500;color:var(--ink);">⚡ 全自动执行与独立 AI 自审</div>
+            <div style="font-size:12px;color:var(--ink-3);margin-top:2px;">开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认</div>
+          </div>
+          <button type="button" class="ios-switch" id="mem-turbo-switch" role="switch" aria-checked="${{S.turboMode ? 'true' : 'false'}}" aria-label="开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认"></button>
+        </div>
         <form id="form-memory">
           <div class="modal-row">
             <label class="field-label" for="mem-voice">品牌口吻</label>
@@ -3427,16 +3486,23 @@ textarea.input, #mem-voice, #mem-rules {{
       ${{gateHtml}}
     </div>`;
 
+    if ($('mem-turbo-switch')) {{
+      $('mem-turbo-switch').addEventListener('click', () => toggleTurboMode());
+    }}
+
     $('form-memory').addEventListener('submit', async (e) => {{
       e.preventDefault();
       const payload = {{
         brand_voice: $('mem-voice').value.trim(),
         rules_md: $('mem-rules').value.trim(),
         webhook_url: $('mem-webhook').value.trim(),
+        turbo_mode: S.turboMode,
       }};
       try {{
         const res = await api('/api/v1/workspace/memory', {{ method: 'POST', body: payload }});
-        S.memory = res.memory || payload;
+        S.memory = res.memory || res || payload;
+        if (typeof S.memory.turbo_mode === 'boolean') S.turboMode = S.memory.turbo_mode;
+        syncTurboUI();
         toast('已保存记忆设定');
       }} catch (err) {{ toast(err.message); }}
     }});
@@ -3951,6 +4017,10 @@ textarea.input, #mem-voice, #mem-rules {{
     S.threadStatus = det.thread.status || 'idle';
     S.liveActivityText = '';
     if (det.stage) S.stage = det.stage;
+    if (typeof det.turbo_mode === 'boolean') {{
+      S.turboMode = det.turbo_mode;
+      syncTurboUI();
+    }}
     if (prevTid !== tid && (!S.stage || S.stage.thread_id !== tid)) {{
       S.hasDecodedFrame = false;
       $('lw-img').removeAttribute('src');
@@ -4153,6 +4223,15 @@ textarea.input, #mem-voice, #mem-rules {{
   function renderSentinel(a) {{
     const siteLbl = (a.site && a.site !== 'generic') ? a.site : (a.platform_label || '当前站点');
     const targetLbl = a.target_label || '外发操作';
+    const isAutoTurbo = Boolean(a.auto_turbo || (a.meta && a.meta.auto_turbo));
+    if (isAutoTurbo) {{
+      const ok = (a.status === 'approved' || a.status === 'edited_approved');
+      if (ok) {{
+        return `<div class="sentinel-receipt ok turbo-receipt"><span class="sentinel-receipt-txt">⚡ 自审通过 · 已自动执行「${{esc(targetLbl)}}」</span></div>`;
+      }}
+      const rawNote = String(a.ui_note || (a.meta && a.meta.ui_note) || a.review_note || (a.meta && a.meta.review_note) || '内容需重拟').trim();
+      return `<div class="sentinel-receipt warn turbo-receipt"><span class="sentinel-receipt-txt">⚡ 自审拦截 · 已退回重拟（${{esc(rawNote)}}）</span></div>`;
+    }}
     if (a.status !== 'pending') {{
       const ok = (a.status === 'approved' || a.status === 'edited_approved');
       const verb = a.status === 'edited_approved' ? '已按修改执行' : (a.status === 'approved' ? '已确认' : '已取消');
@@ -4269,7 +4348,7 @@ textarea.input, #mem-voice, #mem-rules {{
 
       const meta = m.meta || {{}};
       const steps = Array.isArray(meta.steps) ? meta.steps : [];
-      const execSteps = steps.filter((s) => !['awaiting_approval', 'approval_resolved', 'steered', 'rescue'].includes(String(s.phase || '')));
+      const execSteps = steps.filter((s) => !['awaiting_approval', 'approval_resolved', 'turbo_approved', 'turbo_rejected', 'steered', 'rescue'].includes(String(s.phase || '')));
       const stepCountDisp = Number(meta.task_steps_count || 0) > 0
         ? Number(meta.task_steps_count)
         : (execSteps.length || steps.length);
@@ -4311,7 +4390,7 @@ textarea.input, #mem-voice, #mem-rules {{
           const kfMatch = S.keyframes.find((k) => k.step === st.step && k.phase === st.phase) || S.keyframes[idx + 1];
           const kfAttr = kfMatch ? `data-jump-kf="${{kfMatch.index}}"` : '';
           return `<button type="button" class="act-step-btn" ${{kfAttr}}>
-            <span class="sdot ${{st.phase === 'awaiting_approval' ? 'warn' : (st.phase === 'vscr_hit' ? 'ok' : '')}}"></span>
+            <span class="sdot ${{(st.phase === 'awaiting_approval' || st.phase === 'turbo_rejected') ? 'warn' : ((st.phase === 'vscr_hit' || st.phase === 'turbo_approved') ? 'ok' : '')}}"></span>
             <span class="act-step-txt">${{esc(st.summary || '执行动作')}}</span>
           </button>`;
         }}).join('');
@@ -4521,7 +4600,22 @@ textarea.input, #mem-voice, #mem-rules {{
   }}
 
   // ===== Live Stage Navigation, Direct Physical Keyboard & CJK IME Proxy =====
+  function flushPendingText() {{
+    if (S.pendingTextTimer) {{ clearTimeout(S.pendingTextTimer); S.pendingTextTimer = null; }}
+    const batch = S.pendingTextBuf;
+    if (!batch) return;
+    S.pendingTextBuf = '';
+    sendStageInput({{ kind: 'text', text: batch }});
+  }}
+  function enqueueStageText(txt) {{
+    if (!txt || !isDirectInputAllowed()) return;
+    S.pendingTextBuf += txt;
+    if (S.pendingTextBuf.length >= 24) {{ flushPendingText(); return; }}
+    if (S.pendingTextTimer) clearTimeout(S.pendingTextTimer);
+    S.pendingTextTimer = setTimeout(flushPendingText, 75);
+  }}
   function sendStageInput(payload) {{
+    if (payload && payload.kind !== 'text' && S.pendingTextBuf) flushPendingText();
     const task = S.inputQueue.then(async () => {{
       try {{
         const res = await api('/api/v1/workspace/stage/input', {{ method: 'POST', body: payload }});
@@ -4588,25 +4682,31 @@ textarea.input, #mem-voice, #mem-rules {{
     try {{ kbdProxy.focus({{ preventScroll: true }}); }} catch (_e) {{ kbdProxy.focus(); }}
   }}
   kbdProxy.addEventListener('focus', () => {{ S.kbdFocused = true; syncLiveWindow(); }});
-  kbdProxy.addEventListener('blur', () => {{ S.kbdFocused = false; syncLiveWindow(); }});
+  kbdProxy.addEventListener('blur', () => {{ flushPendingText(); S.kbdFocused = false; syncLiveWindow(); }});
   kbdProxy.addEventListener('compositionstart', () => {{ S.imeComposing = true; }});
   kbdProxy.addEventListener('compositionend', (e) => {{
     S.imeComposing = false;
     const txt = e.data || kbdProxy.value || '';
     kbdProxy.value = '';
-    if (txt && isDirectInputAllowed()) sendStageInput({{ kind: 'text', text: txt }});
+    if (txt && isDirectInputAllowed()) {{
+      if (S.pendingTextBuf) flushPendingText();
+      sendStageInput({{ kind: 'text', text: txt }});
+    }}
   }});
   kbdProxy.addEventListener('input', (e) => {{
     if (S.imeComposing || e.isComposing || (e && e.inputType === 'insertFromComposition')) return;
     const txt = kbdProxy.value;
     if (!txt) return;
     kbdProxy.value = '';
-    if (isDirectInputAllowed()) sendStageInput({{ kind: 'text', text: txt }});
+    enqueueStageText(txt);
   }});
   kbdProxy.addEventListener('paste', (e) => {{
     e.preventDefault();
     const txt = (e.clipboardData && e.clipboardData.getData('text')) || '';
-    if (txt && isDirectInputAllowed()) sendStageInput({{ kind: 'text', text: txt }});
+    if (txt && isDirectInputAllowed()) {{
+      if (S.pendingTextBuf) flushPendingText();
+      sendStageInput({{ kind: 'text', text: txt }});
+    }}
   }});
   kbdProxy.addEventListener('keydown', (e) => {{
     if (e.isComposing || S.imeComposing || !isDirectInputAllowed()) return;
@@ -4794,6 +4894,60 @@ textarea.input, #mem-voice, #mem-rules {{
     document.querySelectorAll('.cp-menu').forEach((m) => m.classList.add('hidden'));
   }}
 
+  function syncTurboUI() {{
+    const btn = $('turbo-toggle-btn');
+    const dot = $('turbo-dot');
+    const sw = $('mem-turbo-switch');
+    const on = Boolean(S.turboMode);
+    if (btn) {{
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      btn.classList.toggle('active', on);
+    }}
+    if (dot) {{
+      dot.className = 'sdot ' + (on ? 'ok' : '');
+    }}
+    if (sw) {{
+      sw.setAttribute('aria-checked', on ? 'true' : 'false');
+    }}
+  }}
+
+  async function toggleTurboMode(forceVal) {{
+    const next = forceVal !== undefined ? Boolean(forceVal) : !S.turboMode;
+    const prev = S.turboMode;
+    S.turboMode = next;
+    S.memory.turbo_mode = next;
+    syncTurboUI();
+    try {{
+      const res = await api('/api/v1/workspace/turbo', {{ method: 'POST', body: {{ enabled: next }} }});
+      S.turboMode = Boolean(res.turbo_mode);
+      S.memory.turbo_mode = S.turboMode;
+      syncTurboUI();
+      if (Array.isArray(res.resolved_approvals) && res.resolved_approvals.length) {{
+        res.resolved_approvals.forEach((ra) => {{
+          const idx = S.approvals.findIndex((a) => a.approval_id === ra.approval_id);
+          if (idx >= 0) S.approvals[idx] = ra;
+          else S.approvals.push(ra);
+        }});
+        if (!S.approvals.some((a) => a.status === 'pending') && S.threadStatus === 'awaiting_approval') {{
+          S.threadStatus = 'running';
+          const thr = S.threads.find((x) => x.id === S.activeThreadId);
+          if (thr) thr.status = 'running';
+        }}
+        renderRail(); syncLayout(); renderChat();
+      }}
+      toast(S.turboMode
+        ? (res.resolved_count ? `已开启全自动模式 · 已自动自审处理 ${{res.resolved_count}} 项操作` : '已开启全自动自审模式')
+        : '已切回人工确认模式');
+    }} catch (err) {{
+      S.turboMode = prev;
+      S.memory.turbo_mode = prev;
+      syncTurboUI();
+      toast(err.message);
+    }}
+  }}
+
+  if ($('turbo-toggle-btn')) $('turbo-toggle-btn').addEventListener('click', () => toggleTurboMode());
+  syncTurboUI();
   $('btn-rail-toggle').addEventListener('click', () => toggleRail());
   $('btn-rail-hide').addEventListener('click', () => toggleRail(false));
   $('rail-scrim').addEventListener('click', () => toggleRail(false));
@@ -4967,6 +5121,7 @@ textarea.input, #mem-voice, #mem-rules {{
   // Command Palette (`⌘K`) & Rail Toggle (`⌘.`)
   const CMDS = [
     {{ id: 'new', label: '新建对话', kbd: '', run: newThread }},
+    {{ id: 'turbo', label: '开启 / 关闭全自动自审模式', kbd: '', run: () => toggleTurboMode() }},
     {{ id: 'rail', label: '展开 / 收起侧栏', kbd: '⌘.', run: () => toggleRail() }},
     {{ id: 'chat', label: '前往：对话', kbd: '', run: () => switchSpace('chat') }},
     {{ id: 'identities', label: '前往：账号空间', kbd: '', run: () => switchSpace('identities') }},

@@ -22,8 +22,16 @@ from typing import Any, Callable
 
 from PIL import Image, ImageChops, ImageFilter
 
+from . import grounding as _grounding_mod
 from .desktop import sample_box_point
-from .grounding import local_ocr_snap, normalize_box_01, probe_ibeam_input_focus, tighten_text_input_box
+from .grounding import (
+    check_destructive_click_veto,
+    extract_label_keywords,
+    local_ocr_snap,
+    normalize_box_01,
+    probe_ibeam_input_focus,
+    tighten_text_input_box,
+)
 from .pixels import dhash_bytes, hamming_distance_hex
 from .skills import (
     _run_crop_ocr,
@@ -53,12 +61,34 @@ _CHROME_PASSWORD_BUBBLE_RE = re.compile(
     r"(\bsave\s+password\b|\bpassword\s+popup\b|\bnever\b.*\bpassword\b|\bupdate\s+password\b|保存密码|密码弹窗)",
     re.IGNORECASE,
 )
-_OPTIONAL_POPUP_DISMISS_RE = re.compile(
-    r"(\baccept\s+(?:all\s+)?cookies?\b|\bcookie\s+banner\b|\bnot\s+now\b|\bgot\s+it\b|"
-    r"\bno\s+thanks\b|\bmaybe\s+later\b|\b(?:close|dismiss)\b.*\b(?:popup|modal|banner|dialog|overlay)\b|"
-    r"接受\s*cookie|稍后再说|知道了|以后再说|跳过引导|关闭弹窗|关闭浮层|关闭广告)",
+_TRANSIENT_AD_DETOUR_RE = re.compile(
+    r"(\b(?:close|dismiss|skip)\b.*\b(?:ad|ads|advertisement|vignette|promo\s+banner|ad\s+banner|ad\s+overlay|promo\s+popup)\b|"
+    r"\b(?:ad|vignette|promo\s+banner)\s*(?:close|dismiss|×|\bx\b)\b|\bgoogle_vignette\b|\bgrippy\b|"
+    r"关闭广告|跳过广告|关闭推广|广告关闭)",
     re.IGNORECASE,
 )
+_OPTIONAL_POPUP_DISMISS_RE = re.compile(
+    r"(\bconsent\b|\baccept\s+(?:all\s+)?cookies?\b|\bcookie\s+banner\b|\bnot\s+now\b|\bgot\s+it\b|"
+    r"\bno\s+thanks\b|\bmaybe\s+later\b|\b(?:close|dismiss)\b.*\b(?:popup|modal|banner|dialog|overlay)\b|"
+    r"同意|接受\s*cookie|稍后再说|知道了|以后再说|跳过引导|关闭弹窗|关闭浮层)",
+    re.IGNORECASE,
+)
+_DONE_WHEN_CLAUSE_RE = re.compile(
+    r"(?:\bdone\s+when\b|\bcomplete\s+when\b|\bfinished\s+when\b)\s+(.+?)(?:[.!?\n]|$)",
+    re.IGNORECASE,
+)
+
+
+def _refine_input_box_pb(img: Image.Image | None, box_01: dict[str, float]) -> dict[str, float]:
+    fn = getattr(_grounding_mod, "refine_text_input_box", None)
+    if callable(fn):
+        try:
+            res = normalize_box_01(fn(img, box_01))
+            if res is not None:
+                return res
+        except Exception:  # noqa: BLE001
+            pass
+    return tighten_text_input_box(box_01)
 _AUTH_HINT_RE = re.compile(
     r"(\bpassword\b|\bpasscode\b|\bsign\s*in\b|\blog\s*in\b|\b2fa\b|\btotp\b|\bauthenticator\b|"
     r"\bverification\s*code\b|密码|口令|登录|两步验证|动态码|验证码)",
@@ -137,6 +167,40 @@ def pick_files_in_gtk_dialog(
             except TypeError:
                 desk.type_text(p_str)
 
+    # Guard on real X11 desktops: NEVER send `Ctrl+L` unless an OS file chooser dialog is actually open,
+    # otherwise Firefox/Camoufox focuses the browser URL bar and navigates away to `file:///workspace/media/...`!
+    if getattr(desk, "xd", None) is not None and hasattr(desk, "window_titles"):
+        dialog_re = re.compile(
+            r"(file\s*upload|open\s*file|choose\s*(a\s*)?file|select\s*(a\s*)?file|"
+            r"upload\s*file|all\s*files|打开|选择文件|上传|文件上传|^open$|^choose$)",
+            re.IGNORECASE,
+        )
+        browser_re = re.compile(
+            r"(mozilla\s+firefox|camoufox|camoucat|chromium|google\s+chrome|\s+/\s+x$|^x$)",
+            re.IGNORECASE,
+        )
+        dialog_open = False
+        last_titles: list[str] = []
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            try:
+                last_titles = [str(t or "").strip() for t in (desk.window_titles() or []) if str(t or "").strip()]
+            except Exception:  # noqa: BLE001
+                last_titles = []
+            top_t = last_titles[0] if last_titles else ""
+            if any(dialog_re.search(t) for t in last_titles):
+                dialog_open = True
+                break
+            if len(last_titles) >= 2 and top_t and not browser_re.search(top_t):
+                dialog_open = True
+                break
+            time.sleep(0.15)
+        if not dialog_open:
+            raise ValueError(
+                f"OS file chooser dialog is not open (active windows: {last_titles[:3]}). "
+                "Click the actual camera/upload icon first — do NOT call file_dialog_pick before the file dialog appears."
+            )
+
     if hasattr(desk, "expect_visual_jump"):
         desk.expect_visual_jump(1.2)
 
@@ -200,8 +264,14 @@ def wait_until_target_ready(
     base_mag = float(compute_lab_chroma_signature(img0, roi).get("chroma_mag", 0.0)) if img0 is not None else 0.0
     base_dhash = dhash_bytes(img0) if img0 is not None else ""
     base_titles = tuple(desk.window_titles()) if hasattr(desk, "window_titles") else ()
+    base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
     t_low = str(target or "").lower()
     is_spinner_wait = any(k in t_low for k in ("spinner", "loading", "signing", "redirect", "after ", "转圈", "加载"))
+    is_generic_page_wait = (
+        approx_box_01 is None
+        or ((roi["right"] - roi["left"]) >= 0.45 and (roi["bottom"] - roi["top"]) >= 0.35)
+        or any(k in t_low for k in ("page content", "login form", "page load", "website", "screen load"))
+    )
     polls = 0
 
     while True:
@@ -250,6 +320,22 @@ def wait_until_target_ready(
                         "banner": banner,
                         "waited_s": round(time.time() - t0, 2),
                     }
+
+            # Anti-30s-hang guard: if waiting generically for page/form load on an ALREADY static screen
+            # (e.g. EU GDPR 'Consent' modal sitting motionless with 0 spindle changes for >=1.8s), return immediately!
+            if (
+                (is_generic_page_wait or is_spinner_wait)
+                and polls >= 4
+                and (time.time() - t0) >= 1.8
+                and (base_seq is None or (hasattr(desk, "capture_change_seq") and desk.capture_change_seq() == base_seq))
+                and base_dhash
+                and hamming_distance_hex(base_dhash, dhash_bytes(img)) == 0
+            ):
+                return {
+                    "ready": False,
+                    "reason": "static_screen_settled_no_spinner",
+                    "waited_s": round(time.time() - t0, 2),
+                }
 
         now = time.time()
         if now >= deadline:
@@ -658,35 +744,134 @@ def distill_semantic_sop(site: str, intent_sig: str, compiled_steps: list[dict[s
     )
 
 
+def _entry_input_flag(act: dict[str, Any]) -> bool:
+    if act.get("is_text_input") is True:
+        return True
+    tgt = str(act.get("target") or "")
+    return bool(
+        re.search(
+            r"(input|field|textbox|textarea|search|email|username|password|title|comment|reply|placeholder|"
+            r"输入框|搜索框|邮箱|密码|标题|正文|评论)",
+            tgt,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _entry_center_01(entry: dict[str, Any]) -> tuple[float, float] | None:
+    grounded = entry.get("grounded") or {}
+    act = entry.get("action") or {}
+    b = normalize_box_01(grounded.get("box") or act.get("approx_box") or act.get("box"))
+    if b is not None:
+        return (float(b["left"]) + float(b["right"])) * 0.5, (float(b["top"]) + float(b["bottom"])) * 0.5
+    return None
+
+
+def _same_semantic_button_click(prev_entry: dict[str, Any], cur_entry: dict[str, Any]) -> bool:
+    prev_act = prev_entry.get("action") or {}
+    cur_act = cur_entry.get("action") or {}
+    # Never collapse a Planner recovery click into an adjacent `reflex=True` playbook step (`#153` anti-corruption)!
+    if bool(prev_act.get("reflex")) != bool(cur_act.get("reflex")):
+        return False
+    t_prev = re.sub(r"\s+", " ", str(prev_act.get("target") or "").strip().lower())
+    t_cur = re.sub(r"\s+", " ", str(cur_act.get("target") or "").strip().lower())
+    if t_prev and t_prev == t_cur:
+        return True
+    kw_p = set(extract_label_keywords(t_prev))
+    kw_c = set(extract_label_keywords(t_cur))
+    if not kw_p or not kw_c or not (kw_p & kw_c):
+        return False
+    overlap_ratio = len(kw_p & kw_c) / float(max(1, min(len(kw_p), len(kw_c))))
+    if overlap_ratio < 0.65:
+        return False
+    cp = _entry_center_01(prev_entry)
+    cc = _entry_center_01(cur_entry)
+    if cp is not None and cc is not None:
+        return math.hypot(cp[0] - cc[0], cp[1] - cc[1]) <= 0.065
+    return False
+
+
 def _prune_canary_entries(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Causal trajectory pruning: strip browser save-password noise, collapse repeated clicks, and drop Back detours."""
+    """Golden-Path causal trajectory pruning: strip dead/tombstoned clicks, duplicate input/button re-clicks, and ad detours."""
+    # Pre-pass: mark any `is_text_input` click that achieved ZERO successful typing before being superseded
+    # by a later `is_text_input` click (or task end) — e.g. clicking a static `<h2>` heading (`changed=True`)
+    # followed by `unfocused_typing` (`changed=False`) and then a corrected `<input>` click!
+    dead_input_click_indices: set[int] = set()
+    n_raw = len(history)
+    for idx_h, entry_h in enumerate(history):
+        act_h = entry_h.get("action") or {}
+        if act_h.get("type") not in ("click", "double_click") or not _entry_input_flag(act_h) or act_h.get("clear_first"):
+            continue
+        saw_failed_type = False
+        for j_h in range(idx_h + 1, n_raw):
+            nxt_e = history[j_h]
+            nxt_a = nxt_e.get("action") or {}
+            nxt_o = nxt_e.get("outcome") or {}
+            nxt_k = str(nxt_a.get("type") or "")
+            if nxt_k in ("wait", "zoom", "checkpoint", "batch_interrupted"):
+                continue
+            if nxt_k in ("type", "type_secret", "type_totp", "await_otp"):
+                is_failed_t = (
+                    not nxt_o.get("changed", True)
+                    or bool(nxt_o.get("error"))
+                    or bool(nxt_o.get("vetoed"))
+                    or bool(nxt_o.get("blocked"))
+                    or nxt_o.get("ok") is False
+                )
+                if is_failed_t:
+                    saw_failed_type = True
+                    continue
+                # Reached a genuine `changed=True` typing step -> `idx_h` IS the causal focus click!
+                saw_failed_type = False
+                break
+            if nxt_k in ("click", "double_click") and _entry_input_flag(nxt_a):
+                # Superseded by a newer text-input click with zero successful typing after `idx_h`!
+                dead_input_click_indices.add(idx_h)
+                saw_failed_type = False
+                break
+            break
+        if saw_failed_type:
+            dead_input_click_indices.add(idx_h)
+
     filtered: list[dict[str, Any]] = []
-    for entry in history:
+    for raw_i, entry in enumerate(history):
+        if raw_i in dead_input_click_indices:
+            continue
         act = entry.get("action") or {}
         out = entry.get("outcome") or {}
         kind = act.get("type")
-        if kind in ("checkpoint", "reset", "wait", "stopped", "search", "fetch", "human_rescued", "zoom", "budget_exceeded", "batch_interrupted"):
+        if kind in (
+            "checkpoint", "reset", "wait", "stopped", "search", "fetch",
+            "human_rescued", "zoom", "budget_exceeded", "batch_interrupted", "operator_steer",
+        ):
             continue
         if kind == "done":
             break
+        # Strip tombstoned misses, safety vetoes, focus-gate blocks, and any `changed=False` step (including `type`!)
+        if bool(out.get("vetoed")) or bool(out.get("blocked")) or bool(out.get("error")) or out.get("ok") is False:
+            continue
         if (
-            kind in ("click", "double_click", "right_click", "drag", "press", "scroll", "await_otp", "type_secret", "type_totp")
+            kind in (
+                "click", "double_click", "right_click", "drag", "type",
+                "press", "scroll", "await_otp", "await_ready", "type_secret", "type_totp",
+            )
             and not out.get("changed", True)
         ):
             continue
         if kind in ("click", "double_click", "right_click"):
             tgt_raw = str(act.get("target") or "")
-            # Strip browser-chrome Save Password bubble clicks (`5x Never button in Save password popup`!)
-            if _CHROME_PASSWORD_BUBBLE_RE.search(tgt_raw):
+            # Strip browser-chrome Save Password bubble clicks & transient ad-dismiss detours
+            if _CHROME_PASSWORD_BUBBLE_RE.search(tgt_raw) or _TRANSIENT_AD_DETOUR_RE.search(tgt_raw):
                 continue
         filtered.append(entry)
 
-    # Prune `click X -> immediate Alt+Left / Back` navigation detours & collapse consecutive identical clicks
+    # Prune `click X -> immediate Alt+Left / Back` navigation detours & collapse consecutive identical/input clicks
     pruned: list[dict[str, Any]] = []
     i = 0
     while i < len(filtered):
         cur = filtered[i]
         cur_act = cur.get("action") or {}
+        cur_is_input = _entry_input_flag(cur_act)
         if i + 1 < len(filtered):
             nxt_act = filtered[i + 1].get("action") or {}
             is_back_press = (
@@ -697,7 +882,7 @@ def _prune_canary_entries(history: list[dict[str, Any]]) -> list[dict[str, Any]]
                 nxt_act.get("type") == "click"
                 and str(nxt_act.get("target") or "").strip().lower() in ("back", "back button", "go back", "返回")
             )
-            if cur_act.get("type") == "click" and not cur_act.get("is_text_input") and (is_back_press or is_back_click):
+            if cur_act.get("type") == "click" and not cur_is_input and (is_back_press or is_back_click):
                 i += 2
                 continue
 
@@ -709,16 +894,32 @@ def _prune_canary_entries(history: list[dict[str, Any]]) -> list[dict[str, Any]]
             i += 1
             continue
 
-        if pruned and cur_act.get("type") == "click" and not cur_act.get("is_text_input"):
-            prev_act = pruned[-1].get("action") or {}
-            if prev_act.get("type") == "click" and not prev_act.get("is_text_input"):
+        if pruned and cur_act.get("type") == "click":
+            prev = pruned[-1]
+            prev_act = prev.get("action") or {}
+            prev_is_input = _entry_input_flag(prev_act)
+            if prev_act.get("type") == "click":
                 t_cur = re.sub(r"\s+", " ", str(cur_act.get("target") or "").strip().lower())
                 t_prev = re.sub(r"\s+", " ", str(prev_act.get("target") or "").strip().lower())
-                if t_cur and t_cur == t_prev:
-                    # Keep the latest successful click in a repeated streak
+                if not cur_is_input and not prev_is_input and _same_semantic_button_click(prev, cur):
+                    # Collapse repeated clicks on the same CTA (`Login` x3, `Add to cart` x3, `View Cart` x2, `Proceed To Checkout` x3)
                     pruned[-1] = cur
                     i += 1
                     continue
+                if cur_is_input and prev_is_input and not prev_act.get("clear_first"):
+                    # Collapse duplicate focus re-clicks on the same `<input>` right before `type`!
+                    kw_c = set(extract_label_keywords(t_cur))
+                    kw_p = set(extract_label_keywords(t_prev))
+                    same_input = bool((t_cur and t_cur == t_prev) or (kw_c and kw_p and (kw_c & kw_p)))
+                    if not same_input:
+                        c_cur = _entry_center_01(cur)
+                        c_prev = _entry_center_01(prev)
+                        if c_cur is not None and c_prev is not None:
+                            same_input = math.hypot(c_cur[0] - c_prev[0], c_cur[1] - c_prev[1]) <= 0.14
+                    if same_input:
+                        pruned[-1] = cur
+                        i += 1
+                        continue
 
         pruned.append(cur)
         i += 1
@@ -926,6 +1127,30 @@ def compile_playbook_from_run(
                                 corner2_b64 = c2_cand
                                 corner2_delta_px = [round(c2_x - cand_ax, 1), round(c2_y - cand_ay, 1)]
                             break
+                if patch_b64 is None:
+                    outer_b = normalize_box_01(act.get("approx_box") or act.get("box"))
+                    if outer_b is not None and outer_b != box:
+                        pw, ph = PATCH_W, PATCH_H
+                        obx0 = outer_b["left"] * w
+                        oby0 = outer_b["top"] * h
+                        obx1 = outer_b["right"] * w
+                        oby1 = outer_b["bottom"] * h
+                        oc2_x, oc2_y = obx1 - 6.0, oby1 - 6.0
+                        for cand_ax, cand_ay in (
+                            (obx0 + 6.0, oby0 + 6.0),
+                            (obx0 + 6.0, cy_px),
+                            (obx1 - 6.0, oby0 + 6.0),
+                        ):
+                            patch_b64 = extract_edge_patch_b64(s_img, (cand_ax, cand_ay), patch_w=pw, patch_h=ph)
+                            if patch_b64 is not None:
+                                box = outer_b
+                                anchor_xy = (cand_ax, cand_ay)
+                                anchor_offset_px = [round(cx_px - cand_ax, 1), round(cy_px - cand_ay, 1)]
+                                c2_cand = extract_edge_patch_b64(s_img, (oc2_x, oc2_y), patch_w=pw, patch_h=ph)
+                                if c2_cand is not None and math.hypot(oc2_x - cand_ax, oc2_y - cand_ay) >= 24.0:
+                                    corner2_b64 = c2_cand
+                                    corner2_delta_px = [round(oc2_x - cand_ax, 1), round(oc2_y - cand_ay, 1)]
+                                break
                 chroma_sig = compute_lab_chroma_signature(s_img, box)
 
             # `search_roi` ALWAYS covers the full control `box ± (mx, my)` so `local_ocr_snap` never clips centered labels!
@@ -1142,7 +1367,49 @@ class ReflexRunner:
         *,
         recorded_viewport: list[int] | tuple[int, int] | None = None,
         container_box_01: dict[str, float] | None = None,
+        layout_drift_01: tuple[float, float] = (0.0, 0.0),
     ) -> tuple[dict[str, float] | None, str, float, str]:
+        ldx, ldy = float(layout_drift_01[0]), float(layout_drift_01[1])
+        has_carried_drift = container_box_01 is None and (abs(ldx) >= 0.015 or abs(ldy) >= 0.015)
+        if has_carried_drift:
+            loc_orig = st.get("locator") or {}
+            pb_orig = normalize_box_01(loc_orig.get("prior_box"))
+            if pb_orig is not None:
+                shifted_pb = normalize_box_01({
+                    "left": pb_orig["left"] + ldx,
+                    "right": pb_orig["right"] + ldx,
+                    "top": pb_orig["top"] + ldy,
+                    "bottom": pb_orig["bottom"] + ldy,
+                })
+                if shifted_pb is not None:
+                    tx_d = 42.0 / max(1, img.width)
+                    ty_d = 36.0 / max(1, img.height)
+                    tight_shifted_roi = normalize_box_01({
+                        "left": shifted_pb["left"] - tx_d,
+                        "right": shifted_pb["right"] + tx_d,
+                        "top": shifted_pb["top"] - ty_d,
+                        "bottom": shifted_pb["bottom"] + ty_d,
+                    })
+                    shifted_st = {
+                        **st,
+                        "locator": {
+                            **loc_orig,
+                            "prior_box": shifted_pb,
+                            "search_roi": tight_shifted_roi or shifted_pb,
+                        },
+                        "_tight_drift_probe": True,
+                    }
+                    hb_s, src_s, conf_s, txt_s = self._match_visual_click(
+                        img,
+                        shifted_st,
+                        params,
+                        recorded_viewport=recorded_viewport,
+                        container_box_01=container_box_01,
+                        layout_drift_01=(0.0, 0.0),
+                    )
+                    if hb_s is not None:
+                        return hb_s, src_s, conf_s, txt_s
+
         loc = st.get("locator") or {}
         target_txt = _render_template(str(st.get("target_template") or ""), params)
         min_ncc = float(loc.get("min_ncc_score", self.min_ncc_score))
@@ -1168,17 +1435,30 @@ class ReflexRunner:
             pb = normalize_box_01(loc.get("prior_box"))
             roi = normalize_box_01(loc.get("search_roi") or pb)
 
-        def _cssv_accept(cand_box: dict[str, float] | None) -> bool:
+        def _cssv_accept(cand_box: dict[str, float] | None, *, already_ocr_matched: bool = False) -> bool:
             if not cand_box:
                 return False
             cand_chroma = compute_lab_chroma_signature(img, cand_box)
             c_ok, _ = check_chroma_compatible(tpl_chroma, cand_chroma)
             if not c_ok:
                 return False
-            l_ok, _ = check_lexical_antonym_and_label(
-                img, cand_box, target_txt, is_text_input=is_input, ocr_fn=self.ocr_fn
-            )
-            return l_ok
+            # When `local_ocr_snap` already matched `target_txt` (`already_ocr_matched=True`), skip redundant 2nd OCR
+            # on the tight word box unless a custom test `self.ocr_fn` hook was explicitly injected!
+            if not already_ocr_matched or self.ocr_fn is not None:
+                l_ok, _ = check_lexical_antonym_and_label(
+                    img, cand_box, target_txt, is_text_input=is_input, ocr_fn=self.ocr_fn
+                )
+                if not l_ok:
+                    return False
+            if str(st.get("gesture") or "click") != "hover":
+                cx_c = (float(cand_box["left"]) + float(cand_box["right"])) * 0.5 * img.width
+                cy_c = (float(cand_box["top"]) + float(cand_box["bottom"])) * 0.5 * img.height
+                d_ok, _ = check_destructive_click_veto(
+                    img, cx_c, cy_c, target_txt, is_text_input=is_input, ocr_fn=self.ocr_fn
+                )
+                if not d_ok:
+                    return False
+            return True
 
         raw_off = loc.get("anchor_offset_px") or [0.0, 0.0]
         off_x = float(raw_off[0]) if len(raw_off) >= 2 else 0.0
@@ -1199,7 +1479,10 @@ class ReflexRunner:
         if (off_x != 0.0 or off_y != 0.0) and pb is not None and container_box_01 is None:
             fixed_ax = ((pb["left"] + pb["right"]) * 0.5 * img.width - off_x) / max(1, img.width)
             fixed_ay = ((pb["top"] + pb["bottom"]) * 0.5 * img.height - off_y) / max(1, img.height)
-            mx_a, my_a = 105.0 / max(1, img.width), 92.0 / max(1, img.height)
+            if st.get("_tight_drift_probe"):
+                mx_a, my_a = 42.0 / max(1, img.width), 34.0 / max(1, img.height)
+            else:
+                mx_a, my_a = 105.0 / max(1, img.width), 92.0 / max(1, img.height)
             if vp_mismatch and orig_prior is not None:
                 # Span BOTH fixed-column corner and responsive percentage-width corner (`1440->1920` fluid layouts)!
                 prop_ax = ((orig_prior["left"] + orig_prior["right"]) * 0.5 * img.width - off_x * sx) / max(1, img.width)
@@ -1278,8 +1561,8 @@ class ReflexRunner:
 
         # Anchor 2: Local ROI OCR snap + CSSV Chroma/Disabled Gate (skip for text inputs so headings never hijack focus)
         if not bool(st.get("is_text_input")):
-            snapped = local_ocr_snap(img, roi, target_txt, pad_x=0, pad_y=0)
-            if snapped and _cssv_accept(snapped):
+            snapped = local_ocr_snap(img, roi, target_txt, pad_x=48, pad_y=48)
+            if snapped and _cssv_accept(snapped, already_ocr_matched=True):
                 return snapped, "reflex_roi_ocr", 0.92, target_txt
 
         if has_dynamic_target and loc.get("edge_patch_b64") and edge_roi:
@@ -1299,6 +1582,50 @@ class ReflexRunner:
                     if _cssv_accept(hit_box):
                         return hit_box, "reflex_edge_ncc", score, target_txt
 
+        # Anchor 3: Drift-Tolerant Vertical Band (`±125px` Y, `±85px` X) for sticky/inline ad layout shifts + CSSV!
+        base_b = pb or roi
+        if base_b is not None and not st.get("_tight_drift_probe"):
+            if not is_input:
+                drift_snapped = local_ocr_snap(img, base_b, target_txt, pad_x=115, pad_y=140)
+                if drift_snapped and _cssv_accept(drift_snapped, already_ocr_matched=True):
+                    return drift_snapped, "reflex_drift_ocr", 0.90, target_txt
+            if loc.get("edge_patch_b64"):
+                dx_01 = 85.0 / max(1, img.width)
+                dy_01 = 125.0 / max(1, img.height)
+                if (off_x != 0.0 or off_y != 0.0) and pb is not None and container_box_01 is None:
+                    ax_c = ((pb["left"] + pb["right"]) * 0.5 * img.width - off_x) / max(1, img.width)
+                    ay_c = ((pb["top"] + pb["bottom"]) * 0.5 * img.height - off_y) / max(1, img.height)
+                    drift_edge_roi = normalize_box_01({
+                        "left": ax_c - dx_01,
+                        "right": ax_c + dx_01,
+                        "top": ay_c - dy_01,
+                        "bottom": ay_c + dy_01,
+                    })
+                else:
+                    drift_edge_roi = normalize_box_01({
+                        "left": base_b["left"] - dx_01,
+                        "right": base_b["right"] + dx_01,
+                        "top": base_b["top"] - dy_01,
+                        "bottom": base_b["bottom"] + dy_01,
+                    })
+                if drift_edge_roi is not None:
+                    d_score, d_center = match_edge_patch_ncc(
+                        img, loc["edge_patch_b64"], drift_edge_roi, patch_w=pw, patch_h=ph
+                    )
+                    if d_center is not None and d_score >= max(min_ncc, 0.80):
+                        cal_ok_d, cx_d, cy_d = _resolve_caliper_center(d_center)
+                        if cal_ok_d:
+                            hw_d = max(0.012, (base_b["right"] - base_b["left"]) * 0.5)
+                            hh_d = max(0.012, (base_b["bottom"] - base_b["top"]) * 0.5)
+                            hit_box_d = normalize_box_01({
+                                "left": cx_d / img.width - hw_d,
+                                "right": cx_d / img.width + hw_d,
+                                "top": cy_d / img.height - hh_d,
+                                "bottom": cy_d / img.height + hh_d,
+                            })
+                            if _cssv_accept(hit_box_d):
+                                return hit_box_d, "reflex_drift_edge_ncc", d_score, target_txt
+
         return None, "", 0.0, target_txt
 
     def _find_post_auth_skip_step(
@@ -1308,15 +1635,31 @@ class ReflexRunner:
         params: dict[str, Any],
         *,
         recorded_viewport: list[int] | None = None,
+        goal: str = "",
     ) -> int | None:
-        """If steps `0..k` are `block='auth_login'` and Follower is already logged in, jump to `k+1` in 0 Tokens!"""
+        """If steps `0..k` are `block='auth_login'` and Follower is ALREADY logged in, jump to `k+1` in 0 Tokens!
+
+        NEVER skips `auth_login` when:
+          1. `goal` explicitly instructs logging/signing in, OR
+          2. Any required `auth_login` input/submit step is still visible on screen, OR
+          3. `steps[post_idx]` is a persistent global top-navbar link (`top < 0.14`, e.g. `'Products'`) visible while logged out!
+        """
         if not steps or steps[0].get("block") != "auth_login":
+            return None
+        if goal and re.search(r"(\blog\s*in\b|\bsign\s*in\b|登录)", goal, re.IGNORECASE):
             return None
         post_idx = None
         for idx, st in enumerate(steps):
             if st.get("block") != "auth_login":
                 post_idx = idx
                 break
+            if st.get("op") == "visual_click" and not st.get("optional"):
+                auth_hit, _, _, _ = self._match_visual_click(
+                    img, st, params, recorded_viewport=recorded_viewport
+                )
+                if auth_hit is not None:
+                    # Login form is visibly present on screen -> account is NOT logged in!
+                    return None
         if post_idx is None or post_idx >= len(steps):
             return None
         cand = steps[post_idx]
@@ -1335,8 +1678,13 @@ class ReflexRunner:
         params: dict[str, Any],
         *,
         from_step: int,
+        goal: str = "",
     ) -> int | None:
-        """Scan `steps[from_step:]` after obstacle recovery to re-enter zero-Token execution safely."""
+        """Scan `steps[from_step:]` after obstacle recovery to re-enter zero-Token execution safely.
+
+        Strictly bounded `<= first_unexecuted_data_step` so re-entry NEVER leapfrogs unexecuted
+        `type` / `type_secret` / `type_totp` / `await_otp` / `file_dialog_pick` steps onto a global navbar link!
+        """
         img = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
         if img is None:
             return None
@@ -1346,13 +1694,16 @@ class ReflexRunner:
         steps = playbook.get("steps") or []
         rec_vp = playbook.get("viewport")
         start = max(0, int(from_step))
-        if start == 0:
-            skip_auth = self._find_post_auth_skip_step(img, steps, params, recorded_viewport=rec_vp)
-            if skip_auth is not None:
-                return skip_auth
+
+        # Hard upper bound: NEVER skip past any unexecuted data-entry / file-pick step!
+        first_data_step = len(steps)
+        for idx_d in range(start, len(steps)):
+            if steps[idx_d].get("op") in ("type", "type_secret", "type_totp", "await_otp", "file_dialog_pick"):
+                first_data_step = idx_d
+                break
 
         skipped_required_click = False
-        for idx in range(start, len(steps)):
+        for idx in range(start, first_data_step):
             st = steps[idx]
             op = st.get("op")
             if op == "visual_click":
@@ -1368,9 +1719,13 @@ class ReflexRunner:
                     return idx
                 if not st.get("optional"):
                     skipped_required_click = True
-            elif op in ("type", "type_secret", "type_totp", "await_otp", "file_dialog_pick"):
-                # Allow crossing `auth_login` inputs ONLY via `_find_post_auth_skip_step` above; never leapfrog same-form inputs!
-                break
+
+        if start == 0:
+            skip_auth = self._find_post_auth_skip_step(
+                img, steps, params, recorded_viewport=rec_vp, goal=goal
+            )
+            if skip_auth is not None:
+                return skip_auth
         return None
 
     def run(
@@ -1413,6 +1768,8 @@ class ReflexRunner:
         recent_file_upload = False
         address_bar_armed = False
         verified_address_bar_url = ""
+        layout_drift_01: tuple[float, float] = (0.0, 0.0)
+        last_drift_wt = ((desk.window_titles() or [""])[0] if hasattr(desk, "window_titles") else "")
         while idx < len(steps):
             st = steps[idx]
             if self.should_stop is not None and self.should_stop():
@@ -1450,12 +1807,17 @@ class ReflexRunner:
             prev_clip = desk.read_clipboard() if hasattr(desk, "read_clipboard") else ""
 
             if op == "visual_click":
+                cur_wt_pb = ((desk.window_titles() or [""])[0] if hasattr(desk, "window_titles") else "")
+                if cur_wt_pb != last_drift_wt:
+                    layout_drift_01 = (0.0, 0.0)
+                    last_drift_wt = cur_wt_pb
                 hit_box, match_source, match_conf, target_txt = self._match_visual_click(
                     img,
                     st,
                     runtime_params,
                     recorded_viewport=rec_vp,
                     container_box_01=container_box_01,
+                    layout_drift_01=layout_drift_01,
                 )
                 if hit_box is None and recent_file_upload and not bool(st.get("is_text_input")):
                     # Post-upload CTA may still be gray/disabled while video transcodes -> wait locally in 0 Tokens!
@@ -1487,19 +1849,56 @@ class ReflexRunner:
                                 recorded_viewport=rec_vp,
                                 container_box_01=container_box_01,
                             )
+                if (
+                    hit_box is None
+                    and not st.get("optional")
+                    and (len(history) > 0 or int(start_step) > 0)
+                ):
+                    # Short post-navigation / modal fade-in render poll (`4 x 0.35s = 1.4s` max) so `/view_cart`
+                    # (`Proceed To Checkout`) and `Added!` modals (`View Cart`) settle without exiting `ReflexRunner`!
+                    is_live_x11 = getattr(desk, "xd", None) is not None
+                    for poll_i in range(4):
+                        if self.should_stop is not None and self.should_stop():
+                            break
+                        if hasattr(desk, "_sleep"):
+                            desk._sleep(0.35)
+                        elif is_live_x11:
+                            time.sleep(0.35)
+                        else:
+                            break
+                        polled_img = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
+                        if polled_img is None:
+                            break
+                        if not is_live_x11 and poll_i == 0 and dhash_bytes(polled_img) == dhash_bytes(img):
+                            break
+                        img = polled_img
+                        cur_wt_poll = ((desk.window_titles() or [""])[0] if hasattr(desk, "window_titles") else "")
+                        if cur_wt_poll != last_drift_wt:
+                            layout_drift_01 = (0.0, 0.0)
+                            last_drift_wt = cur_wt_poll
+                        hit_box, match_source, match_conf, target_txt = self._match_visual_click(
+                            img,
+                            st,
+                            runtime_params,
+                            recorded_viewport=rec_vp,
+                            container_box_01=container_box_01,
+                            layout_drift_01=layout_drift_01,
+                        )
+                        if hit_box is not None:
+                            break
                 if hit_box is None:
-                    # Teleo-Reactive Skip 1: Already logged-in account skips `auth_login` prefix in 0 Tokens!
+                    # Teleo-Reactive Skip 1: Optional transient popup / GDPR Consent / Flair pill absent -> skip in 0 Tokens!
+                    if st.get("optional"):
+                        idx += 1
+                        continue
+                    # Teleo-Reactive Skip 2: Already logged-in account skips `auth_login` prefix in 0 Tokens!
                     if idx == 0 and st.get("block") == "auth_login":
                         skip_to = self._find_post_auth_skip_step(
-                            img, steps, runtime_params, recorded_viewport=rec_vp
+                            img, steps, runtime_params, recorded_viewport=rec_vp, goal=goal
                         )
                         if skip_to is not None:
                             idx = skip_to
                             continue
-                    # Teleo-Reactive Skip 2: Optional transient popup / optional Flair pill absent -> skip in 0 Tokens!
-                    if st.get("optional"):
-                        idx += 1
-                        continue
                     return "handoff", history, {
                         "handoff_step": idx,
                         "reason": f"visual_anchor_miss:{target_txt[:50]}",
@@ -1508,6 +1907,12 @@ class ReflexRunner:
                     }
 
                 is_input = bool(st.get("is_text_input"))
+                orig_pb_step = normalize_box_01((st.get("locator") or {}).get("prior_box"))
+                if orig_pb_step is not None and container_box_01 is None and not st.get("optional"):
+                    obs_dx = ((hit_box["left"] + hit_box["right"]) - (orig_pb_step["left"] + orig_pb_step["right"])) * 0.5
+                    obs_dy = ((hit_box["top"] + hit_box["bottom"]) - (orig_pb_step["top"] + orig_pb_step["bottom"])) * 0.5
+                    if abs(obs_dx) <= 0.14 and abs(obs_dy) <= 0.24:
+                        layout_drift_01 = (obs_dx, obs_dy)
                 gesture = str(st.get("gesture") or "click")
                 btn_num = int(st.get("button") or 1)
                 n_clicks = max(1, int(st.get("clicks") or 1))
@@ -1542,7 +1947,9 @@ class ReflexRunner:
                     recent_file_upload = False
                 if not is_input and hasattr(desk, "expect_visual_jump"):
                     desk.expect_visual_jump(0.8)
-                sample_hit_box = tighten_text_input_box(hit_box) if is_input else hit_box
+                elif is_input and hasattr(desk, "expect_visual_jump"):
+                    desk.expect_visual_jump(0.45)
+                sample_hit_box = _refine_input_box_pb(img, hit_box) if is_input else hit_box
                 if n_clicks == 2 and btn_num == 1 and hasattr(desk, "double_click_box"):
                     px, py = desk.double_click_box(sample_hit_box)
                 elif btn_num == 3 and n_clicks == 1 and hasattr(desk, "right_click_box"):
@@ -1986,6 +2393,38 @@ class ReflexRunner:
                         "clipboard_history": clipboard_history,
                         "step_images": reflex_step_images,
                     }
+            # On real X11 browsers, if `goal` specifies an explicit `done when <milestone>` clause,
+            # verify the terminal milestone is visible (catches A/B vignette ads intercepting the final click!)
+            if getattr(desk, "xd", None) is not None and goal:
+                m_dw = _DONE_WHEN_CLAUSE_RE.search(goal)
+                if m_dw:
+                    clause = m_dw.group(1).lower()
+                    has_or = bool(re.search(r"\bor\b|或者|或", clause, re.IGNORECASE))
+                    stop_dw = {
+                        "the", "is", "are", "shown", "visible", "displayed", "page", "screen",
+                        "task", "done", "when", "with", "and", "or", "on", "in", "to", "of",
+                    }
+                    cues = [
+                        t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}", clause)
+                        if t not in stop_dw
+                    ]
+                    if cues:
+                        wt_blob = " ".join(str(t or "") for t in (desk.window_titles() or [])).lower()
+                        ocr_blob = _run_crop_ocr(
+                            final_img,
+                            {"left": 0.04, "top": 0.0, "right": 0.96, "bottom": 0.72},
+                            pad_px=0,
+                            ocr_fn=self.ocr_fn,
+                        ).lower()
+                        combined_end = f"{wt_blob}\n{ocr_blob}"
+                        cue_ok = any(c in combined_end for c in cues[:4]) if has_or else all(c in combined_end for c in cues[:3])
+                        if not cue_ok:
+                            return "handoff", history, {
+                                "handoff_step": max(0, len(steps) - 1),
+                                "reason": "post_run_terminal_milestone_missing",
+                                "clipboard_history": clipboard_history,
+                                "step_images": reflex_step_images,
+                            }
 
         return "done", history, {
             "playbook_id": playbook.get("playbook_id"),

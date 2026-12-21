@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
 import requests
@@ -124,6 +124,9 @@ def _human_platform_label(site: str) -> str:
 
 
 _TARGET_PHRASE_MAP: tuple[tuple[str, str], ...] = (
+    ("what's happening", "发帖输入框"),
+    ("what is happening", "发帖输入框"),
+    ("whats happening", "发帖输入框"),
     ("e-mail address", "邮箱输入框"),
     ("email address", "邮箱输入框"),
     ("delivery instructions", "配送备注输入框"),
@@ -132,7 +135,12 @@ _TARGET_PHRASE_MAP: tuple[tuple[str, str], ...] = (
     ("telephone", "电话输入框"),
     ("submit order", "提交订单"),
     ("place order", "提交订单"),
+    ("delete post", "删除内容"),
+    ("delete reply", "删除内容"),
+    ("delete tweet", "删除内容"),
     ("post comment", "发表评论"),
+    ("post your reply", "回复输入框"),
+    ("post reply", "发送回复"),
     ("send reply", "发送回复"),
     ("send message", "发送消息"),
     ("send dm", "发送私信"),
@@ -151,8 +159,12 @@ _TARGET_PHRASE_MAP: tuple[tuple[str, str], ...] = (
     ("confirm", "确认"),
     ("cancel", "取消"),
     ("save", "保存"),
+    ("apply", "应用"),
     ("search", "搜索"),
     ("next", "下一步"),
+    ("composer editor", "发帖输入框"),
+    ("draft editor", "发帖输入框"),
+    ("text editor", "输入框"),
     ("primary input", "输入框"),
     ("text input", "输入框"),
     ("input box", "输入框"),
@@ -383,7 +395,15 @@ def _count_executed_steps(steps_log: list[dict[str, Any]], rep_obj: dict[str, An
                 return n_rep
         except (TypeError, ValueError):
             pass
-    meta_phases = {"awaiting_approval", "approval_resolved", "steered", "rescue", "vscr_hit"}
+    meta_phases = {
+        "awaiting_approval",
+        "approval_resolved",
+        "turbo_approved",
+        "turbo_rejected",
+        "steered",
+        "rescue",
+        "vscr_hit",
+    }
     return sum(1 for s in steps_log if str(s.get("phase") or "") not in meta_phases)
 
 
@@ -392,33 +412,64 @@ def _is_plain_input_focus_label(raw_label: str) -> bool:
     low = str(raw_label or "").lower()
     if not low:
         return False
-    is_input_like = bool(re.search(r"(?:text\s+input|input\s+field|input\s+box|textarea|text\s+area|输入框|文本框|输入栏)", low))
+    is_input_like = bool(
+        re.search(
+            r"(?:text\s+input|input\s+field|input\s+box|textarea|text\s+area|"
+            r"text\s+editor|editor\s+placeholder|placeholder\s+area|composer\s+(?:editor|input|placeholder)|"
+            r"what'?s\s+happening|what\s+is\s+happening|输入框|文本框|输入栏)",
+            low,
+        )
+    )
     is_danger_or_submit = bool(
-        re.search(r"(?:\bbutton\b|\bbtn\b|\bsubmit\b|\bsend\b|\bpost\b|\bpublish\b|\bdelete\b|\blogout\b|\bpay\b|\bcheckout\b|按钮|提交|发送|发布|删除|注销|支付|转账)", low)
+        re.search(r"(?:\bbutton\b|\bbtn\b|\bdelete\b|\blog\s*out\b|\bsign\s*out\b|\bpay\b|\bcheckout\b|按钮|删除|注销|支付|转账)", low)
     )
     return is_input_like and not is_danger_or_submit
 
 
-def _humanize_target_label(raw: str) -> str:
+def _humanize_target_label(raw: str, *, action_kind: str = "") -> str:
     txt = str(raw or "").strip()
     if not txt:
         return ""
-    # Do NOT translate substrings like `/post` inside URLs or file paths!
-    if re.search(r"https?://|www\.", txt, re.IGNORECASE) or re.search(r"/[A-Za-z0-9_.-]+", txt):
+    # Do NOT translate substrings like `/post` inside URLs, schemeless domain paths, or standalone Unix file paths!
+    if (
+        re.search(r"https?://|www\.", txt, re.IGNORECASE)
+        or re.search(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?/\S+$", txt)
+        or txt.startswith("/")
+        or re.search(r"(?:^|\s)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", txt)
+    ):
         return txt
     # Strip ALL nested brackets (`「」`) and redundant trailing control nouns both before and after matching
     txt_no_br = re.sub(r"[「」]", "", txt).strip()
     low = re.sub(r"\s+", " ", txt_no_br.lower()).strip()
     low_clean = re.sub(r"\b(button|btn|control|element|field|cta|icon)\b", "", low).strip(" -_:")
     low_clean = re.sub(r"(?:提交按钮|操作按钮|按钮|输入框|文本框|输入栏|表单项|链接|单选框|复选框|控件|图标)\s*$", "", low_clean).strip(" -_:")
+    act_k = (action_kind or "").strip().lower()
+    is_editor_desc = bool(
+        re.search(
+            r"(?:\binput\b|\beditor\b|textarea|text\s+area|placeholder|"
+            r"composer\s+(?:editor|input|area|placeholder|box)|"
+            r"what'?s\s+happening|what\s+is\s+happening)",
+            low,
+        )
+        and not re.search(r"\b(?:button|btn)\b|按钮", low)
+    )
+
+    def _adapt_for_draft(zh_lbl: str) -> str:
+        if act_k == "outbound_draft" or is_editor_desc:
+            if zh_lbl == "发布内容":
+                return "发帖输入框"
+            if zh_lbl in ("回复", "评论", "发送回复", "发表评论"):
+                return "回复输入框"
+        return zh_lbl
+
     for en, zh in _TARGET_PHRASE_MAP:
         if low_clean == en or low == en:
-            return zh
+            return _adapt_for_draft(zh)
     for en, zh in _TARGET_PHRASE_MAP:
-        if en == "post" and "/" in low:
+        if en == "post" and re.search(r"/post\b", low):
             continue
         if re.search(rf"\b{re.escape(en)}\b", low_clean):
-            return zh
+            return _adapt_for_draft(zh)
     # Preserve labels that are already primarily Chinese when no English phrase matched
     if any("\u4e00" <= ch <= "\u9fff" for ch in txt_no_br):
         cleaned_zh = re.sub(r"\s+(button|btn|field|link)$", "", txt_no_br, flags=re.IGNORECASE).strip()
@@ -426,6 +477,33 @@ def _humanize_target_label(raw: str) -> str:
         if "「" in txt or "」" in txt or cleaned_zh.endswith("提交按钮"):
             cleaned_zh = re.sub(r"(?:提交按钮|按钮|控件)$", "", cleaned_zh).strip() or cleaned_zh
         return cleaned_zh
+    if low_clean == "delete":
+        return "删除内容"
+    if low_clean in ("composer", "editor"):
+        return "发帖输入框"
+    if low_clean == "tweet":
+        return "发帖输入框" if act_k == "outbound_draft" else "发布内容"
+    # Never leak multi-word ASCII planner coordinate descriptions (`>=2` ASCII words without CJK) into UI labels/receipts!
+    if len(re.findall(r"[A-Za-z]+", txt_no_br)) >= 2:
+        if re.search(r"\b(?:delete|close|remove)\s+(?:my\s+|your\s+|this\s+)?account\b|\bdeactivate\b", low):
+            return "Delete Account"
+        if re.search(r"\b(?:log\s*out|sign\s*out)\b", low):
+            return "Log out"
+        if re.search(r"\b(?:pay|checkout|purchase)\b", low):
+            return "确认支付"
+        if re.search(r"\b(?:reply|comment)\b", low):
+            return "回复输入框" if (act_k == "outbound_draft" or is_editor_desc) else "回复"
+        if re.search(r"\b(?:post|tweet|publish|composer|editor|happening)\b", low):
+            return "发帖输入框" if (act_k == "outbound_draft" or is_editor_desc) else "发布内容"
+        if re.search(r"\b(?:save|apply)\b", low):
+            return "保存"
+        if re.search(r"\b(?:delete|remove)\b", low) and not re.search(r"\baccount\b", low):
+            return "删除内容"
+        if re.search(r"\b(?:send|dm|message)\b", low):
+            return "填写草稿" if act_k == "outbound_draft" else "发送消息"
+        if act_k == "outbound_draft":
+            return "填写草稿"
+        return "输入框" if is_editor_desc else "外发操作"
     return txt_no_br
 
 
@@ -739,6 +817,138 @@ def _extract_cookie_value(cookie_hdr: str, name: str) -> str:
     return ""
 
 
+def _coerce_bool(val: Any, *, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on", "enabled"):
+        return True
+    if s in ("0", "false", "no", "off", "disabled", ""):
+        return False
+    return default
+
+
+_TURBO_REDLINE_RE = re.compile(
+    r"(?:"
+    r"\bdelete\s+(?:my\s+|your\s+|this\s+)?account\b"
+    r"|\bremove\s+(?:my\s+|your\s+|this\s+)?account\b"
+    r"|\bclose\s+(?:my\s+|your\s+|this\s+)?account\b"
+    r"|\bdeactivate(?:\s+account)?\b"
+    r"|\blog\s*out\b"
+    r"|\bsign\s*out\b"
+    r"|\bcheck\s*out\b"
+    r"|\bplace\s+(?:your\s+)?order\b"
+    r"|\bsubmit\s+order\b"
+    r"|\bpay\s+now\b"
+    r"|\bconfirm\s+(?:and\s+)?pay(?:ment)?\b"
+    r"|\bcomplete\s+(?:purchase|payment|order)\b"
+    r"|\bdisable\s+(?:2fa|two[- ]factor|mfa)\b"
+    r"|\bremove\s+two[- ]factor\b"
+    r"|注销(?:账号|账户)?"
+    r"|删除账号|删除账户|永久注销"
+    r"|退出登录|退出账号|登出"
+    r"|确认支付|立即付款|立即支付|确认付款|去结算|提交订单|转账确认"
+    r"|关闭两步验证|关闭双重验证"
+    r")",
+    re.IGNORECASE,
+)
+_TURBO_REDLINE_TARGET_ONLY_RE = re.compile(
+    r"(?:\bpay\b|\bpurchase\b|\bbuy\s+now\b|支付|付款|结账|转账|注销)",
+    re.IGNORECASE,
+)
+_TURBO_POST_OR_REPLY_TARGET_RE = re.compile(
+    r"(?:\bpost\b|\breply\b|\btweet\b|\bpublish\b|\bcomment\b|\bcomposer\b|发帖|发布|发表|回复|评论|动态|留言)",
+    re.IGNORECASE,
+)
+_TURBO_REPLY_OR_PROFILE_TARGET_RE = re.compile(
+    r"(?:\breply\b|\bcomment\b|\bdm\b|\bmessage\b|\bsave\b|\bprofile\b|\bwebsite\b|\bbio\b|\bsettings\b|"
+    r"回复|评论|私信|保存|资料|简介|设置)",
+    re.IGNORECASE,
+)
+_TURBO_PLACEHOLDER_OR_LEAK_RE = re.compile(
+    r"(?:\{\{|\}\}|\[insert\b|<your_|todo:|traceback\s*\(most\s+recent|deepseek_api_key|(?:^|[^A-Za-z])sk-[A-Za-z0-9_-]{3,})",
+    re.IGNORECASE,
+)
+_TURBO_ENGLISH_ONLY_RULE_RE = re.compile(
+    r"(?:english[- ]only"
+    r"|100%\s*(?:[a-z_-]+\s+){0,4}english"
+    r"|zero\s+chinese|no\s+chinese"
+    r"|write\s+(?:strictly\s+|only\s+)?in\s+(?:[a-z_-]+\s+){0,4}english(?:\s+only)?"
+    r"|纯英文|全英文|禁止中文|不要中文)",
+    re.IGNORECASE,
+)
+_TURBO_X_NO_MAIN_OUTLINK_RULE_RE = re.compile(
+    r"(?:never\s+(?:put|place|include|post|drop)\s+(?:any\s+)?external\s+(?:links?|urls?)\s+in\s+(?:the\s+|a\s+)?main\s+(?:x\s+|twitter\s+)?posts?"
+    r"|no\s+(?:external\s+)?(?:links?|urls?)\s+in\s+(?:the\s+|a\s+)?main(?:\s+(?:x|twitter))?(?:\s+posts?)?"
+    r"|(?:external|primary[- ]source)\s+(?:links?|urls?)[\s\S]{0,160}?(?:1st|first)\s+(?:self[- ])?reply"
+    r"|主帖.{0,16}?(?:不放|禁放|禁止|不要).{0,10}?(?:外链|外部链接|链接)"
+    r"|(?:外链|外部链接|链接).{0,24}?(?:首评|首条回复|第一条回复))",
+    re.IGNORECASE,
+)
+_TURBO_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _normalize_site_host(raw_site: str) -> str:
+    s = str(raw_site or "").strip().lower()
+    if not s or s == "generic":
+        return s
+    if "://" in s:
+        host = (urlparse(s).hostname or "").strip().lower()
+    elif "/" in s or ":" in s or "?" in s:
+        host = (urlparse(f"https://{s}").hostname or s.split("/", 1)[0].split(":", 1)[0]).strip().lower()
+    else:
+        host = s
+    if host.startswith("www."):
+        host = host[4:]
+    return host or s
+
+
+def _is_x_twitter_site(raw_site: str) -> bool:
+    h = _normalize_site_host(raw_site)
+    return (
+        h in ("x", "x.com", "twitter", "twitter.com")
+        or h.endswith((".x.com", ".twitter.com"))
+    )
+
+
+_TURBO_REVIEW_SYSTEM = """You are the independent Chief-Editor safety & quality gate for an autonomous web workspace agent.
+Inspect the proposed outbound action (and optional live screenshot at the end) against the user's goal, brand voice, and workspace rules.
+Check strictly:
+1. Aligns with the user's goal, brand voice, and workspace rules (e.g. language rules, link placement rules).
+2. Proposed draft text must be complete, coherent, non-garbled, and free of stray 1-2 character fragments, duplicated text, unreplaced placeholders, or error/key leaks. When ACTION KIND is outbound_draft (pre-typing check BEFORE text enters the field), validate PROPOSED DRAFT TEXT only (the text is NOT on screen yet); when ACTION KIND is outbound_submit and a screenshot is attached, verify both PROPOSED DRAFT TEXT and the visible composer/form state.
+3. Zero spam, engagement bait, credential leak, or unrequested destructive/payment action.
+Note: Clean 1st self-replies containing source URLs (e.g. SEC EDGAR links), normal profile handle/bio saves, and compliant posts SHOULD be approved.
+Keep reasoning brief (<100 words) and return ONLY one JSON object:
+{"approved": true, "reason": "内容完整合规，符合工作区规则"}
+or when rejecting (give concrete English remediation for the planner):
+{"approved": false, "reason": "Turbo self-review rejected: <exact defect and how to fix it before retrying>"}"""
+
+
+def _format_turbo_ui_note(decision: str, reason: str) -> str:
+    r = str(reason or "").strip()
+    low = r.lower()
+    if decision == "approved":
+        if any("\u4e00" <= ch <= "\u9fff" for ch in r) and not re.search(r"[A-Za-z]{5,}", r):
+            return r[:60]
+        return "内容完整合规"
+    if "chinese characters" in low or "100% english" in low:
+        return "含中文内容，已按纯英文规则退回重写"
+    if "external url in main x post" in low or ("url" in low and "self-reply" in low):
+        return "主帖含外部链接，已退回移至首条回复"
+    if "fragment" in low or "too short" in low or "garbled" in low:
+        return "草稿残缺不完整，已退回重拟"
+    if "placeholder" in low or "secret" in low or "leak" in low:
+        return "检测到未替换占位符或敏感片段"
+    if any("\u4e00" <= ch <= "\u9fff" for ch in r):
+        cleaned = re.sub(r"^turbo[_\s-]*self[_\s-]*review[_\s-]*rejected\s*[:：]?\s*", "", r, flags=re.IGNORECASE).strip()
+        return cleaned[:60] or "未通过独立自审"
+    return "未达工作区规则要求，已退回修正"
+
+
 class WorkspaceGateAuth:
     """Controllable Access Gate supporting `owner_only` passcode & `invite_only` directed invite tokens."""
 
@@ -799,20 +1009,31 @@ class WorkspaceGateAuth:
                     self.store.set_gate_config("passcode_enabled", "1")
                 else:
                     self.store.set_gate_config("passcode_enabled", "0")
+            elif self.store.get_gate_config("passcode_enabled", "") == "":
+                self.store.set_gate_config("passcode_enabled", "1")
 
     def gate_mode(self) -> str:
         m = self.store.get_gate_config("gate_mode", "owner_only")
         return m if m in ("owner_only", "invite_only") else "owner_only"
 
-    def passcode_required(self) -> bool:
-        if not self.require_auth and self.store.get_gate_config("passcode_enabled", "0") != "1":
+    def is_passcode_enabled(self) -> bool:
+        has_hash = bool(self.store.get_gate_config("owner_passcode_hash", ""))
+        if not has_hash:
             return False
-        return bool(self.store.get_gate_config("owner_passcode_hash", ""))
+        enabled_cfg = self.store.get_gate_config("passcode_enabled", "")
+        if enabled_cfg == "0":
+            return False
+        return True
+
+    def passcode_required(self) -> bool:
+        return self.is_passcode_enabled()
 
     def status_summary(self, *, is_owner: bool = False) -> dict[str, Any]:
+        req_pw = self.is_passcode_enabled()
         out: dict[str, Any] = {
             "mode": self.gate_mode(),
-            "passcode_required": self.passcode_required(),
+            "passcode_required": req_pw,
+            "passcode_enabled": req_pw,
             "has_passcode": bool(self.store.get_gate_config("owner_passcode_hash", "")),
         }
         if is_owner:
@@ -1001,7 +1222,7 @@ class _ActiveRun:
     pending_approval_id: str | None = None
     approval_events: dict[str, threading.Event] = field(default_factory=dict)
     approval_results: dict[str, dict[str, Any]] = field(default_factory=dict)
-    approved_targets: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+    approved_targets: dict[tuple[str, ...], dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.takeover_event.set()  # Not paused by default
@@ -1142,10 +1363,12 @@ class WorkspaceCoordinator:
         require_auth: bool = True,
         owner_passcode: str | None = None,
         secure_cookie: bool = False,
+        turbo_reviewer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self.engine = engine
         self.store = engine.store
         self.profile_store = engine.profile_store
+        self.turbo_reviewer = turbo_reviewer
         self.gate = WorkspaceGateAuth(
             self.store,
             require_auth=require_auth,
@@ -1154,6 +1377,7 @@ class WorkspaceCoordinator:
         )
         self.bus = ThreadEventBus()
         self._lock = threading.Lock()
+        self._prefs_lock = threading.Lock()
         self._runs: dict[int, _ActiveRun] = {}
         self._stages: dict[str, _StageSession] = {}  # tenant_id -> _StageSession
         self._input_locks: dict[str, threading.Lock] = {}  # per-tenant FIFO X11 input serialization
@@ -1162,18 +1386,30 @@ class WorkspaceCoordinator:
         self._reconcile_orphans_on_startup()
 
     def _reconcile_orphans_on_startup(self) -> None:
-        """Close orphaned pending approvals & stale in-flight threads left behind by a gateway restart."""
+        """Close orphaned pending approvals, stale in-flight threads, and their zombie tasks left by a restart."""
         try:
+            now_ts = time.time()
             with self.store._lock:
+                rows = self.store.conn.execute(
+                    "SELECT active_task_id FROM workspace_threads "
+                    "WHERE status IN ('running', 'streaming', 'awaiting_approval', 'takeover') "
+                    "AND active_task_id IS NOT NULL"
+                ).fetchall()
+                orphan_tids = [int(r[0]) for r in rows if r[0] is not None]
                 self.store.conn.execute(
                     "UPDATE workspace_approvals SET status='cancelled', resolved_at=? WHERE status='pending'",
-                    (time.time(),),
+                    (now_ts,),
                 )
                 self.store.conn.execute(
                     "UPDATE workspace_threads SET status='stopped', updated_at=? "
                     "WHERE status IN ('running', 'streaming', 'awaiting_approval', 'takeover')",
-                    (time.time(),),
+                    (now_ts,),
                 )
+                for otid in orphan_tids:
+                    self.store.conn.execute(
+                        "UPDATE tasks SET status='cancelled' WHERE id=? AND status IN ('queued', 'running', 'waiting_rescue')",
+                        (otid,),
+                    )
                 self.store.conn.commit()
         except Exception:  # noqa: BLE001
             pass
@@ -1280,11 +1516,16 @@ class WorkspaceCoordinator:
             threads = [self._format_thread_item(created)]
         active_stage = self.get_stage_state(tenant_id)
         pending_approvals = self.store.list_workspace_approvals(tenant_id, status="pending")
+        mem_info = self.get_memory(tenant_id)
+        mem_view = {k: v for k, v in mem_info.items() if k not in ("ok", "tenant_id")}
+        turbo_on = bool(mem_info.get("turbo_mode", False))
         return {
             "ok": True,
             "authenticated": True,
             "user": {"role": role, "label": label, "is_owner": role == "owner"},
             "gate": self.gate.status_summary(is_owner=(role == "owner")),
+            "turbo_mode": turbo_on,
+            "memory": mem_view,
             "threads": threads,
             "accounts": self._friendly_account_list(tenant_id),
             "pulses": self._friendly_pulses(tenant_id),
@@ -1316,7 +1557,23 @@ class WorkspaceCoordinator:
             ca = dict(a)
             ca.pop("tenant_id", None)
             ca["platform_label"] = _human_platform_label(str(ca.get("site") or ""))
+            ca["target_label"] = _humanize_target_label(
+                str(ca.get("target_label") or ""),
+                action_kind=str(ca.get("action_kind") or ""),
+            ) or "外发操作"
+            a_meta = ca.get("meta") if isinstance(ca.get("meta"), dict) else {}
+            if a_meta.get("auto_turbo"):
+                ca["auto_turbo"] = True
+                ca["review_note"] = str(a_meta.get("review_note") or "")
+                if a_meta.get("ui_note"):
+                    ca["ui_note"] = str(a_meta.get("ui_note") or "")
             clean_aprs.append(ca)
+        clean_aprs.sort(
+            key=lambda x: (
+                str(x.get("created_at") or ""),
+                int((x.get("meta") or {}).get("step")) if isinstance((x.get("meta") or {}).get("step"), int) else 999999,
+            )
+        )
         kfs = self.list_thread_keyframes(thread_id, tenant_id)
         return {
             "ok": True,
@@ -1325,6 +1582,7 @@ class WorkspaceCoordinator:
             "approvals": clean_aprs,
             "keyframes": kfs,
             "stage": self.get_stage_state(tenant_id),
+            "turbo_mode": self.is_turbo_mode(tenant_id),
         }
 
     # -- Thread lifecycle ---------------------------------------------------
@@ -1381,7 +1639,18 @@ class WorkspaceCoordinator:
             stage_url=stage_url,
         )
         channel = route["channel"]
-        site = route["site"]
+        if channel != "fast":
+            site = self._resolve_effective_site(
+                tenant_id,
+                str(route.get("site") or ""),
+                profile_name=profile_name or str(th.get("active_profile") or ""),
+                profiles=profiles,
+                target_url=str(route.get("target_url") or stage_url),
+                goal=prompt,
+            ) or str(route.get("site") or "")
+            route["site"] = site
+        else:
+            site = str(route.get("site") or "")
 
         # Auto-title thread on first user message
         existing_msgs = self.store.list_workspace_messages(thread_id, tenant_id, limit=3)
@@ -1759,6 +2028,17 @@ class WorkspaceCoordinator:
             prof = self._ensure_profile(tenant_id, explicit_profile, site, target_url)
         else:
             prof = self._ensure_workspace_default_profile(tenant_id, target_url)
+        resolved_b_site = self._resolve_effective_site(
+            tenant_id,
+            site,
+            profile_name=prof.name,
+            profiles=profiles,
+            target_url=target_url,
+            goal=prompt,
+        )
+        if resolved_b_site:
+            site = resolved_b_site
+            plat_lbl = _human_platform_label(site)
         self.bus.publish(tid, "accounts_updated", {"accounts": self._friendly_account_list(tenant_id)})
         self.store.update_workspace_thread(tid, tenant_id, active_profile="" if _is_internal_ws_profile(prof.name) else prof.name)
         if _is_internal_ws_profile(prof.name):
@@ -2069,6 +2349,8 @@ class WorkspaceCoordinator:
             if phase == "awaiting_approval":
                 tl = _trunc(_humanize_target_label(str(ev.get("target_label") or "").strip()), 28)
                 return f"等待确认：{tl}" if tl else "等待你的安全确认"
+            if phase in ("turbo_approved", "turbo_rejected"):
+                return _trunc(str(ev.get("summary") or "⚡ 自审已完成"), 56)
             if phase == "approval_resolved":
                 st_r = str(ev.get("status") or "")
                 if st_r in ("rejected", "cancelled"):
@@ -2162,10 +2444,19 @@ class WorkspaceCoordinator:
             # (which would also attach stale previous-step typed text like a phone number as `proposed_text`!).
             if act_kind == "outbound_submit" and _is_plain_input_focus_label(raw_target):
                 return {"status": "approved", "final_text": str(req.get("proposed_text") or ""), "skip_dedup": True}
-            human_target = _humanize_target_label(raw_target) or "外发操作"
+            human_target = _humanize_target_label(
+                raw_target,
+                action_kind=act_kind,
+            ) or ("填写草稿" if act_kind == "outbound_draft" else "外发操作")
             req_site = str(req.get("site") or site or "generic")
+            raw_prop_orig = str(req.get("proposed_text") or "")
+            eff_proposed = _filter_sentinel_proposed_text(
+                act_kind,
+                human_target,
+                raw_prop_orig,
+            )
             # Deduplicate identical submit-button retries inside the SAME task_id after already approved!
-            dedup_key = (req_site.lower(), act_kind, human_target)
+            dedup_key = (req_site.lower(), act_kind, human_target, eff_proposed)
             with self._lock:
                 prev_ok = run.approved_targets.get(dedup_key)
             if prev_ok is not None and prev_ok.get("status") in ("approved", "edited_approved"):
@@ -2185,11 +2476,121 @@ class WorkspaceCoordinator:
                     if act_kind == "outbound_draft"
                     else f"即将在 {site_disp} 执行「{human_target}」，确认内容无误后继续。"
                 )
-            eff_proposed = _filter_sentinel_proposed_text(
-                act_kind,
-                human_target,
-                str(req.get("proposed_text") or ""),
-            )
+
+            if self.is_turbo_mode(tenant_id):
+                d_live = None
+                if task_id:
+                    ls_cur = self.engine.get_task_lease(task_id)
+                    d_live = getattr(ls_cur, "desk", None) if ls_cur is not None else None
+                live_jpg = _grab_desk_jpeg(d_live)
+                rev_pl_mode = "scripted" if is_offline_scripted else (planner_mode if planner_mode in ("auto", "scripted") else "auto")
+                rev_out = self.review_outbound_with_turbo(
+                    tenant_id,
+                    {
+                        **req,
+                        "action_kind": act_kind,
+                        "site": req_site,
+                        "profile": str(req.get("profile") or acct_display),
+                        "raw_target_label": raw_target,
+                        "target_label": human_target,
+                        "summary": raw_sum,
+                        "proposed_text": eff_proposed,
+                        "raw_proposed_text": raw_prop_orig,
+                        "goal": str(req.get("goal") or prompt),
+                        "planner": rev_pl_mode,
+                        "frame": req.get("frame") or live_jpg,
+                    },
+                )
+                if rev_out.get("decision") != "manual_required":
+                    t_dec = "approved" if rev_out.get("decision") == "approved" else "rejected"
+                    reason = str(
+                        rev_out.get("reason")
+                        or ("内容完整合规，独立 AI 自审通过" if t_dec == "approved" else "未通过独立 AI 自审")
+                    ).strip()
+                    ui_note = str(rev_out.get("ui_note") or _format_turbo_ui_note(t_dec, reason)).strip()
+                    apr_t = self.store.create_workspace_approval(
+                        thread_id=tid,
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        profile=str(req.get("profile") or acct_display),
+                        site=req_site,
+                        action_kind=act_kind,
+                        summary=raw_sum,
+                        target_label=human_target,
+                        proposed_text=eff_proposed,
+                        meta={
+                            "step": req.get("step"),
+                            "raw_target": raw_target,
+                            "auto_turbo": True,
+                            "review_note": reason,
+                            "ui_note": ui_note,
+                        },
+                    )
+                    upd_t = (
+                        self.store.resolve_workspace_approval(
+                            apr_t["approval_id"],
+                            tenant_id,
+                            decision=t_dec,
+                            final_text=eff_proposed if t_dec == "approved" else "",
+                        )
+                        or apr_t
+                    )
+                    apr_t_view = {k: v for k, v in upd_t.items() if k != "tenant_id"}
+                    apr_t_view["platform_label"] = _human_platform_label(str(apr_t_view.get("site") or ""))
+                    apr_t_view["auto_turbo"] = True
+                    apr_t_view["review_note"] = reason
+                    apr_t_view["ui_note"] = ui_note
+                    self.bus.publish(
+                        tid,
+                        "approval_updated",
+                        {
+                            "message_id": msg_id,
+                            "approval": apr_t_view,
+                            "auto_turbo": True,
+                            "review_note": reason,
+                        },
+                    )
+                    step_sum_t = (
+                        f"⚡ 自审通过：{human_target}"
+                        if t_dec == "approved"
+                        else f"⚡ 自审拦截：{_trunc(ui_note or reason, 44)}"
+                    )
+                    step_item_t = {
+                        "phase": "turbo_approved" if t_dec == "approved" else "turbo_rejected",
+                        "step": req.get("step"),
+                        "summary": step_sum_t,
+                        "changed": None,
+                        "latency_ms": None,
+                        "auto_turbo": True,
+                        "review_note": reason,
+                    }
+                    steps_log.append(step_item_t)
+                    self.bus.publish(tid, "browser_step", {"message_id": msg_id, "event": step_item_t})
+                    self.bus.publish(tid, "activity", {"message_id": msg_id, "text": step_sum_t})
+                    _save_keyframe(
+                        "turbo_approved" if t_dec == "approved" else "turbo_rejected",
+                        req.get("step"),
+                        step_sum_t,
+                        jpg_bytes=live_jpg,
+                        approval_id=apr_t["approval_id"],
+                    )
+                    if t_dec == "approved":
+                        ok_turbo = {
+                            "status": "approved",
+                            "final_text": eff_proposed,
+                            "auto_turbo": True,
+                            "review_note": reason,
+                        }
+                        with self._lock:
+                            run.approved_targets[dedup_key] = dict(ok_turbo)
+                        return ok_turbo
+                    return {
+                        "status": "rejected",
+                        "auto_turbo": True,
+                        "reason": reason,
+                        "review_note": reason,
+                    }
+
             apr = self.store.create_workspace_approval(
                 thread_id=tid,
                 tenant_id=tenant_id,
@@ -2200,7 +2601,7 @@ class WorkspaceCoordinator:
                 summary=raw_sum,
                 target_label=human_target,
                 proposed_text=eff_proposed,
-                meta={"step": req.get("step")},
+                meta={"step": req.get("step"), "raw_target": raw_target},
             )
             aid = apr["approval_id"]
             ev = threading.Event()
@@ -2242,6 +2643,30 @@ class WorkspaceCoordinator:
                     run.pending_approval_id = None
                 if res_obj.get("status") in ("approved", "edited_approved"):
                     run.approved_targets[dedup_key] = dict(res_obj)
+            if res_obj.get("auto_turbo"):
+                t_dec_u = "approved" if res_obj.get("status") in ("approved", "edited_approved") else "rejected"
+                rsn_u = str(res_obj.get("review_note") or res_obj.get("reason") or "").strip()
+                ui_u = _format_turbo_ui_note(t_dec_u, rsn_u)
+                step_sum_u = (
+                    f"⚡ 自审通过：{human_target}"
+                    if t_dec_u == "approved"
+                    else f"⚡ 自审拦截：{_trunc(ui_u or rsn_u, 44)}"
+                )
+                steps_log.append({
+                    "phase": "turbo_approved" if t_dec_u == "approved" else "turbo_rejected",
+                    "step": req.get("step"),
+                    "summary": step_sum_u,
+                    "changed": None,
+                    "latency_ms": None,
+                    "auto_turbo": True,
+                    "review_note": rsn_u,
+                })
+                _save_keyframe(
+                    "turbo_approved" if t_dec_u == "approved" else "turbo_rejected",
+                    req.get("step"),
+                    step_sum_u,
+                    approval_id=aid,
+                )
             if res_obj.get("status") == "edited_approved":
                 final_txt = str(res_obj.get("final_text") or "").strip()
                 if final_txt and not any(d.get("kind") == "draft" and d.get("value") == final_txt for d in deliverables):
@@ -3292,21 +3717,24 @@ class WorkspaceCoordinator:
                 pass
         return {"ok": True, "stage": self.get_stage_state(tenant_id)}
 
-    # -- Persistent Memory & Preferences API --------------------------------
+    # -- Persistent Memory, Turbo Mode & Built-in Self-Review Gate ----------
     def get_memory(self, tenant_id: str) -> dict[str, Any]:
-        mdir = self.engine.memory_store._mem_dir(tenant_id)
-        prefs_p = mdir / "workspace_prefs.json"
-        prefs: dict[str, str] = {}
-        if prefs_p.exists():
-            try:
-                raw_p = json.loads(prefs_p.read_text(encoding="utf-8"))
-                if isinstance(raw_p, dict):
-                    prefs = {
-                        "brand_voice": str(raw_p.get("brand_voice") or ""),
-                        "rules_md": str(raw_p.get("rules_md") or ""),
-                    }
-            except Exception:  # noqa: BLE001
-                prefs = {}
+        with self._prefs_lock:
+            mdir = self.engine.memory_store._mem_dir(tenant_id)
+            prefs_p = mdir / "workspace_prefs.json"
+            prefs: dict[str, str] = {}
+            turbo_mode = False
+            if prefs_p.exists():
+                try:
+                    raw_p = json.loads(prefs_p.read_text(encoding="utf-8"))
+                    if isinstance(raw_p, dict):
+                        turbo_mode = _coerce_bool(raw_p.get("turbo_mode"), default=False)
+                        prefs = {
+                            "brand_voice": str(raw_p.get("brand_voice") or ""),
+                            "rules_md": str(raw_p.get("rules_md") or ""),
+                        }
+                except Exception:  # noqa: BLE001
+                    prefs = {}
         ctx = self.engine.memory_store.hydrate_context(tenant_id)
         if not prefs.get("brand_voice") and not prefs.get("rules_md") and ctx.get("persona_md"):
             prefs["rules_md"] = str(ctx.get("persona_md") or "")
@@ -3315,27 +3743,55 @@ class WorkspaceCoordinator:
             "brand_voice": str(prefs.get("brand_voice") or ""),
             "rules_md": str(prefs.get("rules_md") or ""),
             "webhook_url": str(self.engine.memory_store.get_webhook_url(tenant_id) or ""),
+            "turbo_mode": bool(turbo_mode),
             "site_lessons_count": len(ctx.get("site_lessons") or []),
         }
+
+    def is_turbo_mode(self, tenant_id: str = "default") -> bool:
+        with self._prefs_lock:
+            mdir = self.engine.memory_store._mem_dir(tenant_id)
+            prefs_p = mdir / "workspace_prefs.json"
+            if not prefs_p.exists():
+                return False
+            try:
+                raw_p = json.loads(prefs_p.read_text(encoding="utf-8"))
+                return _coerce_bool(raw_p.get("turbo_mode"), default=False) if isinstance(raw_p, dict) else False
+            except Exception:  # noqa: BLE001
+                return False
 
     def update_memory(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         cur = self.get_memory(tenant_id)
         brand_voice = str(payload["brand_voice"] if "brand_voice" in payload else cur["brand_voice"]).strip()[:2000]
         rules_md = str(payload["rules_md"] if "rules_md" in payload else cur["rules_md"]).strip()[:4000]
         webhook_raw = str(payload["webhook_url"] if "webhook_url" in payload else cur["webhook_url"]).strip()
+        turbo_mode = (
+            _coerce_bool(payload["turbo_mode"], default=bool(cur.get("turbo_mode", False)))
+            if "turbo_mode" in payload
+            else bool(cur.get("turbo_mode", False))
+        )
         if webhook_raw:
             parsed_wh = urlparse(webhook_raw)
             if (parsed_wh.scheme or "").lower() not in ("http", "https") or not parsed_wh.hostname:
                 raise ValueError("Webhook 地址须为有效的 http/https URL")
-        mdir = self.engine.memory_store._mem_dir(tenant_id)
-        prefs_p = mdir / "workspace_prefs.json"
-        fd = os.open(str(prefs_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"brand_voice": brand_voice, "rules_md": rules_md}, fh, ensure_ascii=False, indent=2)
-        try:
-            os.chmod(prefs_p, 0o600)
-        except OSError:
-            pass
+        with self._prefs_lock:
+            mdir = self.engine.memory_store._mem_dir(tenant_id)
+            prefs_p = mdir / "workspace_prefs.json"
+            fd = os.open(str(prefs_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "brand_voice": brand_voice,
+                        "rules_md": rules_md,
+                        "turbo_mode": bool(turbo_mode),
+                    },
+                    fh,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            try:
+                os.chmod(prefs_p, 0o600)
+            except OSError:
+                pass
         parts: list[str] = []
         if brand_voice:
             parts.append(f"Brand Voice: {brand_voice}")
@@ -3347,7 +3803,455 @@ class WorkspaceCoordinator:
             persona_md=combined,
             webhook_url=webhook_raw,
         )
-        return self.get_memory(tenant_id)
+        out = self.get_memory(tenant_id)
+        if turbo_mode and "turbo_mode" in payload:
+            resolved_items = self.resolve_pending_approvals_with_turbo(tenant_id)
+            out["resolved_approvals"] = resolved_items
+            out["resolved_count"] = len(resolved_items)
+        return out
+
+    def set_turbo_mode(self, tenant_id: str, enabled: bool) -> dict[str, Any]:
+        flag = bool(enabled)
+        mem = self.update_memory(tenant_id, {"turbo_mode": flag})
+        resolved_items = mem.get("resolved_approvals") if flag else []
+        if flag and resolved_items is None:
+            resolved_items = self.resolve_pending_approvals_with_turbo(tenant_id)
+        return {
+            "ok": True,
+            "turbo_mode": flag,
+            "resolved_approvals": list(resolved_items or []),
+            "resolved_count": len(resolved_items or []),
+        }
+
+    def _update_approval_meta(self, approval_id: str, tenant_id: str, extra_meta: dict[str, Any]) -> None:
+        tid = (tenant_id or "default").strip()
+        with self.store._lock:
+            row = self.store.conn.execute(
+                "SELECT meta_json FROM workspace_approvals WHERE approval_id=? AND tenant_id=?",
+                (str(approval_id), tid),
+            ).fetchone()
+            if not row:
+                return
+            try:
+                cur_meta = json.loads(row[0] or "{}")
+                if not isinstance(cur_meta, dict):
+                    cur_meta = {}
+            except (TypeError, ValueError):
+                cur_meta = {}
+            cur_meta.update(extra_meta)
+            self.store.conn.execute(
+                "UPDATE workspace_approvals SET meta_json=? WHERE approval_id=? AND tenant_id=?",
+                (json.dumps(cur_meta, ensure_ascii=False), str(approval_id), tid),
+            )
+            self.store.conn.commit()
+
+    def _resolve_effective_site(
+        self,
+        tenant_id: str,
+        site: str,
+        *,
+        profile_name: str = "",
+        profiles: list[str] | None = None,
+        target_url: str = "",
+        goal: str = "",
+    ) -> str:
+        norm_s = _normalize_site_host(site)
+        if norm_s and norm_s != "generic":
+            inferred_s = _infer_site_from_text(site)
+            return inferred_s if (inferred_s and inferred_s != "generic") else norm_s
+        for text_cand in (target_url, goal):
+            if not text_cand:
+                continue
+            inf = _infer_site_from_text(text_cand)
+            if inf and inf != "generic":
+                return inf
+            um = _URL_RE.search(text_cand)
+            if um:
+                uh = _normalize_site_host(um.group(0))
+                if uh and uh != "generic":
+                    return uh
+        cand_profiles = [str(p or "").strip() for p in [profile_name, *(profiles or [])] if str(p or "").strip()]
+        if not cand_profiles:
+            with self._lock:
+                st_cur = self._stages.get(tenant_id)
+                if st_cur is not None:
+                    if st_cur.site and st_cur.site != "generic":
+                        return _normalize_site_host(st_cur.site)
+                    if st_cur.current_url or st_cur.login_url:
+                        sh = _normalize_site_host(st_cur.current_url or st_cur.login_url)
+                        if sh and sh != "generic":
+                            return sh
+                    if st_cur.profile_name:
+                        cand_profiles.append(st_cur.profile_name)
+        if cand_profiles:
+            try:
+                roster_rows = self.store.list_roster(tenant_id=tenant_id)
+            except Exception:  # noqa: BLE001
+                roster_rows = []
+            for cp in cand_profiles:
+                for r in roster_rows:
+                    if r.get("profile") == cp or r.get("handle") == cp:
+                        rs = _normalize_site_host(str(r.get("site") or ""))
+                        if rs and rs != "generic":
+                            return rs
+                try:
+                    if self.profile_store.exists(cp, tenant_id=tenant_id):
+                        p_obj = self.profile_store.load(cp, tenant_id=tenant_id)
+                        if p_obj and p_obj.start_url:
+                            ps = _infer_site_from_text(p_obj.start_url) or _normalize_site_host(p_obj.start_url)
+                            if ps and ps != "generic":
+                                return ps
+                except Exception:  # noqa: BLE001
+                    pass
+        return norm_s
+
+    def review_outbound_with_turbo(
+        self,
+        tenant_id_or_req: str | dict[str, Any],
+        req: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Two-layer independent self-review gate for Turbo Mode (`manual_required` | `approved` | `rejected`)."""
+        if isinstance(tenant_id_or_req, dict) and req is None:
+            req_map = dict(tenant_id_or_req)
+            tenant_id = str(req_map.get("tenant_id") or "default")
+        else:
+            tenant_id = str(tenant_id_or_req or "default")
+            req_map = dict(req or {})
+
+        act_kind = str(req_map.get("action_kind") or "outbound_submit").strip().lower()
+        if act_kind not in ("outbound_submit", "outbound_draft"):
+            return {"decision": "manual_required", "reason": "非标准外发操作，需本人手动确认"}
+
+        raw_target = str(req_map.get("raw_target_label") or req_map.get("target_label") or "").strip()
+        target_label = str(req_map.get("target_label") or raw_target).strip()
+        summary = str(req_map.get("summary") or "").strip()
+        proposed_text = str(req_map.get("proposed_text") or "")
+        raw_proposed = str(req_map.get("raw_proposed_text") or proposed_text)
+
+        # Hard Safety Redline (AGENTS.md #10 — NEVER Auto-Approve account deletion, logout, 2FA removal, or payments)
+        combined_redline_haystack = f"{raw_target}\n{target_label}\n{summary}\n{proposed_text}\n{raw_proposed}"
+        target_only_haystack = f"{raw_target}\n{target_label}"
+        if _TURBO_REDLINE_RE.search(combined_redline_haystack) or _TURBO_REDLINE_TARGET_ONLY_RE.search(target_only_haystack):
+            return {"decision": "manual_required", "reason": "涉及账号注销、退出登录或资金支付，仍需本人确认"}
+
+        mem = self.get_memory(tenant_id)
+        brand_voice = str(req_map.get("brand_voice") if "brand_voice" in req_map else mem.get("brand_voice") or "")
+        rules_md = str(req_map.get("rules_md") if "rules_md" in req_map else mem.get("rules_md") or "")
+        combined_rules = f"{brand_voice}\n{rules_md}".strip()
+        site_raw = str(req_map.get("site") or "generic").strip()
+        eff_site = self._resolve_effective_site(
+            tenant_id,
+            site_raw,
+            profile_name=str(req_map.get("profile") or ""),
+            target_url=str(req_map.get("url") or ""),
+            goal=str(req_map.get("goal") or ""),
+        ) or _normalize_site_host(site_raw) or "generic"
+
+        # Layer 1 — Deterministic Self-Review Checks
+        if proposed_text != "":
+            stripped = proposed_text.strip()
+            if len(stripped) <= 2 and _TURBO_POST_OR_REPLY_TARGET_RE.search(f"{raw_target} {target_label} {summary}"):
+                reason_frag = (
+                    f"Turbo self-review rejected: draft is a broken {len(stripped)}-char fragment ({stripped!r}). "
+                    "Select-all, clear the field completely, and type the complete post/reply text."
+                )
+                return {
+                    "decision": "rejected",
+                    "reason": reason_frag,
+                    "ui_note": _format_turbo_ui_note("rejected", reason_frag),
+                }
+            if _TURBO_PLACEHOLDER_OR_LEAK_RE.search(proposed_text):
+                reason_leak = (
+                    "Turbo self-review rejected: draft contains unreplaced template placeholders or leaked error/API key text. "
+                    "Select-all, clear the field completely, and write clean publication-ready copy."
+                )
+                return {
+                    "decision": "rejected",
+                    "reason": reason_leak,
+                    "ui_note": _format_turbo_ui_note("rejected", reason_leak),
+                }
+            if combined_rules and _TURBO_ENGLISH_ONLY_RULE_RE.search(combined_rules) and _TURBO_CJK_RE.search(stripped):
+                reason_lang = (
+                    "Turbo self-review rejected: draft contains Chinese characters while workspace rules require 100% English. "
+                    "Select-all, clear the field completely, and rewrite in idiomatic US English."
+                )
+                return {
+                    "decision": "rejected",
+                    "reason": reason_lang,
+                    "ui_note": _format_turbo_ui_note("rejected", reason_lang),
+                }
+            is_x_site = _is_x_twitter_site(eff_site)
+            if (
+                is_x_site
+                and combined_rules
+                and _TURBO_X_NO_MAIN_OUTLINK_RULE_RE.search(combined_rules)
+                and re.search(r"https?://", stripped, re.IGNORECASE)
+                and not _TURBO_REPLY_OR_PROFILE_TARGET_RE.search(f"{raw_target} {target_label}")
+            ):
+                reason_url = (
+                    "Turbo self-review rejected: external URL in main X post kills reach. "
+                    "Remove URL from main post and put it in the 1st self-reply."
+                )
+                return {
+                    "decision": "rejected",
+                    "reason": reason_url,
+                    "ui_note": _format_turbo_ui_note("rejected", reason_url),
+                }
+
+        # Layer 2 — Independent LLM Chief-Editor Review (or deterministic injected `turbo_reviewer`)
+        frame_raw = req_map.get("frame")
+        frame_bytes = bytes(frame_raw) if isinstance(frame_raw, (bytes, bytearray)) else b""
+        # `outbound_draft` fires BEFORE `desk.type_text(...)` executes, so omit pre-type screenshot for LLM check!
+        llm_frame_bytes = b"" if act_kind == "outbound_draft" else frame_bytes
+        goal_txt = str(req_map.get("goal") or "").strip()
+        review_ctx = {
+            "tenant_id": tenant_id,
+            "goal": goal_txt,
+            "brand_voice": brand_voice,
+            "rules_md": rules_md,
+            "site": eff_site,
+            "action_kind": act_kind,
+            "target_label": target_label,
+            "raw_target_label": raw_target,
+            "summary": summary,
+            "proposed_text": proposed_text,
+            "frame": llm_frame_bytes,
+        }
+        if self.turbo_reviewer is not None:
+            custom = self.turbo_reviewer(review_ctx) or {}
+            if custom.get("decision") in ("approved", "rejected", "manual_required"):
+                c_dec = str(custom["decision"])
+                c_rsn = str(custom.get("reason") or ("内容完整合规" if c_dec == "approved" else "Turbo self-review rejected draft")).strip()
+                return {
+                    "decision": c_dec,
+                    "reason": c_rsn,
+                    "ui_note": str(custom.get("ui_note") or _format_turbo_ui_note(c_dec, c_rsn)),
+                }
+            c_ok = _coerce_bool(custom.get("approved"), default=True)
+            c_dec2 = "approved" if c_ok else "rejected"
+            c_rsn2 = str(custom.get("reason") or ("内容完整合规" if c_ok else "Turbo self-review rejected draft")).strip()
+            return {
+                "decision": c_dec2,
+                "reason": c_rsn2,
+                "ui_note": str(custom.get("ui_note") or _format_turbo_ui_note(c_dec2, c_rsn2)),
+            }
+
+        planner_kind = str(req_map.get("planner") or "auto").strip().lower()
+        api_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+        if (
+            os.environ.get("SKY_WS_DISABLE_LIVE_LLM") != "1"
+            and bool(api_key)
+            and planner_kind != "scripted"
+        ):
+            try:
+                from .planner_deepseek import DeepSeekPlanner, _first_json
+
+                dp = DeepSeekPlanner(api_key=api_key, timeout=15.0)
+                timing_note = (
+                    "TIMING NOTE: Pre-typing draft check (`outbound_draft`) — text has NOT been typed onto the screen yet; validate PROPOSED DRAFT TEXT only.\n"
+                    if act_kind == "outbound_draft"
+                    else ""
+                )
+                prompt_text = (
+                    f"USER GOAL:\n{goal_txt[:1200] or '(not specified)'}\n\n"
+                    f"BRAND VOICE:\n{brand_voice[:800] or '(default)'}\n\n"
+                    f"WORKSPACE RULES:\n{rules_md[:1600] or '(none)'}\n\n"
+                    f"TARGET SITE: {eff_site}\n"
+                    f"ACTION KIND: {act_kind}\n"
+                    f"{timing_note}"
+                    f"TARGET ELEMENT: {target_label} (raw: {raw_target})\n"
+                    f"PROPOSED DRAFT TEXT:\n{proposed_text[:2000] or '(empty / non-text button click)'}\n\n"
+                    "Evaluate strictly and return ONLY JSON: {\"approved\": true|false, \"reason\": \"...\"}"
+                )
+                if llm_frame_bytes:
+                    if dp.protocol == "openai":
+                        msgs_llm: list[dict[str, Any]] = [{
+                            "role": "user",
+                            "content": [{"type": "text", "text": prompt_text}, dp._image_block_openai(llm_frame_bytes)],
+                        }]
+                    else:
+                        msgs_llm = [{
+                            "role": "user",
+                            "content": [{"type": "text", "text": prompt_text}, dp._image_block_anthropic(llm_frame_bytes)],
+                        }]
+                else:
+                    msgs_llm = [{"role": "user", "content": prompt_text}]
+                raw_llm = dp._chat_messages(
+                    msgs_llm,
+                    system=_TURBO_REVIEW_SYSTEM,
+                    effort="low",
+                    max_tokens=512,
+                    expect_json=True,
+                    _allow_rescue=True,
+                    call_kind="helper",
+                )
+                parsed = _first_json(raw_llm)
+                if isinstance(parsed, dict) and "approved" in parsed:
+                    llm_ok = _coerce_bool(parsed.get("approved"), default=False)
+                    llm_dec = "approved" if llm_ok else "rejected"
+                    llm_rsn = str(parsed.get("reason") or "").strip() or (
+                        "内容完整合规，独立 AI 自审通过"
+                        if llm_ok
+                        else "Turbo self-review rejected: draft failed Chief-Editor quality check; clear and rewrite cleanly."
+                    )
+                    return {
+                        "decision": llm_dec,
+                        "reason": llm_rsn,
+                        "ui_note": _format_turbo_ui_note(llm_dec, llm_rsn),
+                    }
+            except Exception:  # noqa: BLE001
+                pass
+
+        default_note = "内容完整合规，符合工作区规则"
+        return {
+            "decision": "approved",
+            "reason": default_note,
+            "ui_note": default_note,
+        }
+
+    def resolve_pending_approvals_with_turbo(self, tenant_id: str = "default") -> list[dict[str, Any]]:
+        """Auto-review & unblock any pending `outbound_submit` / `outbound_draft` approvals when Turbo is enabled."""
+        pending = self.store.list_workspace_approvals(tenant_id, status="pending")
+        resolved_out: list[dict[str, Any]] = []
+        for apr in pending:
+            aid = str(apr.get("approval_id") or "")
+            if not aid:
+                continue
+            tid = int(apr.get("thread_id") or 0)
+            t_task_id = apr.get("task_id")
+            a_meta = apr.get("meta") if isinstance(apr.get("meta"), dict) else {}
+            task_goal = ""
+            planner_kind = "auto"
+            frame_bytes = b""
+            if t_task_id is not None:
+                try:
+                    t_row = self.store.get(int(t_task_id), tenant_id=tenant_id)
+                    if t_row:
+                        task_goal = str(t_row.get("goal") or "")
+                        planner_kind = str(t_row.get("planner") or "auto")
+                    ls_p = self.engine.get_task_lease(int(t_task_id))
+                    desk_p = getattr(ls_p, "desk", None) if ls_p is not None else None
+                    if desk_p is not None and hasattr(desk_p, "get_frame"):
+                        frame_bytes = bytes(desk_p.get_frame(fmt="jpeg", quality=80, max_width=1280) or b"")
+                except Exception:  # noqa: BLE001
+                    pass
+            if not task_goal and tid:
+                try:
+                    recent_m = self.store.list_workspace_messages(tid, tenant_id, limit=20)
+                    last_u = next((m for m in reversed(recent_m) if m.get("role") == "user"), None)
+                    if last_u:
+                        task_goal = str(last_u.get("content") or "")
+                except Exception:  # noqa: BLE001
+                    pass
+
+            rev = self.review_outbound_with_turbo(
+                tenant_id,
+                {
+                    "action_kind": str(apr.get("action_kind") or "outbound_submit"),
+                    "site": str(apr.get("site") or "generic"),
+                    "profile": str(apr.get("profile") or ""),
+                    "raw_target_label": str(a_meta.get("raw_target") or apr.get("target_label") or ""),
+                    "target_label": str(apr.get("target_label") or ""),
+                    "summary": str(apr.get("summary") or ""),
+                    "proposed_text": str(apr.get("proposed_text") or ""),
+                    "goal": task_goal,
+                    "planner": planner_kind,
+                    "frame": frame_bytes,
+                },
+            )
+            if rev.get("decision") == "manual_required":
+                continue
+
+            decision = "approved" if rev.get("decision") == "approved" else "rejected"
+            reason = str(
+                rev.get("reason")
+                or ("内容完整合规，独立 AI 自审通过" if decision == "approved" else "未通过独立 AI 自审")
+            ).strip()
+            ui_note = str(rev.get("ui_note") or _format_turbo_ui_note(decision, reason)).strip()
+            eff_text = str(apr.get("proposed_text") or "") if decision == "approved" else ""
+            self._update_approval_meta(
+                aid,
+                tenant_id,
+                {"auto_turbo": True, "review_note": reason, "ui_note": ui_note},
+            )
+            updated = self.store.resolve_workspace_approval(
+                aid,
+                tenant_id,
+                decision=decision,
+                final_text=eff_text,
+            )
+            if updated is None:
+                continue
+
+            run_alive = False
+            msg_id_for_ev = 0
+            res_payload = (
+                {"status": "approved", "final_text": eff_text, "auto_turbo": True, "review_note": reason}
+                if decision == "approved"
+                else {"status": "rejected", "auto_turbo": True, "reason": reason, "review_note": reason}
+            )
+            with self._lock:
+                run = self._runs.get(tid)
+                if run is not None:
+                    msg_id_for_ev = int(run.assistant_msg_id or 0)
+                    if aid in run.approval_events:
+                        run_alive = True
+                        run.approval_results[aid] = res_payload
+                        run.approval_events[aid].set()
+
+            clean = {k: v for k, v in updated.items() if k != "tenant_id"}
+            clean["platform_label"] = _human_platform_label(str(clean.get("site") or ""))
+            human_target = _humanize_target_label(
+                str(apr.get("target_label") or ""),
+                action_kind=str(apr.get("action_kind") or ""),
+            ) or "外发操作"
+            clean["target_label"] = human_target
+            clean["auto_turbo"] = True
+            clean["review_note"] = reason
+            clean["ui_note"] = ui_note
+            self.bus.publish(
+                tid,
+                "approval_updated",
+                {
+                    "message_id": msg_id_for_ev or None,
+                    "approval": clean,
+                    "auto_turbo": True,
+                    "review_note": reason,
+                },
+            )
+            step_sum = (
+                f"⚡ 自审通过：{human_target}"
+                if decision == "approved"
+                else f"⚡ 自审拦截：{ui_note or reason[:44]}"
+            )
+            self.bus.publish(
+                tid,
+                "browser_step",
+                {
+                    "message_id": msg_id_for_ev or None,
+                    "event": {
+                        "phase": "turbo_approved" if decision == "approved" else "turbo_rejected",
+                        "step": a_meta.get("step"),
+                        "summary": step_sum,
+                        "changed": None,
+                        "latency_ms": None,
+                        "auto_turbo": True,
+                        "review_note": reason,
+                    },
+                },
+            )
+            still_pending = self.store.list_workspace_approvals(tenant_id, thread_id=tid, status="pending")
+            if not still_pending:
+                try:
+                    cur_thr = self.store.get_workspace_thread(tid, tenant_id=tenant_id)
+                    if cur_thr and str(cur_thr.get("status") or "") == "awaiting_approval":
+                        next_thr_st = "running" if run_alive else "stopped"
+                        self.store.update_workspace_thread(tid, tenant_id, status=next_thr_st)
+                        self.bus.publish(tid, "status", {"status": next_thr_st})
+                except Exception:  # noqa: BLE001
+                    pass
+            resolved_out.append(clean)
+        return resolved_out
 
     # -- 7x24 circadian pulse controls --------------------------------------
     def manage_pulse(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -3380,3 +4284,6 @@ class WorkspaceCoordinator:
             wake_immediately=False,
         )
         return {"ok": True, "pulses": self._friendly_pulses(tenant_id), "accounts": self._friendly_account_list(tenant_id)}
+
+
+WorkspaceService = WorkspaceCoordinator

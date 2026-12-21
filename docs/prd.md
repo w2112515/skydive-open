@@ -2,7 +2,7 @@
 
 产品方向见 [direction.md](direction.md)；各版本细节见 [plans/](plans/)；多方协作规矩见 [collaboration.md](collaboration.md)。本文站在整体描述产品现在是什么。
 
-功能状态、现行规则和整体结构核对于：2026-12-20（v1.0–v1.4 核心代码与 Linux 长程基准已收口；v1.5 官方独立 Beyond-Muse 网页工作台已完成并通过双端 `126/126` 单测与荷兰真机实测闭环）。
+功能状态、现行规则和整体结构核对于：2026-12-21（v1.0–v1.4 核心代码与 Linux 长程基准已收口；v1.5 官方独立 Beyond-Muse 网页工作台、Workspace `Turbo Mode` 双层外发自审门禁与 **Apex Pure-Vision CUA 引擎**已完成，通过双端 `149/149` 单测全绿与荷兰真机 `bench_long.py` [`n=5`] 冷态 `DS` `10/10=100%` [均值 `23,588` 计费 Token]、热态 `VSCR_ADAPT` `5/5=100%` [均值 `12,939` 计费 Token，最优 `5,032`]、全 21 轮真跑 `unfocused_typing == 0` 验收）。
 
 ## 谁在用、用来做什么
 
@@ -19,7 +19,7 @@
 - **租户用量账本与精密操作风 Web 控制台单页（`/console` 亮/暗自适应、WCAG 2.2 AA 对比度、移动端容器查询卡片化）**：已完成（v1.0）
 - **按需水合客户专属 Super-Agent 总管（空闲 0 MB 内存；维护客户品牌记忆、板块禁忌与账号×邮箱×代理花名册；支持 `targets` 一对一异构参数表战役拆单）**：已完成（v1.1）
 - **Canary-First 先遣探路门禁与 `Tenant×Site×ASN` 偏移对数正态错峰发车器（1 号未跑通固化前 2..N 号零槽位待命，跑通后按人类偏态间隔错峰入场防同秒齐射封号）**：已完成（v1.1）+ 本版增强（v1.2）
-- **官方独立 Beyond-Muse 分屏 Super-Agent 工作台（`/` 与 `/app`，对标 Apple HI × Meta Muse × Linear）**：已完成（v1.5）——可折叠四空间导航栏（`对话 / 账号空间 / 自动巡航 / 记忆与偏好`）、独立 `⌘K` 命令面板与零术语连接账号流程；中间三层流式对话（紧凑动态胶囊、嵌入式 Sentinel 安全审批卡 [批准 / 在线改字后按修改执行 / 拒绝 → `0ms` 单行回执]、结构化交付物卡片与中途纠偏/中止）；右侧跨轮持久零 CDP `Camoufox` 实时云浏览器（`83px` 原生顶栏安全裁切、免接管直连物理键鼠/中文 IME 双端 FIFO 代理、`wait_ms` 长轮询防闪烁换帧、关键帧时间轴与 `10 分钟` 空闲自动回收）；统一访问门禁联动锁死 `/`、`/console`、`/canvas`、`/api/v1/*` 与 `/mcp`（含 `X-Sky-Workspace: 1` CSRF、`X-Frame-Options` 与 `Referrer-Policy`），达到 WCAG 2.2 AA 对比度（亮色 `≥4.85:1` / 暗色 `≥5.34:1`）并适配 `390×844` 移动端抽屉与单列弹窗。
+- **官方独立 Beyond-Muse 分屏 Super-Agent 工作台（`/` 与 `/app`，对标 Apple HI × Meta Muse × Linear）**：已完成（v1.5）+ 本版增强（2026-12-21）——可折叠四空间导航栏（`对话 / 账号空间 / 自动巡航 / 记忆与偏好`）、独立 `⌘K` 命令面板与零术语连接账号流程；中间三层流式对话（紧凑动态胶囊、嵌入式 Sentinel 安全审批卡 [批准 / 在线改字后按修改执行 / 拒绝 → `0ms` 单行回执]、结构化交付物卡片与中途纠偏/中止）；内置可选 **Workspace `Turbo Mode` 双层独立外发自审门禁**（`review_outbound_with_turbo`：第 1 层确定性拦截残缺碎字/未替换占位符/密钥泄漏/纯英文或 X 主帖禁外链等工作区规则违规，第 2 层独立总编模型结合画面与草稿复核，且对**注销账号 / 退出登录 / 关闭 2FA / 订单支付**强制触发 `manual_required` 硬红线熔断永不自动放行）及 `.agents/skills/x-growth-ops` 实战增长手册；右侧跨轮持久零 CDP `Camoufox` 实时云浏览器（`83px` 原生顶栏安全裁切、免接管直连物理键鼠/中文 IME 双端 FIFO 代理、`wait_ms` 长轮询防闪烁换帧、关键帧时间轴与 `10 分钟` 空闲自动回收）；统一访问门禁联动锁死 `/`、`/console`、`/canvas`、`/api/v1/*` 与 `/mcp`（含 `X-Sky-Workspace: 1` CSRF、`X-Frame-Options` 与 `Referrer-Policy`），达到 WCAG 2.2 AA 对比度（亮色 `≥4.85:1` / 暗色 `≥5.34:1`）并适配 `390×844` 移动端抽屉与单列弹窗。
 - **SaaS 自助官网门户与 Stripe / 算力点储值在线自助计费**：以后（v1.6）
 
 ### 2. 账号身份资产、站外收码桥与跨系统指纹伪装（资产保险柜）
@@ -43,11 +43,11 @@
 - **传统本地桌面客户端 RPA（微信/剪映/金蝶等）与 Win32/Quartz 原生驱动**：**放弃**（100% 聚焦互联网网页工作流，统一 Linux 容器底座）
 
 ### 5. 纯血 DeepSeek 伪全双工大脑与 TR-CSA 三层脑微技能自愈引擎（决策核心）
-- **VSCR 纯视觉剧本引擎（首通事后自动提炼最长优先单趟参数化 `VisualPlaybook`，本地 ROI OCR + 无边框伪影 Sobel Edge-ZNCC 零 Token 回放，带 `result_schema` 自动衔接终点结构化提取）**：已完成（v1.0）
+- **VSCR 纯视觉剧本引擎与抗广告漂移黄金轨迹回放（首通事后因果剪枝剥离空点/死区/冗余重焦提炼 `VisualPlaybook`，本地 ROI OCR + 无边框伪影 Sobel Edge-ZNCC 零 Token 回放，动态广告致纵向位移时自动退回 `±120px` `CSSV` 护栏局部 OCR 带宽吸附，带 `result_schema` 自动衔接终点结构化提取）**：已完成（v1.0）+ Apex 升级（2026-12-21）
 - **双层攻略固化（`SemanticSOP` + 分辨率分桶 `VisualPlaybook` `<3ms`）、局部失配重入与 SaaS 脱敏公共条件反射池（`__public__`）**：已完成（v1.1–v1.4，租户私有优先、零 PII/零未参数化明文门禁晋升公共池，高频机械步骤局部加速提效、动态弹窗随时交回大脑）
 - **TR-CSA 三层脑微技能引擎与全频谱操控闭环（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill`/`call_skill` + `CSSV` 防误点 + High-DPI `0..1000` 定位 + `hover/double_click/right_click/drag/zoom/await_ready` + `InteractionLedger` 跨天情景记忆与机群防同帖扎堆 + `SessionHealthSentinel` 巡航体检）**：已完成（v1.2）+ 本版增强（v1.3）
-- **三环伪全双工流水线（`120ms` 零 PNG BGRA 方差掩码脊髓 + 思考期画面漂移门禁 + 打断子动作无损落账 + 单尾图高性价比快脑 [支持无思考 `off` / 自适应 `adaptive` / 低思考 `low` 分层 + 40 步折叠死路坐标记忆 + 思考截断 512-Token 秒级自救] 与 AST 安全白名单 `ptc.py` + 连续受阻才唤醒的 `effort=high` 慢脑任务单修复 + `pulse_24x7` 连续空转三级指数退避）**：已完成（v1.0–v1.4）
-- **纯 DeepSeek 两段式定位与可插拔 `DecisionProvider` 极速拍板槽（默认 `SKY_DECISION_PROVIDER=none` 纯 DeepSeek 粗框 + 本地 OCR 吸附 + ≤28px 3× `Crop-and-Zoom` 零第三方税；可选开启 `Gemini Decision 2` / `TypeSafe JEV` [`jev-1.16.0` LTSafe 262K]，实现百毫秒零输出词元一图千题安检验资、长轨迹死循环审计、巡航百题雷达、百帖批量筛线索与微网格定位）**：已完成（v1.1）+ 本版补齐 `jev-1.16.0` 对齐（v1.4）
+- **三环伪全双工流水线与 Apex 四大纯视觉 CUA 支柱（`120ms` 零 PNG BGRA 方差掩码脊髓 + 思考期画面漂移门禁 + 可打断静态屏复合动作链 `actions` [`m≤5`，子动作逐一过安全门禁与焦点门禁，异变 `<120ms` 急刹 `batch_interrupted` 无损落账并保持 100% Append-Only 文本前缀缓存] + 输入前硬焦点与防误触热键门禁 [弹窗抢焦或未证实聚焦前 **0 按键发往 XTEST**，仅在 `refine_text_input_box` 内做有界 `probe_ibeam_input_focus`，实测 21 轮真跑 `unfocused_typing == 0`] + 零尾步空转 `CompletionJudge` [0 Token `[TERMINAL_CUE_DETECTED]` 终点提示 + 未提交草稿/`error_toast` 早退否决 + 提交后 `verify_goal` 兜底回收] + AST 安全白名单 `ptc.py` + 连续受阻才唤醒的 `effort=high` 慢脑任务单修复）**：已完成（v1.0–v1.5 Apex 升级，见 [research/2026-12-apex-cua-grounding-and-harness-synthesis.md](research/2026-12-apex-cua-grounding-and-harness-synthesis.md)）
+- **Apex 5 级混合视觉定位路由（`specialist_grounder.py` MoG）与可插拔 `DecisionProvider`（默认 `SKY_GROUNDER_PROVIDER=none` + `SKY_DECISION_PROVIDER=none` 零必选外挂：`TombstoneMemory` 感知哈希死区排斥 → `<8ms` 0-GPU 微图标显著性检测 `detect_salient_ui_controls_in_roi`、宽屏双阶/暗底反相药丸按钮 `local_ocr_snap` 与 `<0.5ms` 零 OCR 浮动标签/右缘图标裁切 `refine_text_input_box` → 可选 SSRF 防护 `ui_tars` / `qwen_vl` / `gta1` `smart_resize(28)` 专家模型自消歧坐标 → 可选 `Gemini Decision 2` / `TypeSafe JEV` [`jev-1.16.0` LTSafe 262K] → DeepSeek `effort="off"` `3×` 标尺 + `[1]..[K]` 微图标锚点 + 红 `✕` 墓碑 `Crop-and-Zoom`）**：已完成（v1.1–v1.5 Apex 升级）
 
 ### 6. 按需人工救急与隐私合规护栏（兜底机制）
 - **“付款码式”一次性远程可点击救急页与零隐私动力学反哺（防 IM 预览爬虫确认壳、秒级解冻推流、滑块轨迹 `(x,y,dt)` 平滑回放、仅脱敏采集物理鼠标速度/弧度/按压 `dwell_ms`/`devicePixelRatio` [严禁落盘任何键盘/文本明文] 并 70:30 混合校准单号拟人动力学、逃逸快捷键防火墙、取消状态严格保留）**：已完成（v1.0–v1.4）
@@ -91,11 +91,11 @@ flowchart TD
 
 ## 整体怎么搭的
 
-1. **接单网关、官方独立 Web 工作台、专属总管战役编排与开源无限画布直连桥（`gateway.py` + `workspace.py` + `workspace_ui.py` + `mcp_server.py` + `canvas_bridge.py` + `commander.py` + `campaign.py` + `ui.py`）**：挂载 `/` 与 `/app` 官方 Beyond-Muse 分屏 Super-Agent 工作台（含四空间可折叠导航、统一访问口令/邀请门禁、快慢双通道路由、SSE 流式总线、Sentinel 内嵌审批改字状态机与跨轮持久实时云浏览器），同时 100% 保留 REST API、零轮询 MCP Server（含 `MCP App` `ui://skydive/campaign-canvas`）、防爬虫平滑救急台（`/rescue/<token>`）、早间连扫台（`/checkin/<token>`）、无限画布桥（`/canvas`，支持 Cookie + CSRF 预检）与精密运维控制台（`/console`）。
+1. **接单网关、官方独立 Web 工作台、专属总管战役编排与开源无限画布直连桥（`gateway.py` + `workspace.py` + `workspace_ui.py` + `mcp_server.py` + `canvas_bridge.py` + `commander.py` + `campaign.py` + `ui.py`）**：挂载 `/` 与 `/app` 官方 Beyond-Muse 分屏 Super-Agent 工作台（含四空间可折叠导航、统一访问口令/邀请门禁、快慢双通道路由、SSE 流式总线、Sentinel 内嵌审批改字状态机、Workspace `Turbo Mode` 双层外发自审门禁与跨轮持久实时云浏览器），同时 100% 保留 REST API、零轮询 MCP Server（含 `MCP App` `ui://skydive/campaign-canvas`）、防爬虫平滑救急台（`/rescue/<token>`）、早间连扫台（`/checkin/<token>`）、无限画布桥（`/canvas`，支持 Cookie + CSRF 预检）与精密运维控制台（`/console`）。
 2. **常驻 WAL 账本与错峰脉搏调度器（`tasks.py` + `scheduler.py`）**：SQLite WAL 统一管理租户公平队列（WFQ）、单账号互斥锁、Canary 先遣门禁、`Tenant×Site×ASN` 错峰节律、跨午夜 `pulse_24x7` 巡航与 `usage_ledger` 计量。
 3. **预热哑沙箱池、异步代理桥与只读收码桥（`slot_executor.py` + `proxy.py` + `egress.py` + `mailbox.py` + `notify.py`）**：宿主机跑 `asyncio` HTTP/SOCKS5 代理网关、防注入邮箱 OTP 收码桥与企微/飞书/TG 通知器；容器 `--network=none` 只跑图形与 Chromium/Camoufox（含 `Dockerfile.camoufox` Mac/Win 指纹伪装）。
 4. **物理动力学与硬件光标感知桌面层（`desktop.py` + `pixels.py`）**：120ms 零 PNG BGRA 抓帧脊髓、Minimum-Jerk 动力学弧线鼠标、双模中文输入、剪贴板桥与 X11 `XFixes` 光标形态硬件信号。
-5. **双层攻略局部重入反射器、纯血 DeepSeek 三环大脑与可插拔 `DecisionProvider`（`playbook.py` + `orchestrator.py` + `planner_deepseek.py` + `grounding.py` + `decision.py` + `ptc.py`）**：Tier-0 零 Token 向量化反射回放 → Tier-1 `DS Low + SemanticSOP` 弹窗补刀后局部重入 → Tier-2 `DS Low/Off` Append-Only >95% 缓存探路与 3× 放大定位（可选 `Gemini Decision 2` 123ms 零输出词元多题拍板与双轴微网格定位）→ Tier-3 `DS High` 卡顿任务单重修。
+5. **双层攻略局部重入反射器、Apex 5 级混合定位、纯血 DeepSeek 三环大脑与可插拔 `DecisionProvider`（`playbook.py` + `orchestrator.py` + `planner_deepseek.py` + `grounding.py` + `specialist_grounder.py` + `decision.py` + `ptc.py`）**：Tier-0 零 Token 向量化 + `±120px` 抗广告漂移反射回放 → Tier-1 `DS Low + SemanticSOP` 弹窗补刀后局部重入 → Tier-2 `DS Low/Off` Append-Only >95% 缓存探路、静态屏可打断复合动作链 `actions`、输入前硬焦点防热键门禁、`CompletionJudge` 零尾步判终与 5 级 `MoG` 狙击定位（`TombstoneMemory` + `<8ms` CPU 微图标/暗底药丸 OCR/`refine_text_input_box` + 可选 `ui_tars`/`qwen_vl`/`gta1` & `DecisionProvider` + `3×` 标尺放大）→ Tier-3 `DS High` 卡顿任务单重修。
 
 ## 版本地图
 
@@ -107,7 +107,7 @@ flowchart TD
 | v1.2 | `TR-CSA` 三层脑微技能引擎（`SiteAtlas` 跨任务缓存前缀 + `GuardedVisualSkill` / `call_skill` + `CSSV` 三模态防误点 + `CooldownSentinel` 限流退避 + 强制终点验资 + 单号生物力学行为熵）与 Linux 真机五大阻断清零 | 进行中（架构方代码与三轮红队终审已收口，待 Linux 真机复跑验收） | [plans/v1.2-trcsa-and-linux-hardening.md](plans/v1.2-trcsa-and-linux-hardening.md) |
 | v1.3 | 数字员工完整闭环与全频谱操控加固（全频谱手势/High-DPI 定位/原生 `zoom`/`HOST_FACTS`、宿主机 `CredentialVault` 零知识凭据与 TOTP 2FA 盲填 + 巡航封号/掉线哨兵、多图安全上传 + `await_ready` 视频会合 + `sky_artifact_get` 下载回传、`InteractionLedger` 跨天记忆与防同帖扎堆、Cookie WAL 优雅排空 + 无边框 Openbox + `stdio` MCP 内置救急） | 进行中（架构方代码与四轮红队终审已收口，待 Linux 真机验收） | [plans/v1.3-digital-employee-envelope.md](plans/v1.3-digital-employee-envelope.md) |
 | v1.4 | 专属数字军团总管（内置可插拔 `CommanderBackend` [默认 `native_deepseek` + 可选 `DSH/Claude Code`] + 对外 MCP / 含 `ABTestGateNode` 的 `CampaignFlowDAG`）与全球+国内双轨零留存精益闭环（4 大潜伏漏洞与完整 Biba 污点门禁清零 + SQLite 读写分离 + 弹性 `leads` 表、地域分池 `4:1` 代理编组与统一 `credits_ledger` 算力点账本、海外官方 API 直传 vs 国内即发即焚过路、分级双轨原生验活 + 可证伪 `site_packs`、双核 Cookie/经验会话寿命预检与早间按物理手机分组连扫签到台、SaaS `__public__` 公共条件反射池、零隐私救急手部遥测与落点高危按钮视觉熔断） | 已完成核心代码与 Linux 真机长程基准收官（`118/118` 单测全绿，`DS`/`DS_ADAPT`/`VSCR_ADAPT` `5/5`，默认 `VSCR` `4/5=80%`、均值 `23,042` 计费 Token、热态 `run4` 仅 `2,679` 计费 Token；真实社媒 OAuth/创作者后台联调跟随实操推进） | [plans/v1.4-digital-legion-superagent.md](plans/v1.4-digital-legion-superagent.md) |
-| v1.5 | 官方独立 Beyond-Muse Super-Agent 网页工作台（`/` & `/app` 四空间可折叠导航 + 跨轮持久零 CDP `Camoufox` 视窗 + `83px` 顶栏裁切 + 免接管直连键鼠/中文 IME + Sentinel 改字审批与 `1:1:1` 回执 + 统一门禁与 `/api/v1/canvas` Cookie CSRF + WCAG 2.2 AA 对比度 + `390×844` 移动端适配） | 已完成（Round 19 终审收口，双端 `126/126` 单测全绿，荷兰真机公共站/连接账号/改稿审批/移动端闭环通过；真实个人社媒扫码待主人亲扫） | [plans/v1.5-muse-web-workspace.md](plans/v1.5-muse-web-workspace.md) |
+| v1.5 | 官方独立 Beyond-Muse Super-Agent 网页工作台与 Apex 纯视觉 CUA 升级（`/` & `/app` 四空间可折叠导航 + 跨轮持久零 CDP `Camoufox` 视窗 + `83px` 顶栏裁切 + 免接管直连键鼠/中文 IME + Sentinel 改字审批与 Workspace `Turbo Mode` 双层外发自审门禁 + `.agents/skills/x-growth-ops` 实战技能包 + Apex 5 级 `MoG` 定位/硬焦点防热键门禁/`CompletionJudge`/可打断复合 `actions`/抗漂移 `VSCR` + 统一门禁/CSRF + WCAG 2.2 AA + `390×844` 移动端适配） | 已完成（双端 `149/149` 单测全绿；荷兰真机 `bench_long.py` `n=5` 冷态 `DS` `10/10=100%` [均值 `23,588` 计费 Token]、热态 `VSCR_ADAPT` `5/5=100%` [均值 `12,939` 计费 Token，热态最优 `5,032`]，全 21 轮真跑 `unfocused_typing == 0`） | [plans/v1.5-muse-web-workspace.md](plans/v1.5-muse-web-workspace.md) |
 | v1.6 | SaaS 对外官网、平台总后台与 Stripe / 算力点储值双阶自助计费（基于纯 `MIT` 开源无限画布外壳与 v1.5 官方工作台） | 以后 | — |
 
 ## 修改记录
@@ -126,3 +126,4 @@ flowchart TD
 | 2026-12-18 | 完成 `v1.4` 五轮 Linux 真机长程基准收官（`adab62f` 全量单测 `118/118` 全绿，默认 `VSCR` `4/5=80%`、均值 `23,042` 计费 Token / `109.9s`、热态 `run3/run4` 命中整链条件反射分别仅耗 `8,047` 与 `2,679` 计费 Token [降本 90.2%]，`unfocused_typing` 降至 5 轮共 3 次，零误触 `Delete Account`），补齐 `check_destructive_click_veto` 落点高危按钮视觉熔断并结项关闭 `#23` | Linux 真机五轮 72 行跑分与全量单测全面达标 | nate |
 | 2026-12-20 | 启动 `v1.5` 官方独立 Muse 式 Super-Agent 网页工作台（`/` & `/app`），保留 100% MCP/REST/Canvas/Console/Rescue 兼容并内置访问口令与邀请令牌门禁、快慢双通道路由、对话内 Sentinel 审批改字卡与右侧实时云浏览器接管 | 主人正式拍板 `v1.5` 路线并全权授权独立交付 | nate |
 | 2026-12-20 | 完成 `v1.5` Round-19 全面加固与收口：修复 `--dev-no-auth` 动态设密绕过漏洞并统一 `/api/v1/canvas` Cookie+CSRF 鉴权与 HTML 安全头、提升全站对比度至 WCAG 2.2 AA、补齐 `390×844` 移动端抽屉与单列弹窗适配、修复缺失历史帧破损图标并实机跑通「连接新账号 + 自动巡航 + 真机 `Camoufox` `按修改执行` 改稿审批 + 126/126 双端全绿」 | 回应独立评审缺口并完成 `v1.5` 正式收口 | nate（继续 review 并完善指令） |
+| 2026-12-21 | 交付 **Apex Pure-Vision CUA 引擎**（`specialist_grounder.py` 5 级 `MoG` 路由 + `<8ms` 0-GPU 微图标与暗底药丸 `local_ocr_snap` + `<0.5ms` `refine_text_input_box` + `TombstoneMemory` 死区排斥 + 输入前硬焦点与防热键门禁 + `CompletionJudge` 零尾步判终 + 可打断复合 `actions` + 抗广告漂移 `VSCR`）与 **Workspace `Turbo Mode` 双层外发自审门禁**（`review_outbound_with_turbo` 注销/登出/关闭 2FA/支付硬红线熔断 + `.agents/skills/x-growth-ops` 增长手册），通过双端 `149/149` 单测全绿与荷兰真机 `bench_long.py`（`n=5`）冷态 `DS` `10/10 (100%, 23,588 tok)`、热态 `VSCR_ADAPT` `5/5 (100%, 12,939 tok, 最优 5,032)`、全 21 轮 `unfocused_typing == 0` 实测验收 | 主人拍板全部按推荐方案升级纯视觉定位与外发自审闭环并授权同步主干 | nate |

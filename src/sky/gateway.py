@@ -22,7 +22,7 @@ from .rescue import normalize_public_base_url
 from .scheduler import SkyServiceEngine
 from .tasks import TaskStore
 from .ui import render_console_html, render_rescue_html
-from .workspace import WorkspaceCoordinator
+from .workspace import WorkspaceCoordinator, _coerce_bool
 from .workspace_ui import render_workspace_html
 
 
@@ -48,6 +48,7 @@ def create_gateway_server(
     planner_factory=None,
     decision_factory=None,
     egress_checker=None,
+    turbo_reviewer=None,
 ) -> tuple[ThreadingHTTPServer, SkyServiceEngine, TaskStore]:
     store = TaskStore(db_path)
     pstore = ProfileStore(tenants_dir)
@@ -71,11 +72,13 @@ def create_gateway_server(
         engine,
         require_auth=require_auth,
         owner_passcode=access_passcode,
+        turbo_reviewer=turbo_reviewer,
     )
     engine.workspace = ws
 
     class GatewayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        workspace = ws
 
         def setup(self) -> None:
             super().setup()
@@ -160,7 +163,7 @@ def create_gateway_server(
 
         def _resolve_ws_session(self) -> dict[str, Any] | None:
             cookie_hdr = self.headers.get("Cookie") or ""
-            sess = ws.gate.verify_cookie(cookie_hdr)
+            sess = self.workspace.gate.verify_cookie(cookie_hdr)
             if sess is not None:
                 return sess
             tok = self._extract_bearer()
@@ -169,7 +172,7 @@ def create_gateway_server(
             rec = store.authenticate_api_key(tok)
             if rec:
                 return {"role": "owner", "tenant_id": str(rec["id"]), "label": str(rec.get("name") or "成员"), "via_bearer": True}
-            if not ws.gate.passcode_required():
+            if not self.workspace.gate.is_passcode_enabled() and not require_auth:
                 return {"role": "owner", "tenant_id": "default", "label": "主人工作台", "via_open_dev": True}
             return None
 
@@ -185,9 +188,23 @@ def create_gateway_server(
             rec = store.authenticate_api_key(tok)
             if rec:
                 return str(rec["id"])
-            if not require_auth and not ws.gate.passcode_required() and not tok:
+            if not require_auth and not self.workspace.gate.is_passcode_enabled() and not tok:
                 return "default"
             return None
+
+        def _send_unauth_html_or_json(self, msg: str = "Missing or invalid tenant API key") -> None:
+            accept_hdr = (self.headers.get("Accept") or "").lower()
+            if "text/html" in accept_hdr:
+                return self._send(
+                    401,
+                    render_workspace_html({
+                        "authenticated": False,
+                        "gate": self.workspace.gate.status_summary(is_owner=False),
+                        "ai_live_enabled": bool(os.environ.get("DEEPSEEK_API_KEY")),
+                    }),
+                    "text/html; charset=utf-8",
+                )
+            return self._json(401, {"error": msg})
 
         def _console_snapshot(self, tenant_id: str) -> dict[str, Any]:
             prof_names = pstore.list_names(tenant_id=tenant_id)
@@ -282,11 +299,11 @@ def create_gateway_server(
                     rec = store.authenticate_api_key(q["api_key"][0])
                     tid = str(rec["id"]) if rec else None
                 if tid is None:
-                    ws_sess = ws.gate.verify_cookie(self.headers.get("Cookie") or "")
+                    ws_sess = self.workspace.gate.verify_cookie(self.headers.get("Cookie") or "")
                     if ws_sess is not None:
                         tid = str(ws_sess["tenant_id"])
                 if tid is None:
-                    return self._json(401, {"error": "Missing or invalid tenant API key"})
+                    return self._send_unauth_html_or_json("Missing or invalid tenant API key")
                 req_host = (self.headers.get("Host") or "").strip()
                 if req_host and re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,120}", req_host):
                     xf_proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
@@ -304,7 +321,8 @@ def create_gateway_server(
                     200,
                     render_workspace_html({
                         "authenticated": ws_sess is not None,
-                        "gate": ws.gate.status_summary(is_owner=bool(ws_sess and ws_sess.get("role") == "owner")),
+                        "gate": self.workspace.gate.status_summary(is_owner=bool(ws_sess and ws_sess.get("role") == "owner")),
+                        "turbo_mode": self.workspace.is_turbo_mode(str(ws_sess["tenant_id"])) if ws_sess is not None else False,
                         "ai_live_enabled": bool(os.environ.get("DEEPSEEK_API_KEY")),
                     }),
                     "text/html; charset=utf-8",
@@ -341,6 +359,9 @@ def create_gateway_server(
 
                 if u.path == "/api/v1/workspace/memory":
                     return self._json(200, ws.get_memory(ws_tid))
+
+                if u.path == "/api/v1/workspace/turbo":
+                    return self._json(200, {"ok": True, "turbo_mode": ws.is_turbo_mode(ws_tid)})
 
                 if u.path == "/api/v1/workspace/stage/frame":
                     raw_seq = (q.get("seq") or ["-1"])[0]
@@ -450,11 +471,11 @@ def create_gateway_server(
                     rec = store.authenticate_api_key(q["api_key"][0])
                     tid = str(rec["id"]) if rec else None
                 if tid is None:
-                    ws_sess = ws.gate.verify_cookie(self.headers.get("Cookie") or "")
+                    ws_sess = self.workspace.gate.verify_cookie(self.headers.get("Cookie") or "")
                     if ws_sess is not None and ws_sess.get("role") == "owner":
                         tid = str(ws_sess["tenant_id"])
                 if tid is None:
-                    return self._json(401, {"error": "Missing or invalid tenant API key"})
+                    return self._send_unauth_html_or_json("Missing or invalid tenant API key")
                 snap = self._console_snapshot(tid)
                 return self._send(200, render_console_html(snap), "text/html; charset=utf-8")
 
@@ -462,7 +483,7 @@ def create_gateway_server(
             if u.path == "/api/v1/canvas":
                 tid = self._resolve_tenant()
                 if tid is None:
-                    ws_sess = ws.gate.verify_cookie(self.headers.get("Cookie") or "")
+                    ws_sess = self.workspace.gate.verify_cookie(self.headers.get("Cookie") or "")
                     if ws_sess is not None:
                         tid = str(ws_sess["tenant_id"])
                 if tid is None:
@@ -476,8 +497,12 @@ def create_gateway_server(
                     ),
                 )
 
-            # Authenticated tenant REST endpoints
+            # Authenticated tenant REST endpoints (`/api/v1/*` accepts API key OR valid owner Workspace cookie)
             tid = self._resolve_tenant()
+            if tid is None and u.path.startswith("/api/v1/"):
+                ws_sess_api = self.workspace.gate.verify_cookie(self.headers.get("Cookie") or "")
+                if ws_sess_api is not None and ws_sess_api.get("role") == "owner":
+                    tid = str(ws_sess_api["tenant_id"])
             if tid is None:
                 return self._json(401, {"error": "Unauthorized"})
 
@@ -733,8 +758,8 @@ def create_gateway_server(
                     return self._json(400, {"error": str(exc)})
                 return self._json(404, {"error": "unknown rescue endpoint"})
 
-            # v1.5 Workspace auth endpoints (login / logout)
-            if u.path == "/api/v1/workspace/auth/login":
+            # v1.5 Workspace auth endpoints (login / logout; supports both `/auth/*` and `/gate/*` aliases)
+            if u.path in ("/api/v1/workspace/auth/login", "/api/v1/workspace/gate/login"):
                 try:
                     body = self._read_json()
                     client_ip = str((self.client_address or ("",))[0] or "local")
@@ -750,7 +775,7 @@ def create_gateway_server(
                 except Exception as exc:  # noqa: BLE001
                     return self._json(400, {"error": str(exc)})
 
-            if u.path == "/api/v1/workspace/auth/logout":
+            if u.path in ("/api/v1/workspace/auth/logout", "/api/v1/workspace/gate/logout"):
                 return self._send(
                     200,
                     json.dumps({"ok": True}, ensure_ascii=False),
@@ -863,6 +888,12 @@ def create_gateway_server(
                     if u.path == "/api/v1/workspace/memory":
                         return self._json(200, ws.update_memory(ws_tid, body))
 
+                    if u.path == "/api/v1/workspace/turbo":
+                        raw_en = body.get("enabled") if "enabled" in body else body.get("turbo_mode")
+                        if raw_en is None:
+                            raise ValueError("请指定 enabled 布尔开关")
+                        return self._json(200, ws.set_turbo_mode(ws_tid, _coerce_bool(raw_en)))
+
                     if u.path == "/api/v1/workspace/stage/open":
                         return self._json(200, ws.open_stage(
                             ws_tid,
@@ -919,6 +950,12 @@ def create_gateway_server(
                     return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
 
             tid = self._resolve_tenant()
+            if tid is None and u.path.startswith("/api/v1/"):
+                ws_sess_mut = self.workspace.gate.verify_cookie(self.headers.get("Cookie") or "")
+                if ws_sess_mut is not None and ws_sess_mut.get("role") == "owner":
+                    if (self.headers.get("X-Sky-Workspace") or "").strip() != "1":
+                        return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
+                    tid = str(ws_sess_mut["tenant_id"])
             if tid is None:
                 return self._json(401, {"error": "Unauthorized"})
 
@@ -969,6 +1006,12 @@ def create_gateway_server(
         def do_PUT(self) -> None:
             u = urlparse(self.path)
             tid = self._resolve_tenant()
+            if tid is None and u.path.startswith("/api/v1/"):
+                ws_sess_put = self.workspace.gate.verify_cookie(self.headers.get("Cookie") or "")
+                if ws_sess_put is not None and ws_sess_put.get("role") == "owner":
+                    if (self.headers.get("X-Sky-Workspace") or "").strip() != "1":
+                        return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
+                    tid = str(ws_sess_put["tenant_id"])
             if tid is None:
                 return self._json(401, {"error": "Unauthorized"})
             # `PUT /api/v1/profiles/<profile>/media/<filename>`

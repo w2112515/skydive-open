@@ -1049,6 +1049,70 @@ class SkyServiceEngine:
                         shutil.copy2(ep_lease.path, staged_target)
                         ephemeral_staged_paths.append(staged_target)
 
+                eff_approval_gate = task_hooks.get("approval_gate")
+                ws_ref = getattr(self, "workspace", None)
+                if (
+                    eff_approval_gate is None
+                    and ws_ref is not None
+                    and hasattr(ws_ref, "is_turbo_mode")
+                    and hasattr(ws_ref, "review_outbound_with_turbo")
+                    and (mission is not None or bool(task.get("mission_id")))
+                    and ws_ref.is_turbo_mode(tenant_id)
+                ):
+                    pulse_approved_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
+                    def _pulse_turbo_gate(req: dict[str, Any]) -> dict[str, Any]:
+                        p_site = str(req.get("site") or site_val or "generic")
+                        p_kind = str(req.get("action_kind") or "outbound_submit")
+                        p_target = str(req.get("target_label") or "").strip()
+                        p_prop = str(req.get("proposed_text") or "")
+                        d_key = (p_site.lower(), p_kind, p_target, p_prop)
+                        if d_key in pulse_approved_cache:
+                            return dict(pulse_approved_cache[d_key])
+                        frame_bytes = b""
+                        if lease is not None and getattr(lease, "desk", None) is not None and hasattr(lease.desk, "get_pil_image"):
+                            try:
+                                pil_cur = lease.desk.get_pil_image()
+                                if pil_cur is not None:
+                                    frame_bytes = prepare_planner_jpeg(pil_cur, max_width=1024, quality=78)
+                            except Exception:  # noqa: BLE001
+                                frame_bytes = b""
+                        rev = ws_ref.review_outbound_with_turbo(
+                            tenant_id,
+                            {
+                                **req,
+                                "goal": str(req.get("goal") or task.get("goal") or ""),
+                                "site": p_site,
+                                "profile": str(req.get("profile") or prof_name or ""),
+                                "planner": planner_mode,
+                                "frame": frame_bytes,
+                            },
+                        )
+                        dec_kind = str(rev.get("decision") or "rejected")
+                        reason_txt = str(rev.get("reason") or "").strip()
+                        if dec_kind == "approved":
+                            ok_res = {
+                                "status": "approved",
+                                "final_text": p_prop,
+                                "auto_turbo": True,
+                                "review_note": reason_txt or "独立 AI 自审通过",
+                            }
+                            pulse_approved_cache[d_key] = dict(ok_res)
+                            return ok_res
+                        if dec_kind == "manual_required":
+                            return {
+                                "status": "rejected",
+                                "auto_turbo": False,
+                                "reason": reason_txt or "manual_confirmation_required_in_background_pulse",
+                            }
+                        return {
+                            "status": "rejected",
+                            "auto_turbo": True,
+                            "reason": reason_txt or "Turbo self-review rejected draft",
+                        }
+
+                    eff_approval_gate = _pulse_turbo_gate
+
                 pre_media_snap = snapshot_safe_media_files(prof_media_dir)
                 history, status = run_task(
                     lease.desk,
@@ -1082,7 +1146,7 @@ class SkyServiceEngine:
                     site_pack_registry=self.site_pack_registry,
                     on_step_event=task_hooks.get("on_step_event"),
                     drain_steering=task_hooks.get("drain_steering"),
-                    approval_gate=task_hooks.get("approval_gate"),
+                    approval_gate=eff_approval_gate,
                     wait_while_takeover=task_hooks.get("wait_while_takeover"),
                 )
                 ephemeral_completed = status == "done"

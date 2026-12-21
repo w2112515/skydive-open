@@ -6,7 +6,7 @@ import re
 from io import BytesIO
 
 import requests
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .grounding import get_tesseract_lang
 from .pixels import prepare_planner_jpeg
@@ -86,39 +86,53 @@ def ocr_lines(image_bytes: bytes, min_conf: float = 35.0, min_len: int = 2) -> l
     if pytesseract is None:
         return []
     img = Image.open(BytesIO(image_bytes)).convert("RGB")
-    try:
-        data = pytesseract.image_to_data(
-            img, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
-        )
-    except Exception:  # noqa: BLE001
-        return []
-    lines: dict = {}
-    n = len(data.get("text", []))
-    for i in range(n):
-        txt = (data["text"][i] or "").strip()
+
+    def _extract_from_pil(pil_in: Image.Image) -> list[dict]:
         try:
-            conf = float(data["conf"][i])
-        except (TypeError, ValueError):
-            conf = -1.0
-        if not txt or conf < min_conf:
-            continue
-        key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
-        l, t, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
-        it = lines.setdefault(key, {"text": [], "left": l, "top": t, "right": l + w, "bottom": t + h})
-        it["text"].append(txt)
-        it["left"] = min(it["left"], l)
-        it["top"] = min(it["top"], t)
-        it["right"] = max(it["right"], l + w)
-        it["bottom"] = max(it["bottom"], t + h)
-    out, seen = [], set()
-    for it in lines.values():
-        text = re.sub(r"\s+", " ", " ".join(it["text"])).strip()
-        if len(text) < min_len or text.lower() in seen:
-            continue
-        seen.add(text.lower())
-        out.append({"text": text[:80],
-                    "box": {"left": it["left"], "top": it["top"], "right": it["right"], "bottom": it["bottom"]}})
-    out.sort(key=lambda x: (x["box"]["top"], x["box"]["left"]))
+            data = pytesseract.image_to_data(
+                pil_in, lang=get_tesseract_lang(), output_type=pytesseract.Output.DICT
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        lines: dict = {}
+        n = len(data.get("text", []))
+        for i in range(n):
+            txt = (data["text"][i] or "").strip()
+            try:
+                conf = float(data["conf"][i])
+            except (TypeError, ValueError):
+                conf = -1.0
+            if not txt or conf < min_conf:
+                continue
+            key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+            l, t, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
+            it = lines.setdefault(key, {"text": [], "left": l, "top": t, "right": l + w, "bottom": t + h})
+            it["text"].append(txt)
+            it["left"] = min(it["left"], l)
+            it["top"] = min(it["top"], t)
+            it["right"] = max(it["right"], l + w)
+            it["bottom"] = max(it["bottom"], t + h)
+        out_l, seen_l = [], set()
+        for it in lines.values():
+            text = re.sub(r"\s+", " ", " ".join(it["text"])).strip()
+            if len(text) < min_len or text.lower() in seen_l:
+                continue
+            seen_l.add(text.lower())
+            out_l.append({"text": text[:80],
+                          "box": {"left": it["left"], "top": it["top"], "right": it["right"], "bottom": it["bottom"]}})
+        out_l.sort(key=lambda x: (x["box"]["top"], x["box"]["left"]))
+        return out_l
+
+    out = _extract_from_pil(img)
+    if len(out) <= 1:
+        gray = img.convert("L")
+        hist = gray.histogram()
+        tot = max(1, gray.width * gray.height)
+        mean_luma = sum(idx * cnt for idx, cnt in enumerate(hist)) / float(tot)
+        if mean_luma < 110.0:
+            inv_out = _extract_from_pil(ImageOps.autocontrast(ImageOps.invert(gray), cutoff=1))
+            if len(inv_out) > len(out):
+                return inv_out
     return out
 
 

@@ -37,7 +37,17 @@ _SLOT_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 DESTRUCTIVE_ANTONYMS = frozenset({
     "cancel", "discard", "delete", "remove", "deactivate", "logout", "signout",
-    "promoted", "sponsored", "取消", "放弃", "删除", "注销", "广告", "退出",
+    "reject", "decline", "manage",
+    "promoted", "sponsored", "取消", "放弃", "删除", "注销", "广告", "退出", "拒绝",
+})
+
+_BUTTON_CONTEXT_STOPWORDS = frozenset({
+    "blue", "orange", "green", "red", "dark", "light", "white", "black", "gray", "grey", "yellow", "purple",
+    "button", "btn", "link", "icon", "pill", "cta", "tab", "card", "item", "row",
+    "cookie", "cookies", "dialog", "modal", "popup", "banner", "overlay", "window", "box", "section", "panel",
+    "top", "bottom", "left", "right", "center", "nav", "navbar", "navigation", "header", "footer", "sidebar", "bar", "menu",
+    "in", "on", "at", "by", "to", "of", "for", "from", "with", "the", "a", "an",
+    "under", "inside", "within", "above", "below", "near", "beside", "next", "first", "second", "primary",
 })
 
 PUBLIC_REFLEX_TENANT = "__public__"
@@ -198,9 +208,13 @@ _GENERIC_COOLDOWN_RE = re.compile(
 )
 
 _ERROR_TOAST_RE = re.compile(
-    r"(\bcannot\s+be\s+empty\b|\bis\s+required\b|\bselect\s+a\s+flair\b|\bchoose\s+a\s+flair\b|"
-    r"\bdraft\s+saved\b|\bsaved\s+as\s+draft\b|\bfailed\s+to\s+(?:post|submit|publish)\b|"
-    r"\bsomething\s+went\s+wrong\b|不能为空|请先选择|必填|提交失败|发布失败|已存草稿)",
+    r"(\bcannot\s+be\s+empty\b|\bis\s+required\b|\brequired\s+fields?\b|\bfield\s+is\s+required\b|"
+    r"\bplease\s+fill\s+(?:out|in)\s+(?:this|all(?:\s+required)?)\s+fields?\b|"
+    r"\b(?:your\s+)?(?:email|username|password|credentials?|code|account)(?:\s+or\s+(?:email|username|password))?\s+(?:is|are)\s+(?:incorrect|invalid|wrong)\b|"
+    r"\b(?:incorrect|invalid|wrong)\s+(?:email|username|password|credentials?|verification\s+code|otp|totp|input)\b|"
+    r"\bselect\s+a\s+flair\b|\bchoose\s+a\s+flair\b|"
+    r"\bdraft\s+saved\b|\bsaved\s+as\s+draft\b|\bfailed\s+to\s+(?:post|submit|publish|save|login|sign\s+in)\b|"
+    r"\bsomething\s+went\s+wrong\b|不能为空|请先选择|必填|请填写必填项|邮箱或密码错误|账号或密码错误|密码错误|验证码错误|输入无效|提交失败|发布失败|已存草稿)",
     re.IGNORECASE,
 )
 
@@ -245,6 +259,12 @@ BASE_SITE_PHASE_GATES: dict[str, str] = {
     "tiktok.com": (
         "PHASE-GATE [tiktok.com]: (1) Wait for video upload progress & copyright check badge before clicking 'Post'; "
         "(2) Bind '#hashtag' from popup suggestion list."
+    ),
+    "automationexercise.com": (
+        "PHASE-GATE [automationexercise.com]: (1) If an EU GDPR 'Consent' / cookie modal is shown on startup, click 'Consent' immediately (NEVER call await_ready on a static page or modal); "
+        "(2) On static Login or Search forms, batch click(is_text_input=true)+type+submit in one {\"actions\":[...]} turn; "
+        "(3) After clicking 'Add to cart', click 'View Cart' directly inside the 'Added!' modal (if a Google Vignette or promo ad overlay blocks clicks, click Close/X first); "
+        "(4) Once the Checkout page showing 'Address Details' is visible, emit {\"type\":\"done\"} immediately."
     ),
 }
 
@@ -376,7 +396,30 @@ def _run_crop_ocr(img: Image.Image, box_01: dict[str, float], *, pad_px: int = 8
     tess_lang = get_tesseract_lang()
     if pytesseract is not None:
         try:
-            return str(pytesseract.image_to_string(crop, lang=tess_lang) or "")
+            out_s = str(pytesseract.image_to_string(crop, lang=tess_lang) or "")
+            if crop.height <= 96 and crop.width <= 460:
+                # Always evaluate white-glyph (`v >= 210`) & halo-free (`gray - BoxBlur(13) >= 20`) binary passes
+                # on compact CTA pills (`height <= 96`) because raw Tesseract on royal-blue/orange pills often
+                # misreads white glyphs as short 2..4 char noise (`"ag feat"`) instead of empty string!
+                from PIL import ImageChops, ImageFilter
+                up_gray = crop.convert("L").resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)
+                g_hist = up_gray.histogram()
+                g_tot = max(1, up_gray.width * up_gray.height)
+                if sum(g_hist[:195]) / float(g_tot) >= 0.04 and sum(g_hist[185:]) / float(g_tot) >= 0.003:
+                    pos_c = ImageChops.subtract(up_gray, up_gray.filter(ImageFilter.BoxBlur(13)))
+                    lg_bin = pos_c.point([0 if d >= 20 else 255 for d in range(256)])
+                    wb_bin = up_gray.point([0 if v >= 210 else 255 for v in range(256)])
+                    parts_out: list[str] = [out_s] if out_s.strip() else []
+                    for bin_cand in (wb_bin, lg_bin):
+                        try:
+                            w_s = str(pytesseract.image_to_string(bin_cand, lang=tess_lang, config="--psm 6") or "")
+                        except TypeError:
+                            w_s = str(pytesseract.image_to_string(bin_cand, lang=tess_lang) or "")
+                        if re.search(r"[\u4e00-\u9fffA-Za-z0-9]{2,}", w_s):
+                            parts_out.append(w_s)
+                    if parts_out:
+                        return "\n".join(parts_out)
+            return out_s
         except Exception:  # noqa: BLE001
             return ""
     tess_bin = shutil.which("tesseract")
@@ -407,29 +450,42 @@ def check_lexical_antonym_and_label(
     is_text_input: bool = False,
     ocr_fn: Callable[[Image.Image], str] | None = None,
 ) -> tuple[bool, str]:
-    """Veto destructive/ad antonyms (`Discard`, `Cancel`, `Delete`, `Promoted`) inside candidate button crop."""
+    """Veto destructive/ad antonyms (`Discard`, `Cancel`, `Delete`, `Manage`, `Reject`) inside candidate button crop."""
     if is_text_input:
         return True, "input_field_skip_label_veto"
-    txt = _run_crop_ocr(img, cand_box_01, pad_px=6, ocr_fn=ocr_fn).strip().lower()
+    bh_px = (float(cand_box_01["bottom"]) - float(cand_box_01["top"])) * max(1, img.height)
+    eff_pad = 10 if bh_px < 26.0 else 6
+    txt = _run_crop_ocr(img, cand_box_01, pad_px=eff_pad, ocr_fn=ocr_fn).strip().lower()
     if not txt:
         return True, "ocr_unavailable_or_icon"
 
-    allowed = set(extract_label_keywords(target_desc))
+    raw_allowed = set(extract_label_keywords(target_desc))
+    for tok_t in re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}", (target_desc or "").lower()):
+        raw_allowed.add(tok_t)
+    core_allowed = {k for k in raw_allowed if k not in _BUTTON_CONTEXT_STOPWORDS} or raw_allowed
+
     words = set(re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}", txt))
     for bad in DESTRUCTIVE_ANTONYMS:
-        if bad in allowed:
+        if bad in raw_allowed:
             continue
         if bad in words or (any("\u4e00" <= c <= "\u9fff" for c in bad) and bad in txt):
             return False, f"destructive_antonym_veto:{bad}"
 
-    if allowed and words:
-        # If OCR clearly read alphabetic button text (e.g. "save draft") that shares ZERO tokens with "post", veto!
+    if core_allowed and words:
         matched = any(
             (k in words) or (any("\u4e00" <= c <= "\u9fff" for c in k) and k in txt)
-            for k in allowed
+            for k in core_allowed
         )
-        if not matched and any(len(w_tok) >= 3 for w_tok in words):
-            return False, f"lexical_mismatch_veto(read={list(words)[:3]},expected={list(allowed)[:3]})"
+        if not matched:
+            # Never self-veto on short/garbled 2..4 char OCR fragments (e.g. `['ag', 'feat']` on tight colored pills);
+            # only veto non-antonym mismatch when OCR read a clear >=6-char alphabetic word or CJK >=2-char label!
+            has_confident_other_label = any(
+                (any("\u4e00" <= c <= "\u9fff" for c in w_tok) and len(w_tok) >= 2)
+                or (w_tok.isalpha() and len(w_tok) >= 6)
+                for w_tok in words
+            )
+            if has_confident_other_label:
+                return False, f"lexical_mismatch_veto(read={list(words)[:3]},expected={list(core_allowed)[:3]})"
     return True, "lexical_ok"
 
 

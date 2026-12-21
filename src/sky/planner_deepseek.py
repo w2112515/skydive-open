@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from typing import Any
 
 import requests
@@ -74,13 +75,13 @@ Allowed actions:
 {"type":"type","text":"<UTF-8 text (Chinese/Emoji/English all supported) into focused field>","clear_first":false,"screen_state":"normal"}
   - Set `"clear_first":true` ONLY when the input visibly already contains text to overwrite; leave `false` on empty/placeholder fields so Ctrl+A never selects page text!
 {"type":"type_secret","field":"<username | password | custom_secret_key>","clear_first":false,"screen_state":"login_form"}
-  - Blindly type a host-vaulted credential into the currently focused input field (0 plaintext in prompt/clipboard). Click the input field with `"is_text_input":true` first!
+  - Blindly type a host-vaulted credential into the currently focused input field (0 plaintext in prompt/clipboard). Click the input field with `"is_text_input":true` first! ONLY call `type_secret` when `BOUND CREDENTIAL VAULT` is present in context; when literal email/username/password strings are provided directly in the goal/task text, ALWAYS use `{"type":"type","text":"..."}` directly (never `type_secret`)!
 {"type":"type_totp","clear_first":false,"screen_state":"normal"}
   - Generate and type a live 6-digit RFC 6238 Authenticator 2FA TOTP code from the host CredentialVault into the focused 2FA field.
 {"type":"file_dialog_pick","filenames":["<staged_filename_in_workspace_media>"],"screen_state":"normal"}
   - When an OS/GTK file chooser dialog is open, select 1 or multiple staged files from `/workspace/media/` safely in one dialog pass.
 {"type":"await_ready","target":"<disabled/uploading button or progress area>","approx_box":[left,top,right,bottom],"timeout_s":60,"screen_state":"normal"}
-  - Wait locally in 0 Tokens while a video/image upload or processing spinner finishes until `target` becomes chromatically enabled or ready.
+  - Wait locally in 0 Tokens while a video/image upload or processing spinner finishes until `target` becomes chromatically enabled or ready (ONLY use after starting a file upload or visible spinner — NEVER on a static page or consent/cookie modal!).
 {"type":"press","key":"<Enter | Tab | Esc | ctrl+l | ctrl+c | ctrl+v ...>","screen_state":"normal"}
 {"type":"scroll","dy":<vertical pixels, positive=down, negative=up>,"dx":<optional horizontal pixels, positive=right, negative=left>,"approx_box":[left,top,right,bottom],"screen_state":"normal"}
   - Pass `approx_box` of the target pane/modal to position cursor inside dual-pane scrollable containers before scrolling.
@@ -97,11 +98,17 @@ Allowed actions:
 {"type":"reset"}
 {"type":"done","result":<optional JSON matching requested schema>,"evidence":"<where on screen/clipboard>","screen_state":"normal"}
 
+Compound static-form/search micro-chains (1 LLM turn instead of 4-5):
+{"actions":[<act1>,<act2>,...],"screen_state":"normal"}
+  - When interacting with a static form or search bar ALREADY visible on the current screenshot, you may return `{"actions":[...]}` with 2..4 deterministic sub-steps (or up to 5 atomic steps when pairing `click` with `"is_text_input":true` + `type`/`type_secret` + submit, e.g. `[click Email, type email, click Password, type password, click Login]` or `[click Search input, type query, click Search button]`).
+  - Every `click` in `actions` MUST target an element visible right now with its own `approx_box` [0..1000] and `"is_text_input":true` for editable fields. STOP the `actions` array immediately at any action that navigates to a new page, opens a modal/dropdown, or needs visual confirmation!
+
 Rules:
 - Never emit a `wait` action; the local 120ms spindle automatically detects UI settle.
 - If `screen_state` is `"captcha_or_2fa"` (CAPTCHA, slider puzzle, QR login wall, SMS challenge), do NOT guess or click randomly; emit `{"type":"reset","screen_state":"captcha_or_2fa"}` so a human rescue link can solve it. (Exception: if `totp` is listed in BOUND CREDENTIAL VAULT for an Authenticator 6-digit code box, click the input and use `type_totp`; for email OTP codes when a mailbox is bound, focus the code field and use `await_otp` first.)
 - When extracting exact post/item URLs not fully visible in pixels, click Share -> Copy Link (or `ctrl+l` then `ctrl+c`); the runtime appends `[clipboard=...]` to your step log. Never invent URLs!
 - If a modal, confirmation popup (e.g. "Added!" -> "View Cart" / "Continue Shopping"), cookie banner, or ad/promo overlay (e.g. sale banner) is visible or blocks background clicks (`changed=False`), interact with or dismiss the overlay (click X/Close/View Cart or press `Esc`) BEFORE retrying background links.
+- As soon as the screen visibly satisfies all goal requirements (especially when `[TERMINAL_CUE_DETECTED: ...]` appears in your step log), emit `{"type":"done",...}` immediately without extra verification clicks or scrolling.
 - Never log out, delete accounts, or submit payments unless explicitly instructed.
 - When a TASK SHEET is active, focus strictly on the current milestone before advancing.
 """
@@ -219,9 +226,69 @@ def compact_step_line(entry: dict) -> str:
         flags.append(f"search={json.dumps(out['results'], ensure_ascii=False)[:240]}")
     if out.get("content"):
         flags.append(f"fetch={json.dumps(str(out['content'])[:240], ensure_ascii=False)}")
+    if out.get("blocked") and not out.get("error"):
+        flags.append(f"blocked={str(out['blocked'])[:60]}")
     if out.get("error"):
         flags.append(f"err={str(out['error'])[:80]}")
+    if out.get("terminal_cue"):
+        flags.append(f"[TERMINAL_CUE_DETECTED: {str(out['terminal_cue'])[:140]}]")
     return f"S{step_no}: {kind}{detail} -> {' '.join(flags)}"
+
+
+_COMPOUND_INPUT_HINT_RE = re.compile(
+    r"(input|field|textbox|textarea|search|email|username|password|title|comment|reply|placeholder|"
+    r"输入框|搜索框|邮箱|密码|标题|正文|评论)",
+    re.IGNORECASE,
+)
+
+
+def extract_planned_actions(
+    obj: Any,
+    *,
+    max_general: int = 4,
+    max_form_pairs: int = 5,
+) -> list[dict[str, Any]]:
+    """Normalize single action OR compound `{\"actions\": [...]}` / `{\"steps\": [...]}` with 4/5 safety cap."""
+    if not isinstance(obj, dict):
+        return []
+    raw_list = obj.get("actions") if isinstance(obj.get("actions"), list) else obj.get("steps")
+    top_state = obj.get("screen_state")
+    if isinstance(raw_list, list):
+        acts = [dict(x) for x in raw_list if isinstance(x, dict) and x.get("type")]
+    elif obj.get("type"):
+        tail = obj.get("_compound_tail")
+        head = {k: v for k, v in obj.items() if k != "_compound_tail"}
+        acts = [head]
+        if isinstance(tail, list):
+            acts.extend(dict(x) for x in tail if isinstance(x, dict) and x.get("type"))
+    else:
+        return []
+    if not acts:
+        return []
+    if top_state and not acts[0].get("screen_state"):
+        acts[0]["screen_state"] = top_state
+
+    # Truncate right after any terminal / inspection action so nothing runs blindly past `done`/`reset`/`zoom`
+    bounded: list[dict[str, Any]] = []
+    for a in acts:
+        bounded.append(a)
+        if str(a.get("type") or "") in ("done", "reset", "zoom"):
+            break
+
+    has_input_type_pair = False
+    for idx in range(len(bounded) - 1):
+        a_cur = bounded[idx]
+        a_nxt = bounded[idx + 1]
+        is_inp = a_cur.get("type") == "click" and (
+            a_cur.get("is_text_input") is True
+            or bool(_COMPOUND_INPUT_HINT_RE.search(str(a_cur.get("target") or "")))
+        )
+        if is_inp and str(a_nxt.get("type") or "") in ("type", "type_secret", "type_totp"):
+            has_input_type_pair = True
+            break
+
+    cap = max(1, int(max_form_pairs if has_input_type_pair else max_general))
+    return bounded[:cap]
 
 
 def summarize_archived_dead_ends(entries: list[dict], *, max_items: int = 5) -> str:
@@ -657,6 +724,35 @@ class DeepSeekPlanner:
             return rescued
         return ""
 
+    def _post_json_with_retry(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Execute POST + full response body `.json()` read with 3-attempt retry on transient TCP / chunk drops."""
+        transient_errs = (
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ContentDecodingError,
+        )
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                r = self.session.post(url, headers=headers, json=json_body, timeout=self.timeout)
+                r.raise_for_status()
+                return r.json()
+            except transient_errs as exc:
+                last_exc = exc
+                if attempt >= 2:
+                    raise
+                time.sleep(0.8 * (2 ** attempt))
+        if last_exc is not None:
+            raise last_exc
+        return {}
+
     def _chat_messages(
         self,
         messages: list[dict[str, Any]],
@@ -684,9 +780,7 @@ class DeepSeekPlanner:
                 body_oai["thinking"] = {"type": "disabled"}
             elif eff in ("low", "medium", "high", "max"):
                 body_oai["reasoning_effort"] = "high" if eff == "max" else eff
-            r = self.session.post(OPENAI_API, headers=self._headers_openai(), json=body_oai, timeout=self.timeout)
-            r.raise_for_status()
-            data = r.json()
+            data = self._post_json_with_retry(OPENAI_API, headers=self._headers_openai(), json_body=body_oai)
             self._record_usage_openai(data.get("usage"), call_kind=call_kind, thinking_on=track_thinking)
             choices = data.get("choices") or []
             if not choices:
@@ -720,9 +814,7 @@ class DeepSeekPlanner:
             "messages": messages,
         }
         self._apply_effort_anthropic(body, effort)
-        r = self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(), json=body, timeout=self.timeout)
-        r.raise_for_status()
-        data = r.json()
+        data = self._post_json_with_retry(ANTHROPIC_API, headers=self._headers_anthropic(), json_body=body)
         self._record_usage_anthropic(data.get("usage"), call_kind=call_kind, thinking_on=track_thinking)
         stop_reason = str(data.get("stop_reason") or "").lower()
         blocks = data.get("content", []) or []
@@ -828,20 +920,21 @@ class DeepSeekPlanner:
         thinking_tool = eff_tool not in ("off", "none", "disabled")
         self._apply_effort_anthropic(body, eff_tool)
         try:
-            r = self.session.post(ANTHROPIC_API, headers=self._headers_anthropic(), json=body, timeout=self.timeout)
-            r.raise_for_status()
-            data = r.json()
+            data = self._post_json_with_retry(ANTHROPIC_API, headers=self._headers_anthropic(), json_body=body)
         except Exception:  # noqa: BLE001
             return None
         self._record_usage_anthropic(data.get("usage"), call_kind="plan", thinking_on=thinking_tool)
         for c in data.get("content", []):
             if c.get("type") == "tool_use":
                 inp = c.get("input") or {}
-                steps = inp.get("steps") if isinstance(inp, dict) else None
-                if isinstance(steps, list):
-                    acts = [x for x in steps if isinstance(x, dict) and x.get("type")]
+                if isinstance(inp, dict):
+                    acts = extract_planned_actions(
+                        inp,
+                        max_general=max(int(n), 4),
+                        max_form_pairs=max(int(n), 5),
+                    )
                     if acts:
-                        return acts[:n]
+                        return acts
         return None
 
     def plan(
@@ -869,13 +962,16 @@ class DeepSeekPlanner:
             extra_frame=extra_frame,
         )
         if self.use_tools:
-            tc = self._chat_tool(msgs, 1, effort=eff_use)
+            tc = self._chat_tool(msgs, 5, effort=eff_use)
             if tc:
-                return tc[0]
+                return tc[0] if len(tc) == 1 else {**tc[0], "_compound_tail": tc[1:]}
         text = self._chat_messages(msgs, effort=eff_use)
         obj = _first_json(text)
         if not isinstance(obj, dict):
             raise ValueError("no JSON object in planner reply: " + text[:200])
+        acts = extract_planned_actions(obj, max_general=4, max_form_pairs=5)
+        if acts:
+            return acts[0] if len(acts) == 1 else {**acts[0], "_compound_tail": acts[1:]}
         return obj
 
     def plan_batch(
@@ -896,11 +992,13 @@ class DeepSeekPlanner:
     ) -> list[dict]:
         del recent_plans
         eff_use = self._resolve_plan_effort(effort, hint=hint)
+        eff_max = max(int(n), 4)
         tail = (
-            f"Return ONE JSON object {{\"steps\": [<action>, ...]}} with 1..{n} actions in execution order. "
-            "The first action must be grounded in the current screen (include `approx_box` [0..1000] and "
-            "`is_text_input`:true for input clicks). Subsequent deterministic actions (e.g. type -> press Enter) "
-            "may follow; stop the batch wherever you need to inspect a new page."
+            f"Return ONE JSON object {{\"actions\": [<action>, ...]}} (or {{\"steps\": [...]}}) with 1..{eff_max} "
+            "deterministic actions on the CURRENT visible screen (up to 5 atomic steps when pairing "
+            "`click(is_text_input=true)` + `type`/`type_secret` + submit on a static form/search bar). "
+            "Include `approx_box` [0..1000] and `is_text_input`:true on every input click; stop the batch "
+            "immediately wherever a page navigation, dropdown, or modal transition must be inspected."
         )
         msgs = self.build_messages_payload(
             goal, frame, history, sheet=sheet, hint=hint, result_schema=result_schema,
@@ -909,17 +1007,14 @@ class DeepSeekPlanner:
             tail_instruction=tail, extra_frame=extra_frame,
         )
         if self.use_tools:
-            tc = self._chat_tool(msgs, n, effort=eff_use)
+            tc = self._chat_tool(msgs, max(int(n), 5), effort=eff_use)
             if tc:
                 return tc
         text = self._chat_messages(msgs, effort=eff_use)
         d = _first_json(text)
         if not isinstance(d, dict):
             return []
-        steps = d.get("steps")
-        if not isinstance(steps, list):
-            steps = [d] if d.get("type") else []
-        return [x for x in steps if isinstance(x, dict) and x.get("type")][:n]
+        return extract_planned_actions(d, max_general=eff_max, max_form_pairs=max(int(n), 5))
 
     def plan_stream(
         self,
@@ -1101,11 +1196,20 @@ class DeepSeekPlanner:
         except Exception:  # noqa: BLE001
             return None
 
-    def verify_goal(self, goal: str, frame: bytes, *, result: Any = None) -> dict:
-        """Single final completion verification (`effort='low'`)."""
+    def verify_goal(
+        self,
+        goal: str,
+        frame: bytes,
+        *,
+        result: Any = None,
+        host_context: str = "",
+    ) -> dict:
+        """Single final completion verification (`effort='low'`, `max_tokens=8192`)."""
         res_txt = f"\nPROPOSED RESULT PAYLOAD: {json.dumps(result, ensure_ascii=False)[:600]}" if result is not None else ""
+        host_txt = f"\nVERIFIED HOST CONTEXT: {host_context.strip()[:420]}" if (host_context and host_context.strip()) else ""
         prompt = (
-            f"Verify strictly from this screenshot whether the final goal is visibly complete.\nGOAL: {goal}{res_txt}\n"
+            f"Verify strictly from this screenshot (and verified host context if provided) whether the final goal is visibly complete.\n"
+            f"GOAL: {goal}{res_txt}{host_txt}\n"
             'Return ONLY JSON: {"done": true|false, "confidence": 0.0..1.0, "reason": "<short factual reason>"}'
         )
         raw = self._chat(frame, prompt, effort="low", max_tokens=8192)

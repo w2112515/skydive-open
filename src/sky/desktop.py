@@ -459,6 +459,7 @@ def configure_camoufox_profile_dir(
         f'user_pref("permissions.default.geo", 2); {marker}',
         f'user_pref("permissions.default.camera", 2); {marker}',
         f'user_pref("permissions.default.microphone", 2); {marker}',
+        f'user_pref("browser.tabs.closeWindowWithLastTab", false); {marker}',
     ])
     if proxy_url:
         from urllib.parse import urlparse
@@ -882,14 +883,24 @@ class Desktop:
         except TypeError:
             sct_ctx = mss.mss()
 
+        disp_sock: str | None = None
+        if self._display_name and self._display_name.startswith(":"):
+            dnum = self._display_name[1:].split(".", 1)[0]
+            if dnum.isdigit():
+                disp_sock = f"/tmp/.X11-unix/X{dnum}"
+
         with sct_ctx as sct:
             region = {"left": 0, "top": 0, "width": self.width, "height": self.height}
             while self._cap_stop is not None and not self._cap_stop.is_set():
+                if disp_sock and not os.path.exists(disp_sock):
+                    break
                 t0 = time.time()
                 try:
                     shot = sct.grab(region)
                     self._ingest_raw_frame(shot.bgra, shot.size, min_ratio)
                 except Exception:  # noqa: BLE001
+                    if disp_sock and not os.path.exists(disp_sock):
+                        break
                     self._cap_stop.wait(interval)
                     continue
                 dt = time.time() - t0
@@ -1422,70 +1433,62 @@ class Desktop:
                 pass
         return out
 
+    def active_window_id(self) -> int | None:
+        """Return the X11 `_NET_ACTIVE_WINDOW` ID in <0.2ms (detects popup/dialog focus theft)."""
+        if self.xd is None:
+            return None
+        X, _, _, _ = _load_xlib()
+        with self._x_lock:
+            try:
+                root = self.xd.screen().root
+                net_active_atom = self.xd.intern_atom("_NET_ACTIVE_WINDOW")
+                act_prop = root.get_full_property(net_active_atom, X.AnyPropertyType)
+                if act_prop and act_prop.value and int(act_prop.value[0]) > 0:
+                    return int(act_prop.value[0])
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
     # -- X11 hardware cursor shape sensing (0-Token anti-blind-typing) ------
     def _ensure_xfixes(self) -> bool:
-        if self._c_dpy:
-            return True
-        if self._xfixes_init_tried or not self._display_name:
+        """Initialize pure-Python python-xlib XFixes extension (never uses C libX11 that calls exit(1) on XIO)."""
+        if self._xfixes_c is True:
+            return self.xd is not None
+        if self._xfixes_init_tried or self.xd is None:
             return False
         self._xfixes_init_tried = True
         try:
-            x11_name = ctypes.util.find_library("X11") or "libX11.so.6"
-            xf_name = ctypes.util.find_library("Xfixes") or "libXfixes.so.3"
-            xlib = ctypes.CDLL(x11_name)
-            xfixes = ctypes.CDLL(xf_name)
-            xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-            xlib.XOpenDisplay.restype = ctypes.c_void_p
-            xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-            xlib.XCloseDisplay.restype = ctypes.c_int
-            xlib.XFree.argtypes = [ctypes.c_void_p]
-            xlib.XFree.restype = ctypes.c_int
-            xfixes.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
-            xfixes.XFixesGetCursorImage.restype = ctypes.POINTER(_XFixesCursorImage)
-
-            dpy = xlib.XOpenDisplay(self._display_name.encode("utf-8"))
-            if not dpy:
+            from Xlib.ext import xfixes as _xf  # noqa: F401
+            if not self.xd.has_extension("XFIXES"):
                 return False
-            self._xlib_c = xlib
-            self._xfixes_c = xfixes
-            self._c_dpy = ctypes.c_void_p(dpy)
+            self.xd.xfixes_query_version()
+            self._xfixes_c = True
             self.cursor_focus_verify = True
             return True
         except Exception:  # noqa: BLE001
-            self._c_dpy = None
+            self._xfixes_c = None
             return False
 
     def _close_xfixes(self) -> None:
-        if self._c_dpy and self._xlib_c is not None:
-            try:
-                self._xlib_c.XCloseDisplay(self._c_dpy)
-            except Exception:  # noqa: BLE001
-                pass
         self._c_dpy = None
+        self._xfixes_c = None
 
     def cursor_shape(self) -> str:
-        """Read hardware X11 cursor shape (`arrow | ibeam | hand | wait`) in <0.1ms and 0 Tokens."""
+        """Read hardware X11 cursor shape (`arrow | ibeam | hand | wait`) in <0.5ms via pure-Python python-xlib."""
         with self._x_lock:
-            if not self._ensure_xfixes() or not self._c_dpy:
+            if not self._ensure_xfixes() or self.xd is None:
                 return "arrow"
-            ptr = None
             try:
-                ptr = self._xfixes_c.XFixesGetCursorImage(self._c_dpy)
-                if not ptr:
+                ci = self.xd.xfixes_get_cursor_image(self.xd.screen().root)
+                if ci is None:
                     return "arrow"
-                ci = ptr.contents
-                named = normalize_cursor_shape(ci.name)
+                named = normalize_cursor_shape(getattr(ci, "name", None))
                 if named:
                     return named
-                return classify_cursor_bitmap(int(ci.width), int(ci.height), ci.pixels)
+                pixels = getattr(ci, "cursor_image", None)
+                return classify_cursor_bitmap(int(ci.width), int(ci.height), pixels)
             except Exception:  # noqa: BLE001
                 return "arrow"
-            finally:
-                if ptr and self._xlib_c is not None:
-                    try:
-                        self._xlib_c.XFree(ctypes.cast(ptr, ctypes.c_void_p))
-                    except Exception:  # noqa: BLE001
-                        pass
 
     # -- X11 clipboard bidirectional bridge (zero-CDP Chinese input & URL extraction) --
     def write_clipboard(self, text: str) -> bool:
