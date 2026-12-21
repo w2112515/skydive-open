@@ -110,6 +110,9 @@ Rules:
 - If a modal, confirmation popup (e.g. "Added!" -> "View Cart" / "Continue Shopping"), cookie banner, or ad/promo overlay (e.g. sale banner) is visible or blocks background clicks (`changed=False`), interact with or dismiss the overlay (click X/Close/View Cart or press `Esc`) BEFORE retrying background links.
 - As soon as the screen visibly satisfies all goal requirements (especially when `[TERMINAL_CUE_DETECTED: ...]` appears in your step log), emit `{"type":"done",...}` immediately without extra verification clicks or scrolling.
 - Never log out, delete accounts, or submit payments unless explicitly instructed.
+- Never re-click the exact same `approx_box` after `changed=False`; shift coordinates, use `zoom`, or switch to keyboard (`Tab`/`Arrow`/`Enter`).
+- Toggle/switch/checkbox completion: when an active highlight turns gray/white/muted or its dependent panel disappears/appears, treat the toggle as succeeded and do not click it again.
+- When a step outcome reports `wait=animating`, the UI is still loading or transitioning; avoid blindly repeating the same click on the next turn.
 - When a TASK SHEET is active, focus strictly on the current milestone before advancing.
 """
 
@@ -190,6 +193,8 @@ def compact_step_line(entry: dict) -> str:
         detail += f" note={json.dumps(str(act.get('note') or '')[:96], ensure_ascii=False)}"
     out = entry.get("outcome") or {}
     flags = [f"changed={bool(out.get('changed', False))}"]
+    if str(out.get("wait_status") or "") == "animating":
+        flags.append("wait=animating")
     if out.get("interrupted"):
         flags.append(f"interrupted={json.dumps(str(out['interrupted'])[:36])}")
     if out.get("committed_subactions"):
@@ -214,6 +219,11 @@ def compact_step_line(entry: dict) -> str:
         flags.append(f"clipboard={json.dumps(str(out['clipboard'])[:140], ensure_ascii=False)}")
     if out.get("win"):
         flags.append(f"[win={json.dumps(str(out['win'])[:48], ensure_ascii=False)}]")
+    if out.get("new_windows"):
+        nw_safe = [re.sub(r"[^A-Za-z0-9_.\-]", "", str(c))[:32] for c in list(out["new_windows"])[:3]]
+        nw_safe = [c for c in nw_safe if c]
+        if nw_safe:
+            flags.append(f"new_win={json.dumps(nw_safe, ensure_ascii=False)[:80]}")
     if out.get("zoom_box"):
         flags.append(f"zoom_box={out['zoom_box']}")
     if out.get("quarantined_downloads"):
@@ -343,6 +353,7 @@ def build_append_only_blocks(
     site_atlas: str = "",
     tail_instruction: str = "Return the next JSON action only.",
     fold_boundary: int = 40,
+    ruler_hint: bool = False,
 ) -> tuple[str, list[str], str]:
     """Produce byte-stable prefix chunks so step `k` shares 100% of step `k-1`'s leading tokens.
 
@@ -357,6 +368,11 @@ def build_append_only_blocks(
         the final screenshot block.
     """
     anchor_parts: list[str] = []
+    if ruler_hint:
+        anchor_parts.append(
+            "SCREEN RULER: top/left translucent edge ticks on the screenshot mark normalized 0..1000 screen coordinates "
+            "(x=left->right, y=top->bottom)."
+        )
     if site_atlas and site_atlas.strip():
         anchor_parts.append("SITE ATLAS:\n" + site_atlas.strip())
     if tenant_context and tenant_context.strip():
@@ -431,6 +447,7 @@ class DeepSeekPlanner:
         use_files_api: bool | None = None,
         max_image_width: int = 1024,
         jpeg_quality: int = 78,
+        planner_ruler: bool | None = None,
     ):
         self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY") or self._from_credentials()
         if not self.api_key:
@@ -458,6 +475,11 @@ class DeepSeekPlanner:
         self.use_files_api = (os.environ.get("SKY_USE_FILES_API", "0") == "1") if use_files_api is None else use_files_api
         self.max_image_width = max_image_width
         self.jpeg_quality = jpeg_quality
+        self.planner_ruler = (
+            (os.environ.get("SKY_PLANNER_RULER", "0") == "1")
+            if planner_ruler is None
+            else bool(planner_ruler)
+        )
         self._file_cache: dict[str, str] = {}
         self._initial_sheet_memo: dict[str, dict | None] = {}
 
@@ -490,8 +512,13 @@ class DeepSeekPlanner:
             "Authorization": f"Bearer {self.api_key}",
         }
 
-    def _normalize_frame(self, frame: bytes) -> bytes:
-        return prepare_planner_jpeg(frame, max_width=self.max_image_width, quality=self.jpeg_quality)
+    def _normalize_frame(self, frame: bytes, *, ruler: bool = False) -> bytes:
+        return prepare_planner_jpeg(
+            frame,
+            max_width=self.max_image_width,
+            quality=self.jpeg_quality,
+            ruler=ruler,
+        )
 
     def _upload_cached(self, frame_jpeg: bytes) -> str | None:
         h = hashlib.sha1(frame_jpeg).hexdigest()
@@ -515,8 +542,8 @@ class DeepSeekPlanner:
         except Exception:  # noqa: BLE001
             return None
 
-    def _image_block_anthropic(self, frame: bytes) -> dict[str, Any]:
-        jpeg = self._normalize_frame(frame)
+    def _image_block_anthropic(self, frame: bytes, *, ruler: bool = False) -> dict[str, Any]:
+        jpeg = self._normalize_frame(frame, ruler=ruler)
         if self.use_files_api:
             fid = self._upload_cached(jpeg)
             if fid:
@@ -530,8 +557,8 @@ class DeepSeekPlanner:
             },
         }
 
-    def _image_block_openai(self, frame: bytes) -> dict[str, Any]:
-        jpeg = self._normalize_frame(frame)
+    def _image_block_openai(self, frame: bytes, *, ruler: bool = False) -> dict[str, Any]:
+        jpeg = self._normalize_frame(frame, ruler=ruler)
         b64 = base64.b64encode(jpeg).decode("ascii")
         return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
@@ -570,6 +597,7 @@ class DeepSeekPlanner:
             tenant_context=tenant_context,
             site_atlas=site_atlas,
             tail_instruction=tail_instruction,
+            ruler_hint=self.planner_ruler,
         )
 
         if self.protocol == "openai":
@@ -578,8 +606,8 @@ class DeepSeekPlanner:
                 content.append({"type": "text", "text": ch})
             content.append({"type": "text", "text": tail})
             if extra_frame is not None:
-                content.append(self._image_block_openai(extra_frame))
-            content.append(self._image_block_openai(frame))
+                content.append(self._image_block_openai(extra_frame, ruler=False))
+            content.append(self._image_block_openai(frame, ruler=self.planner_ruler))
             return [
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": content},
@@ -591,8 +619,8 @@ class DeepSeekPlanner:
             content_a.append({"type": "text", "text": ch})
         content_a.append({"type": "text", "text": tail})
         if extra_frame is not None:
-            content_a.append(self._image_block_anthropic(extra_frame))
-        content_a.append(self._image_block_anthropic(frame))
+            content_a.append(self._image_block_anthropic(extra_frame, ruler=False))
+        content_a.append(self._image_block_anthropic(frame, ruler=self.planner_ruler))
         return [{"role": "user", "content": content_a}]
 
     def _record_usage_anthropic(

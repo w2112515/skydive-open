@@ -228,6 +228,85 @@ def detect_planning_window_drift(
     return {"drifted": False, "reason": "", "hamming": h_dist}
 
 
+_PHYSICAL_ACTION_KINDS = frozenset({
+    "click", "double_click", "right_click", "hover", "drag",
+    "type", "type_secret", "type_totp", "press", "scroll",
+    "file_dialog_pick", "run_code", "call_skill",
+})
+
+
+def sanitize_window_class(raw: Any) -> str:
+    """Strictly sanitize X11 `WM_CLASS` identifiers (Biba-safe: zero untrusted web page titles)."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.\-]", "", str(raw or "").strip())
+    return cleaned[:32]
+
+
+def diff_new_window_classes(
+    before_wins: list[dict] | None,
+    after_wins: list[dict] | None,
+    *,
+    limit: int = 3,
+) -> list[str]:
+    """Return deduplicated Biba-sanitized `WM_CLASS` names for newly opened visible X11 windows."""
+    if not after_wins:
+        return []
+    before_ids = {
+        w.get("id") for w in (before_wins or [])
+        if isinstance(w, dict) and w.get("id") is not None
+    }
+    before_cls_counts: dict[str, int] = {}
+    for w in (before_wins or []):
+        if not isinstance(w, dict):
+            continue
+        cls = sanitize_window_class(w.get("class") or w.get("instance"))
+        if cls:
+            before_cls_counts[cls] = before_cls_counts.get(cls, 0) + 1
+
+    seen_after_counts: dict[str, int] = {}
+    added: list[str] = []
+    added_set: set[str] = set()
+    for w in after_wins:
+        if not isinstance(w, dict):
+            continue
+        cls = sanitize_window_class(w.get("class") or w.get("instance"))
+        if not cls:
+            continue
+        wid = w.get("id")
+        is_new = False
+        if wid is not None and before_ids:
+            is_new = wid not in before_ids
+        else:
+            seen_after_counts[cls] = seen_after_counts.get(cls, 0) + 1
+            is_new = seen_after_counts[cls] > before_cls_counts.get(cls, 0)
+        if is_new and cls not in added_set:
+            added_set.add(cls)
+            added.append(cls)
+            if len(added) >= max(1, int(limit)):
+                break
+    return added
+
+
+def choose_nochange_timeout(
+    kind: str,
+    change_timeout: float,
+    *,
+    no_change_streak: int = 0,
+) -> float | None:
+    """Return safe early-exit wait cap strictly for local non-navigating gestures (`hover`, `scroll`).
+
+    Clicks (`click`/`double_click`/`right_click`) MUST receive the full `change_timeout` (e.g. 5.5s)
+    because server-side checkout/login navigations routinely exceed 2.8s before the first painted frame
+    (verified by 30-run Linux A/B #24 where 20/21 early-exit checkout clicks had actually navigated).
+    """
+    del no_change_streak
+    ct = max(0.05, float(change_timeout))
+    if kind == "hover":
+        return min(ct, 0.9)
+    if kind == "scroll":
+        return min(ct, 1.2)
+    return None
+
+
 def history_from_steps(steps: list[dict], limit: int = 24) -> list[dict]:
     """Rebuild append-only planner history from persisted steps on assignment resume."""
     out: list[dict] = []
@@ -2062,7 +2141,9 @@ def _run_task_inner(
         focus_hint = ""
     last_pil: Image.Image | None = None
     last_frame_jpeg: bytes | None = None
+    last_acted_frame_jpeg: bytes | None = None
     last_approx_roi: tuple[float, float, float, float] | None = None
+    last_acted_roi: tuple[float, float, float, float] | None = None
     last_click_xy: tuple[float, float] | None = None
     last_input_click_xy: tuple[float, float] | None = None
     last_typed_xy: tuple[float, float] | None = None
@@ -2644,9 +2725,11 @@ def _run_task_inner(
         if not pending and pending_zoom_frame is not None:
             extra_diff_img = pending_zoom_frame
             pending_zoom_frame = None
-        elif diff_crop_on_stall and no_change_streak == 1 and last_frame_jpeg is not None:
+        elif diff_crop_on_stall and no_change_streak == 1 and (last_acted_frame_jpeg or last_frame_jpeg) is not None:
             try:
-                extra_diff_img = diff_crop_pair_jpeg(last_frame_jpeg, clean_frame_jpeg, roi=last_approx_roi)
+                ref_frame = last_acted_frame_jpeg or last_frame_jpeg
+                ref_roi = last_acted_roi if last_acted_frame_jpeg is not None else last_approx_roi
+                extra_diff_img = diff_crop_pair_jpeg(ref_frame, clean_frame_jpeg, roi=ref_roi)
             except Exception:  # noqa: BLE001
                 extra_diff_img = None
 
@@ -3447,6 +3530,12 @@ def _run_task_inner(
         t0 = time.time()
         base_seq = desk.capture_change_seq() if hasattr(desk, "capture_change_seq") else None
         prev_clip = desk.read_clipboard() if hasattr(desk, "read_clipboard") else ""
+        before_windows: list[dict] = []
+        if hasattr(desk, "list_windows"):
+            try:
+                before_windows = list(desk.list_windows() or [])
+            except Exception:  # noqa: BLE001
+                before_windows = []
         grounded: dict | None = None
         rc_res: dict | None = None
         fast_focus = False
@@ -3551,6 +3640,9 @@ def _run_task_inner(
                     known_urls.append(str(v_u))
             if result_out is not None:
                 result_out["reflex_steps"] = int(result_out.get("reflex_steps", 0)) + len(sk_hist)
+            if sk_hist:
+                last_acted_frame_jpeg = clean_frame_jpeg
+                last_acted_roi = last_approx_roi
             if store is not None and hasattr(store, "record_visual_skill_run") and sk_st in ("done", "handoff"):
                 sk_owner_tid = str(sk_rec.get("tenant_id") or tenant_id)
                 if sk_st == "done" or sk_owner_tid == tenant_id:
@@ -4450,28 +4542,67 @@ def _run_task_inner(
         else:
             raise ValueError(f"unknown action: {act}")
 
-        # Spindle adaptive settle wait
+        # Spindle adaptive settle wait (tri-state: confirmed | animating | no_change)
+        wait_status = "no_change"
         if kind == "wait":
             after_jpeg = frame_jpeg
             changed, waited = True, 0.2
+            wait_status = "confirmed"
         elif hasattr(desk, "wait_for_change"):
+            nc_timeout = (
+                None
+                if fast_focus
+                else choose_nochange_timeout(kind, change_timeout, no_change_streak=no_change_streak)
+            )
             try:
-                after_jpeg, changed, waited = desk.wait_for_change(
-                    timeout=change_timeout,
-                    since=base_seq,
-                    fast_focus=fast_focus,
-                    fmt="jpeg",
-                )
+                if nc_timeout is not None:
+                    after_jpeg, changed, waited = desk.wait_for_change(
+                        timeout=change_timeout,
+                        since=base_seq,
+                        fast_focus=fast_focus,
+                        nochange_timeout=nc_timeout,
+                        fmt="jpeg",
+                    )
+                else:
+                    after_jpeg, changed, waited = desk.wait_for_change(
+                        timeout=change_timeout,
+                        since=base_seq,
+                        fast_focus=fast_focus,
+                        fmt="jpeg",
+                    )
             except TypeError:
-                after_raw, changed, waited = desk.wait_for_change(timeout=change_timeout, since=base_seq)
-                after_jpeg = prepare_planner_jpeg(after_raw, max_width=1024, quality=planner_jpeg_quality)
-                if fast_focus:
-                    changed = True
+                try:
+                    after_jpeg, changed, waited = desk.wait_for_change(
+                        timeout=change_timeout,
+                        since=base_seq,
+                        fast_focus=fast_focus,
+                        fmt="jpeg",
+                    )
+                except TypeError:
+                    after_raw, changed, waited = desk.wait_for_change(timeout=change_timeout, since=base_seq)
+                    after_jpeg = prepare_planner_jpeg(after_raw, max_width=1024, quality=planner_jpeg_quality)
+                    if fast_focus:
+                        changed = True
+            if hasattr(desk, "last_wait_status"):
+                try:
+                    ws = str(desk.last_wait_status() or "").strip().lower()
+                    wait_status = ws if ws in ("confirmed", "animating", "no_change") else (
+                        "confirmed" if changed else "no_change"
+                    )
+                except Exception:  # noqa: BLE001
+                    wait_status = "confirmed" if changed else "no_change"
+            else:
+                wait_status = "confirmed" if changed else "no_change"
+            if wait_status == "animating" and not fast_focus:
+                # UI is still loading/transitioning: abort remaining queued batch tail to avoid blind clicks
+                pending.clear()
+                _drain_stream()
         else:
             after_raw, changed, waited = wait_for_change(desk, frame_jpeg, timeout=change_timeout)
             after_jpeg = prepare_planner_jpeg(after_raw, max_width=1024, quality=planner_jpeg_quality)
             if fast_focus:
                 changed = True
+            wait_status = "confirmed" if changed else "no_change"
 
         # If a text-input click missed focus on a focus-verifying desktop, mark `changed=False` so Golden-Path pruning drops it!
         if kind in ("click", "double_click") and _is_text_input_click(act) and last_input_miss_reground and not input_focused:
@@ -4567,7 +4698,7 @@ def _run_task_inner(
         if rc_res is not None and (rc_res.get("ok") or int(rc_res.get("actions") or 0) > 0):
             changed = True
 
-        # Out-of-Band `HOST_FACTS`: X11 window title transition + dangerous download firewall
+        # Out-of-Band `HOST_FACTS`: X11 window title transition + Biba-safe new-window diff + download firewall
         after_win_title = active_win_title_fn()
         win_transition = ""
         if after_win_title and after_win_title != last_win_title:
@@ -4577,6 +4708,20 @@ def _run_task_inner(
             win_transition = after_win_title[:48]
             changed = True
             recent_spatial_clicks.clear()
+        new_win_classes: list[str] = []
+        if hasattr(desk, "list_windows"):
+            try:
+                after_windows = list(desk.list_windows() or [])
+                new_win_classes = diff_new_window_classes(before_windows, after_windows, limit=3)
+            except Exception:  # noqa: BLE001
+                new_win_classes = []
+        if new_win_classes:
+            changed = True
+            recent_spatial_clicks.clear()
+        if not changed:
+            wait_status = "no_change"
+        elif wait_status == "no_change":
+            wait_status = "confirmed"
         newly_quarantined = scan_download_firewall_fn()
 
         # Hard Bone #2: Record dead click / unfocused typing coordinates into `TombstoneMemory` & invalidate `box_cache`!
@@ -4705,11 +4850,15 @@ def _run_task_inner(
 
         last_pil = pil_img
         last_frame_jpeg = clean_frame_jpeg
+        if kind in _PHYSICAL_ACTION_KINDS:
+            last_acted_frame_jpeg = clean_frame_jpeg
+            last_acted_roi = last_approx_roi
         after_path = _save(shots, f"step-{step:02d}-after.jpg", after_jpeg, privacy)
         latency_ms = int((time.time() - t0) * 1000)
 
         outcome = {
             "changed": changed,
+            "wait_status": wait_status,
             "wait_s": round(waited, 2),
             "no_change_streak": no_change_streak,
             "latency_ms": latency_ms,
@@ -4726,6 +4875,8 @@ def _run_task_inner(
             outcome["clipboard"] = new_clip
         if win_transition:
             outcome["win"] = win_transition
+        if new_win_classes:
+            outcome["new_windows"] = new_win_classes
         if newly_quarantined:
             outcome["quarantined_downloads"] = newly_quarantined
         if rc_res is not None:

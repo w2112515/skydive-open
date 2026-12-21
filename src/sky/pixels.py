@@ -138,13 +138,68 @@ def hamming_distance_hex(h1: str, h2: str) -> int:
         return 64
 
 
+def draw_edge_ruler(img: Image.Image) -> Image.Image:
+    """Return a NEW RGB image with subtle translucent top/left `0..1000` normalized edge ticks.
+
+    NEVER mutates `img`. Canvas dimensions remain unchanged so `0..1000` coordinates map identically
+    onto the screenshot while giving vision planners direct visual scale anchors along both axes.
+    """
+    base = img.convert("RGBA")
+    w, h = base.size
+    if w < 96 or h < 64:
+        return img.convert("RGB")
+
+    top_h = 20
+    left_w = 34
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    plate = (18, 22, 30, 148)
+    tick_major = (255, 255, 255, 245)
+    tick_minor = (226, 232, 240, 185)
+
+    # Top and left translucent backing strips (avoid double-darkening the corner overlap)
+    draw.rectangle((0, 0, w - 1, top_h - 1), fill=plate)
+    draw.rectangle((0, top_h, left_w - 1, h - 1), fill=plate)
+
+    # Subtle axis guide lines separating ruler strip from page content
+    draw.line([(left_w, top_h), (w - 1, top_h)], fill=(226, 232, 240, 105), width=1)
+    draw.line([(left_w, top_h), (left_w, h - 1)], fill=(226, 232, 240, 105), width=1)
+    draw.text((4, 3), "0", fill=tick_major)
+
+    # Horizontal 0..1000 ticks along top edge (3px breathing gap between label and tick)
+    for n in range(50, 1001, 50):
+        px = min(w - 1, max(0, int(round((n / 1000.0) * (w - 1)))))
+        is_major = (n % 100 == 0)
+        tick_len = 5 if is_major else 3
+        draw.line([(px, top_h - tick_len), (px, top_h)], fill=tick_major if is_major else tick_minor, width=1)
+        if is_major and px > left_w + 6:
+            lbl = str(n)
+            est_w = 6 * len(lbl)
+            lx = min(w - est_w - 3, max(left_w + 2, px - est_w // 2))
+            draw.text((lx, 2), lbl, fill=tick_major)
+
+    # Vertical 0..1000 ticks along left edge (leaves clean gap even for 4-digit "1000")
+    for n in range(50, 1001, 50):
+        py = min(h - 1, max(0, int(round((n / 1000.0) * (h - 1)))))
+        is_major = (n % 100 == 0)
+        tick_len = 5 if is_major else 3
+        draw.line([(left_w - tick_len, py), (left_w, py)], fill=tick_major if is_major else tick_minor, width=1)
+        if is_major and py > top_h + 6:
+            lbl = str(n)
+            ly = min(h - 12, max(top_h + 2, py - 5))
+            draw.text((2, ly), lbl, fill=tick_major)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
 def prepare_planner_jpeg(data_or_img: bytes | Image.Image, *, max_width: int = 1024,
-                         quality: int = 78) -> bytes:
+                         quality: int = 78, ruler: bool = False) -> bytes:
     """Single-pass resize + JPEG encode for LLM input (~45% fewer image tokens than 1366x800 PNG)."""
     if isinstance(data_or_img, (bytes, bytearray)):
-        # Fast path: if already JPEG and small enough, check dimensions lazily
+        # Fast path: if already JPEG and small enough (and no ruler requested), pass through untouched
         img = Image.open(io.BytesIO(data_or_img))
-        if img.format == "JPEG" and img.width <= max_width:
+        if not ruler and img.format == "JPEG" and img.width <= max_width:
             return bytes(data_or_img)
     else:
         img = data_or_img
@@ -153,6 +208,8 @@ def prepare_planner_jpeg(data_or_img: bytes | Image.Image, *, max_width: int = 1
         scale = max_width / float(rgb.width)
         new_h = max(1, int(round(rgb.height * scale)))
         rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
+    if ruler:
+        rgb = draw_edge_ruler(rgb)
     buf = io.BytesIO()
     rgb.save(buf, format="JPEG", quality=quality, optimize=False)
     return buf.getvalue()
@@ -263,9 +320,11 @@ def draw_click_reticle(
     *,
     radius_px: int = 14,
 ) -> Image.Image:
-    """Return a NEW RGB image with a 14px semi-transparent magenta/red target reticle at `click_xy`.
+    """Return a NEW RGB image with a hotspot-clear magenta/red target reticle + offset pointer at `click_xy`.
 
-    NEVER mutates `img` (safe for `step_images`, Edge-ZNCC, and dHash).
+    Leaves a transparent inner clearance (`gap=6px`) around `click_xy` so text/icons directly beneath
+    the click hotspot remain unobstructed, and NEVER mutates `img` (safe for `step_images`, Edge-ZNCC,
+    and dHash).
     """
     base_rgba = img.convert("RGBA")
     overlay = Image.new("RGBA", base_rgba.size, (0, 0, 0, 0))
@@ -275,11 +334,11 @@ def draw_click_reticle(
     cy = max(0.0, min(float(h - 1), float(click_xy[1])))
     r = max(6, int(radius_px))
     arm = r + 5
-    gap = 3
+    gap = min(6, max(3, r - 2))
 
     # Subtle outer white contrast halo so the magenta/red reticle stands out on dark UI too
-    halo = (255, 255, 255, 145)
-    reticle_col = (235, 24, 92, 200)
+    halo = (255, 255, 255, 155)
+    reticle_col = (235, 24, 92, 210)
     draw.ellipse((cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1), outline=halo, width=3)
     draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=reticle_col, width=2)
 
@@ -292,6 +351,17 @@ def draw_click_reticle(
         draw.line(seg, fill=halo, width=3)
         draw.line(seg, fill=reticle_col, width=2)
 
+    # Compact down-right offset pointer outside the hotspot clearance pointing toward `(cx, cy)`
+    tip_x = min(float(w - 1), cx + gap + 2.0)
+    tip_y = min(float(h - 1), cy + gap + 2.0)
+    arrow = [
+        (tip_x, tip_y),
+        (min(float(w - 1), tip_x + 2.0), min(float(h - 1), tip_y + 13.0)),
+        (min(float(w - 1), tip_x + 6.0), min(float(h - 1), tip_y + 9.0)),
+        (min(float(w - 1), tip_x + 12.0), min(float(h - 1), tip_y + 8.0)),
+    ]
+    draw.polygon(arrow, fill=(255, 255, 255, 230), outline=(15, 23, 42, 235))
+
     return Image.alpha_composite(base_rgba, overlay).convert("RGB")
 
 
@@ -302,8 +372,9 @@ def overlay_click_reticle_jpeg(
     radius_px: int = 14,
     max_width: int = 1024,
     quality: int = 78,
+    ruler: bool = False,
 ) -> bytes:
-    """Downscale a copy of `img` for the planner and overlay a crisp 14px semi-transparent click reticle.
+    """Downscale a copy of `img` for the planner and overlay a crisp hotspot-clear click reticle.
 
     NEVER mutates `img` in place.
     """
@@ -316,6 +387,8 @@ def overlay_click_reticle_jpeg(
         new_h = max(1, int(round(src_h * scale_x)))
         scale_y = new_h / float(max(1, src_h))
         rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
+    if ruler:
+        rgb = draw_edge_ruler(rgb)
     scaled_xy = (float(click_xy[0]) * scale_x, float(click_xy[1]) * scale_y)
     annotated = draw_click_reticle(rgb, scaled_xy, radius_px=radius_px)
     buf = io.BytesIO()

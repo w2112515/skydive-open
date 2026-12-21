@@ -82,12 +82,18 @@ def ensure_bench_account(proxy: str | None = None) -> bool:
 CONFIGS = {
     # Pure-blood DeepSeek single-core (`low` effort baseline, 5/5 verified)
     "DS": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False),
+    # A/B candidate: `DS` + translucent 0..1000 top/left edge coordinate ruler on planner frames
+    "DS_RULER": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(planner_ruler=True)),
     # Pure-blood DeepSeek 0-thinking fast mode (`effort="off"` across all routine steps)
     "DS_OFF": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="off")),
+    # A/B candidate: `DS_OFF` + 0..1000 edge coordinate ruler (tests whether ruler eliminates off-thinking grounding retries)
+    "DS_OFF_RULER": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="off", planner_ruler=True)),
     # Adaptive cost-performance mode: `effort="off"` on smooth steps, auto-escalating to `low` only on obstacle/stall recovery!
     "DS_ADAPT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="adaptive")),
     # VSCR local conditional reflex + `low` effort
     "VSCR": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True),
+    # A/B candidate: `VSCR` + 0..1000 edge coordinate ruler
+    "VSCR_RULER": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True, _planner=dict(planner_ruler=True)),
     # VSCR local conditional reflex + Adaptive `off/low` effort (highest cost-performance SaaS combo!)
     "VSCR_ADAPT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True, _planner=dict(reasoning_effort="adaptive")),
     # Optional JEV comparison baselines
@@ -289,6 +295,7 @@ def run_once(
             ds_billable_tok=billable_tok,
             ds_cache_ratio=round(p.usage["cache_read_input_tokens"] / in_tok, 3) if p.usage["calls"] else 1.0,
             ds_plan_cache_ratio=round(plan_cache_tok / max(1, plan_in_tok), 3) if plan_in_tok else 1.0,
+            ds_ruler=bool(getattr(p, "planner_ruler", False)),
             jev_calls=j.usage["calls"] if j else 0,
             **telem,
         )
@@ -330,6 +337,13 @@ def run_once(
     return rec
 
 
+def vscr_shared_db_path(cfg: str, base_dir: Path | None = None) -> Path:
+    """Isolate shared VSCR playbook SQLite DB per config name so A/B presets never cross-pollinate."""
+    safe = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(cfg).strip().lower())
+    root_dir = base_dir if base_dir is not None else (ROOT / ".state")
+    return root_dir / f"bench_{safe}_shared.db"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=5)
@@ -338,7 +352,7 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--executor", choices=("auto", "process", "docker"), default="auto")
     ap.add_argument("--out", default=str(ROOT / "docs" / "bench-results.jsonl"))
-    ap.add_argument("--keep-vscr-db", action="store_true", help="Keep existing bench_vscr_shared.db instead of cold-starting run 0")
+    ap.add_argument("--keep-vscr-db", action="store_true", help="Keep existing per-config bench_<cfg>_shared.db instead of cold-starting run 0")
     args = ap.parse_args()
     cfgs = [c.strip().upper() for c in args.configs.split(",") if c.strip()]
     out = Path(args.out)
@@ -347,13 +361,14 @@ def main() -> int:
     trace_dir = (out.parent / "runs") if in_cua_bench else None
     vscr_dir = out.parent if in_cua_bench else (ROOT / ".state")
     vscr_dir.mkdir(parents=True, exist_ok=True)
-    shared_vscr_db = vscr_dir / "bench_vscr_shared.db"
-    if any(c.startswith("VSCR") for c in cfgs) and not args.keep_vscr_db:
-        for f in shared_vscr_db.parent.glob(shared_vscr_db.name + "*"):
-            f.unlink()
+    vscr_dbs = {c: vscr_shared_db_path(c, base_dir=vscr_dir) for c in cfgs if c.startswith("VSCR")}
+    if not args.keep_vscr_db:
+        for sdb in vscr_dbs.values():
+            for f in sdb.parent.glob(sdb.name + "*"):
+                f.unlink()
     for i in range(args.runs):
         for cfg in cfgs:
-            sdb = shared_vscr_db if cfg.startswith("VSCR") else None
+            sdb = vscr_dbs.get(cfg)
             rec = run_once(
                 cfg,
                 i,
@@ -370,7 +385,7 @@ def main() -> int:
                     "cfg", "run", "status", "steps", "reflex_steps", "playbook_hit",
                     "seconds", "ds_calls", "ds_plan_calls", "ds_off_plan_calls",
                     "ds_thinking_plan_calls", "ds_helper_calls",
-                    "ds_cache_ratio", "ds_plan_cache_ratio", "ds_billable_tok",
+                    "ds_cache_ratio", "ds_plan_cache_ratio", "ds_billable_tok", "ds_ruler",
                     "unfocused_typing", "focus_gate_blocks", "tombstone_hits",
                     "local_snap_hits", "compound_batches", "completion_salvaged",
                     "jev_calls", "error",
