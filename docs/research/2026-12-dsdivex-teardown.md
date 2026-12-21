@@ -45,7 +45,7 @@
 | 编号 | 借鉴思路 | 本仓现状与痛点 | 净室适配方案（严守红线） | 验收口径 |
 | :--- | :--- | :--- | :--- | :--- |
 | **A1** | **全屏规划图常驻轻量 `0–1000` 边缘刻度尺** | `pixels.py` 仅在 `zoom` 局部图画标尺，常规全屏规划图无刻度；裸图粗框回归存在系统偏移，尤其在 `effort="off"` 时引发辅助定位调用翻倍 | 在 `pixels.py` 新增非破坏性 `draw_edge_ruler()`，仅在 `DeepSeekPlanner` 产出送大模型的尾图副本上绘制极细半透明 `0..1000` 顶/左刻度（绝不改动原 `pil_img`，不污染 `dHash`/`VisualPlaybook`/OCR，且不对 `zoom`/`extra_frame` 二次叠加）。**默认关闭**（`planner_ruler=False` / `SKY_PLANNER_RULER=1`） | 通过 `scripts/bench_long.py` `DS_RULER` / `DS_OFF_RULER` / `VSCR_RULER` `n≥5` A/B 门禁后才决定是否默认开启 |
-| **A2** | **三态等待回执（`confirmed` / `animating` / `no_change`）+ 无变化早退 + 脱敏窗口差分** | `desktop.py:wait_for_change` 只返布尔 `changed`，无变化时白等满 `5.5s`，加载半截超时也丢失 `animating` 信号；`orchestrator.py` 仅跟踪单一标题未跟踪新增窗口 | 保持 `wait_for_change` 返回三元组 100% 兼容，新增 `last_wait_status()` 与可选 `nochange_timeout`（对 `hover`/`scroll`/失速后点击适度早退，慢网页点击仍保安全窗口）；`compact_step_line` 仅在 `animating` 时追加 `wait=animating`；利用 `desk.list_windows()` 计算新增可见窗口的**白名单清洗 `WM_CLASS`**（绝不回注网页标题原文，严守 Biba 防线） | 单测覆盖三态、`nochange_timeout` 早退、旧 Mock Desktop 兼容及 Biba 清洗 |
+| **A2** | **三态等待回执（`confirmed` / `animating` / `no_change`）+ 非导航早退 + 脱敏窗口差分** | `desktop.py:wait_for_change` 只返布尔 `changed`，加载半截超时丢失 `animating` 信号；`orchestrator.py` 仅跟踪单一标题未跟踪新增窗口 | 保持 `wait_for_change` 返回三元组 100% 兼容，新增 `last_wait_status()` 与可选 `nochange_timeout`（**经 #24 30 轮真机复盘，仅对纯本地渲染的 `hover (0.9s)` / `scroll (1.2s)` 启用早退，`click/double_click/right_click` 保持完整 `change_timeout=5.5s` 杜绝慢网页跳转假阴性**）；`compact_step_line` 仅在 `animating` 时追加 `wait=animating`；利用 `desk.list_windows()` 计算新增可见窗口的**白名单清洗 `WM_CLASS`**（绝不回注网页标题原文，严守 Biba 防线） | 单测覆盖三态、`hover/scroll` 早退、`click` 全量等待、旧 Mock 兼容及 Biba 清洗 |
 | **A3** | **“真操作前帧” `acted` 语义 + 不遮盖热点的失速准星** | `diff_crop_on_stall` 取 `last_frame_jpeg`，若前一步是 `zoom`/`reset`/`wait` 会对错参考帧；`draw_click_reticle` 内隙 `gap=3` 在细字小图标上易略遮落点 | `orchestrator.py` 单独维护 `last_acted_frame_jpeg` 与 `last_acted_roi`（仅在物理操作后更新）；`draw_click_reticle` 将中心透明空隙扩至 `gap=6` 并在右下圆外增加指向圆心的外指小箭头，热点像素 100% 透亮可见 | 单测验证跳过 `zoom`/`reset` 的参考帧回溯与准星中心像素未污染 |
 | **A4** | **静态 `SYSTEM` 微规则（开关翻转信号 + 禁同框原样重试 + `animating` 克制）+ 真实 X11 粘贴剪贴板恢复** | `SYSTEM` 未明确开关/复选框翻转视觉信号，易在设置页来回点反；`desktop.py:type_text` 走 X11 `xclip` 分段粘贴中文后会覆盖刚复制的业务链接 | 在 `planner_deepseek.py:SYSTEM` 增补 3 句极短规则（~65 tokens，100% 吃前缀缓存）；在 `desktop.py:type_text` 真实 X11 分段粘贴路径中 `try...finally` 保存并延时 `60ms` 恢复旧剪贴板（保留 `self.xd is None` 内存单测路径不变） | 单测验证静态前缀稳定性、真实 X11 剪贴板恢复与无 X11 旧测试零回归 |
 
@@ -66,15 +66,26 @@
 
 ---
 
-## 4. Linux 真机 `n≥5` 门禁验证命令（待实测方运行）
+## 4. Linux 真机 `n=5`（共 30 轮）A/B 实测归档与最终收口结论（#24）
 
-```bash
-# 1. 全量自动化单测
-PYTHONPATH=src pytest tests -q
+> **测试基线**：`research/dsdivex-study@e728723`（基于 `0e8efdc`）；Linux 真机全量单测 **`127 passed`（`79.84s`）**；6 组 × 5 轮共 30 轮真实 Chromium + DeepSeek API。
 
-# 2. A/B 对比：验证全屏 0..1000 边缘刻度尺对低思考与无思考定位返工率的真实增益（n=5）
-PYTHONPATH=src python3 scripts/bench_long.py --runs 5 --configs DS,DS_RULER,DS_OFF,DS_OFF_RULER
-PYTHONPATH=src python3 scripts/bench_long.py --runs 5 --configs VSCR,VSCR_RULER
-```
+| 配置 | 成功率 | 平均步数 | 平均耗时 | 平均 `ds_calls` | `plan/helper` | `plan_cache_ratio` | 平均 `billable_tok` | 平均 `reflex` | `playbook_hit` |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `DS` | `5/5` | `23.4` | `114.26s` | `28.0` | `19.2 / 8.8` | `0.723` | `26,063.8` | `0` | — |
+| `DS_RULER` | `5/5` | `24.8` | `124.32s` | `30.2` | `20.6 / 9.6` | `0.724` | `28,670.2` (`+10.0%`) | `0` | — |
+| `DS_OFF` | `5/5` | `30.8` | `140.00s` | `42.2` | `25.0 / 17.2` | `0.725` | `33,325.4` | `0` | — |
+| **`DS_OFF_RULER`** | **`5/5`** | **`25.2`** | **`117.96s`** | **`31.8`** | **`20.0 / 11.8`** | **`0.724`** | **`25,461.4` (`-23.6%`)** | `0` | — |
+| `VSCR` | `4/5` | `27.6` | `98.72s` | `18.4` | `12.0 / 6.4` | `0.693` | `17,719.0` | `15.4` | `2/5` |
+| `VSCR_RULER` | `5/5` | `36.2` | `142.74s` | `23.6` | `17.2 / 6.4` | `0.721` | `24,330.4` (`+37.3%`) | `19.8` | `2/5` |
 
-**晋级默认开启条件**：`DS_RULER` / `VSCR_RULER` 在 `n≥5` 下成功率不低于基线（`≥80%`）、平均计费 Token `≤30K` 且 `ds_helper_calls` 或总计费 Token 较无标尺基线显著下降。
+### 核心实测结论与合入裁定（主人 2026-12-20 拍板按推荐方案 A 收口）
+1. **`planner_ruler` 保持默认关闭（`False`），保留为 `effort="off"` 的高收益 Opt-In 能力**：
+   - 在默认 `low` / `VSCR` 路线上加标尺没有计费收益（`DS_RULER +10.0%`、`VSCR_RULER +37.3%`）。
+   - 在无思考路线上收益巨大：`DS_OFF_RULER` 较裸图 `DS_OFF` 将辅助定位 `helper` 压降 **`-31.4%`**（`17.2 → 11.8`）、计费 Token 压降 **`-23.6%`**（`33,325.4 → 25,461.4`，甚至低于 `DS low` 的 `26,063.8`）、耗时缩短 `22s` 且 `5/5 (100%)` 通关。
+2. **撤除 `click / double_click / right_click` 早退，彻底消除慢网页导航假阴性**：
+   - 30 轮实测暴露原 `2.8s` 点击早退在 `Proceed To Checkout` 慢跳转上触发 21 次假 `changed=False`（其中 20 次实际已成功跳转）。收口版已撤销所有点击类动作的 `nochange_timeout` 早退（吃满完整 `change_timeout=5.5s`），仅对纯本地渲染的 `hover (0.9s)` 与 `scroll (1.2s)` 保留温和早退。
+3. **其余通用加固全部过关并合入 `master`**：
+   - `wait_status=animating` 30 轮 840 步 **0 次误中断**；Biba 白名单窗口差分（`new_win`）、热点无遮挡失速准星、`last_acted_frame_jpeg` 回溯、`SYSTEM` 微规则与真实 Xvfb+Chromium **中文剪贴板粘贴恢复**（哨兵 `ORIGINAL-CLIP-123` 原样还原）全部真机验收通过。
+   - 同步修复 `scripts/bench_long.py` 中不同 `VSCR*` 配置共用 `bench_vscr_shared.db` 的串库问题（改为按配置名独立 `bench_<cfg>_shared.db`）。
+

@@ -194,6 +194,12 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
     return rec
 
 
+def vscr_shared_db_path(cfg: str) -> Path:
+    """Isolate shared VSCR playbook SQLite DB per config name so A/B presets never cross-pollinate."""
+    safe = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(cfg).strip().lower())
+    return ROOT / ".state" / f"bench_{safe}_shared.db"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=5)
@@ -201,18 +207,19 @@ def main() -> int:
     ap.add_argument("--proxy", default=None)
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--out", default=str(ROOT / "docs" / "bench-results.jsonl"))
-    ap.add_argument("--keep-vscr-db", action="store_true", help="Keep existing bench_vscr_shared.db instead of cold-starting run 0")
+    ap.add_argument("--keep-vscr-db", action="store_true", help="Keep existing per-config bench_<cfg>_shared.db instead of cold-starting run 0")
     args = ap.parse_args()
     cfgs = [c.strip().upper() for c in args.configs.split(",") if c.strip()]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    shared_vscr_db = ROOT / ".state" / "bench_vscr_shared.db"
-    if any(c.startswith("VSCR") for c in cfgs) and not args.keep_vscr_db:
-        for f in shared_vscr_db.parent.glob(shared_vscr_db.name + "*"):
-            f.unlink()
+    vscr_dbs = {c: vscr_shared_db_path(c) for c in cfgs if c.startswith("VSCR")}
+    if not args.keep_vscr_db:
+        for sdb in vscr_dbs.values():
+            for f in sdb.parent.glob(sdb.name + "*"):
+                f.unlink()
     for i in range(args.runs):
         for cfg in cfgs:
-            sdb = shared_vscr_db if cfg.startswith("VSCR") else None
+            sdb = vscr_dbs.get(cfg)
             rec = run_once(cfg, i, args.proxy, args.max_steps, shared_db=sdb)
             with out.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")

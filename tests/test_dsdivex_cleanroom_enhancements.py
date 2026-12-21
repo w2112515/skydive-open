@@ -197,8 +197,11 @@ def test_biba_safe_window_diff_and_nochange_timeout_policy():
 
     assert choose_nochange_timeout("hover", 5.5) == 0.9
     assert choose_nochange_timeout("scroll", 5.5) == 1.2
-    assert choose_nochange_timeout("click", 5.5, no_change_streak=0) == 2.8
-    assert choose_nochange_timeout("click", 5.5, no_change_streak=1) == 1.8
+    # Clicks MUST keep full `change_timeout` (None) so slow server navigations never false-negative
+    assert choose_nochange_timeout("click", 5.5, no_change_streak=0) is None
+    assert choose_nochange_timeout("click", 5.5, no_change_streak=2) is None
+    assert choose_nochange_timeout("double_click", 5.5) is None
+    assert choose_nochange_timeout("right_click", 5.5) is None
     assert choose_nochange_timeout("press", 5.5) is None
 
 
@@ -285,6 +288,10 @@ def test_orchestrator_animating_cancels_batch_and_last_acted_frame_skips_non_phy
         def type_text(self, text: str, **_kw) -> None:
             self.typed.append(text)
 
+        def scroll(self, dy: float = 0.0, **_kw) -> None:
+            self._seq += 1
+            self._wait_status = "confirmed"
+
         def wait_for_change(
             self,
             *,
@@ -320,7 +327,10 @@ def test_orchestrator_animating_cancels_batch_and_last_acted_frame_skips_non_phy
                 # Non-physical `reset` step: must NOT overwrite `last_acted_frame_jpeg`
                 return [{"type": "reset"}]
             if self.turns == 3:
-                # 2nd click stalls -> sets `no_change_streak == 1`
+                # Local `scroll` step exercises safe 1.2s `nochange_timeout`
+                return [{"type": "scroll", "dy": 200}]
+            if self.turns == 4:
+                # 2nd click stalls -> sets `no_change_streak == 1` (and gets full timeout, no early-exit!)
                 return [{"type": "click", "target": "Continue", "approx_box": [420, 320, 580, 390]}]
             return [{"type": "done", "evidence": "complete"}]
 
@@ -340,9 +350,9 @@ def test_orchestrator_animating_cancels_batch_and_last_acted_frame_skips_non_phy
     assert desk.typed == []
     assert hist[0]["outcome"]["wait_status"] == "animating"
     assert hist[0]["outcome"]["new_windows"] == ["OAuthDialog"]
-    # Early-exit `nochange_timeout` was passed for click steps
-    assert desk.received_nochange_timeouts == [2.8, 2.8]
-    # On Turn 4 (after Turn 3 click stalled), `diff_crop_on_stall` fired using the true pre-action frame
+    # Clicks preserve full timeout (`None`), while local `scroll` gets safe `1.2s` early-exit
+    assert desk.received_nochange_timeouts == [None, 1.2, None]
+    # On Turn 5 (after Turn 4 click stalled), `diff_crop_on_stall` fired using the true pre-action frame
     assert planner.extra_frames_seen[-1] is True
     assert len(captured_diff_refs) == 1
 
@@ -446,3 +456,6 @@ def test_clipboard_restored_after_x11_cjk_paste_and_system_rules_present(monkeyp
         assert bm.CONFIGS[k]["_planner"]["planner_ruler"] is True
     assert bm.CONFIGS["DS"].get("_planner", {}).get("planner_ruler") is not True
     assert bm.CONFIGS["VSCR"].get("_planner", {}).get("planner_ruler") is not True
+    # Each VSCR* preset MUST resolve to an isolated SQLite DB so A/B runs never cross-pollinate
+    assert bm.vscr_shared_db_path("VSCR") != bm.vscr_shared_db_path("VSCR_RULER")
+    assert bm.vscr_shared_db_path("VSCR_RULER").name == "bench_vscr_ruler_shared.db"

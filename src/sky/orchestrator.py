@@ -288,18 +288,18 @@ def choose_nochange_timeout(
     *,
     no_change_streak: int = 0,
 ) -> float | None:
-    """Return safe early-exit wait cap when zero visual change has started yet.
+    """Return safe early-exit wait cap strictly for local non-navigating gestures (`hover`, `scroll`).
 
-    Preserves full `change_timeout` for slow navigations once any pixel frame begins changing, while
-    eliminating 5.5s dead waits on missed clicks, hovers, and local scrolls.
+    Clicks (`click`/`double_click`/`right_click`) MUST receive the full `change_timeout` (e.g. 5.5s)
+    because server-side checkout/login navigations routinely exceed 2.8s before the first painted frame
+    (verified by 30-run Linux A/B #24 where 20/21 early-exit checkout clicks had actually navigated).
     """
+    del no_change_streak
     ct = max(0.05, float(change_timeout))
     if kind == "hover":
         return min(ct, 0.9)
     if kind == "scroll":
         return min(ct, 1.2)
-    if kind in ("click", "double_click", "right_click"):
-        return min(ct, 1.8 if int(no_change_streak) >= 1 else 2.8)
     return None
 
 
