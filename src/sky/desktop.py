@@ -736,6 +736,7 @@ class Desktop:
         self._expected_jump_until = 0.0
         self._frame_seq = 0
         self._change_seq = 0
+        self._last_wait_status: str = "no_change"
         self._frame_lock = threading.Lock()
         self._change_cond = threading.Condition(self._frame_lock)
         self._cap_stats: dict[str, Any] = {
@@ -932,6 +933,10 @@ class Desktop:
     def capture_change_seq(self) -> int:
         return self._change_seq
 
+    def last_wait_status(self) -> str:
+        """Return tri-state outcome of the most recent `wait_for_change`: `confirmed | animating | no_change`."""
+        return self._last_wait_status
+
     def wait_for_change(
         self,
         *,
@@ -940,42 +945,60 @@ class Desktop:
         min_ratio: float = 0.001,
         settle: float = 0.24,
         fast_focus: bool = False,
+        nochange_timeout: float | None = None,
         fmt: str = "jpeg",
     ) -> tuple[bytes, bool, float]:
-        """Adaptive spindle settle waiter.
+        """Adaptive spindle settle waiter with tri-state status (`confirmed | animating | no_change`).
 
         - `fast_focus=True` (text-input click): caps wait at 0.32s and treats focus acquisition as changed
           so 1px cursor blinks never stall 8 seconds or wipe batched actions!
+        - `nochange_timeout`: optional early-exit cap when zero visual change has started yet, while still
+          granting full `timeout` to settle once a transition begins.
         - Dynamic ad/video carousels are masked out by `self._flicker_mask`, preventing infinite non-quiet stalls.
         """
-        eff_timeout = min(timeout, 0.32) if fast_focus else timeout
+        eff_timeout = min(timeout, 0.32) if fast_focus else max(0.05, float(timeout))
+        eff_nochange = (
+            eff_timeout
+            if nochange_timeout is None
+            else max(0.05, min(eff_timeout, float(nochange_timeout)))
+        )
         if self._cap_thread is None:
             from .pixels import wait_for_change as poll
             before = self.get_frame(fmt=fmt)
-            fr, chg, w_s = poll(self, before, timeout=eff_timeout, min_ratio=min_ratio, fmt=fmt)
-            return fr, (True if fast_focus else chg), w_s
+            fr, chg, w_s = poll(self, before, timeout=eff_nochange, min_ratio=min_ratio, fmt=fmt)
+            eff_chg = True if fast_focus else chg
+            self._last_wait_status = "confirmed" if eff_chg else "no_change"
+            return fr, eff_chg, w_s
 
         t0 = time.time()
         base = self._change_seq if since is None else since
+        wait_status = "no_change"
         with self._change_cond:
             while self._change_seq <= base:
-                remaining = eff_timeout - (time.time() - t0)
+                remaining = eff_nochange - (time.time() - t0)
                 if remaining <= 0:
                     chg = True if fast_focus else False
+                    wait_status = "confirmed" if fast_focus else "no_change"
                     break
                 self._change_cond.wait(min(remaining, 0.25))
             else:
                 chg = True
+                wait_status = "confirmed"
                 last = self._change_seq
                 quiet_started = time.time()
                 while True:
                     now = time.time()
-                    if now - t0 >= eff_timeout or now - quiet_started >= settle:
+                    if now - quiet_started >= settle:
+                        wait_status = "confirmed"
+                        break
+                    if now - t0 >= eff_timeout:
+                        wait_status = "confirmed" if fast_focus else "animating"
                         break
                     self._change_cond.wait(min(0.05, eff_timeout - (now - t0), settle - (now - quiet_started)))
                     if self._change_seq != last:
                         last = self._change_seq
                         quiet_started = time.time()
+        self._last_wait_status = wait_status
         return self.get_frame(fmt=fmt), chg, time.time() - t0
 
     def human_moved(self, *, tolerance: float = 8.0) -> bool:
@@ -1912,17 +1935,35 @@ class Desktop:
         if (not is_pure_ascii) or len(remaining) > ascii_limit or looks_like_url:
             has_clip_tool = bool(shutil.which("xclip") or shutil.which("xsel"))
             if has_clip_tool:
+                prev_clip = ""
+                try:
+                    prev_clip = self.read_clipboard()
+                except Exception:  # noqa: BLE001
+                    prev_clip = ""
                 chunks = _split_paste_chunks(remaining, max_chunk=28 if not is_pure_ascii else 84)
                 failed_idx: int | None = None
-                for idx, chunk in enumerate(chunks):
-                    if self.write_clipboard(chunk):
-                        self.press("ctrl+v")
-                        if idx + 1 < len(chunks):
-                            base_pause = 0.16 + min(0.65, len(chunk) * 0.018)
-                            self._sleep(base_pause * self.rng.uniform(0.75, 1.32))
-                    else:
-                        failed_idx = idx
-                        break
+                pasted_any = False
+                last_written_chunk = ""
+                try:
+                    for idx, chunk in enumerate(chunks):
+                        if self.write_clipboard(chunk):
+                            pasted_any = True
+                            last_written_chunk = chunk
+                            self.press("ctrl+v")
+                            if idx + 1 < len(chunks):
+                                base_pause = 0.16 + min(0.65, len(chunk) * 0.018)
+                                self._sleep(base_pause * self.rng.uniform(0.75, 1.32))
+                        else:
+                            failed_idx = idx
+                            break
+                finally:
+                    # Preserve any previously copied business link/text after clipboard-assisted paste completes
+                    if pasted_any and prev_clip and prev_clip != last_written_chunk:
+                        self._sleep(0.06)
+                        try:
+                            self.write_clipboard(prev_clip)
+                        except Exception:  # noqa: BLE001
+                            pass
                 if failed_idx is None:
                     return
                 # Only physically type the unpasted remainder — never duplicate already-pasted leading chunks!

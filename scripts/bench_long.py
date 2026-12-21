@@ -81,12 +81,18 @@ def ensure_bench_account(proxy: str | None = None) -> bool:
 CONFIGS = {
     # Pure-blood DeepSeek single-core (`low` effort baseline, 5/5 verified)
     "DS": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False),
+    # A/B candidate: `DS` + translucent 0..1000 top/left edge coordinate ruler on planner frames
+    "DS_RULER": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(planner_ruler=True)),
     # Pure-blood DeepSeek 0-thinking fast mode (`effort="off"` across all routine steps)
     "DS_OFF": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="off")),
+    # A/B candidate: `DS_OFF` + 0..1000 edge coordinate ruler (tests whether ruler eliminates off-thinking grounding retries)
+    "DS_OFF_RULER": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="off", planner_ruler=True)),
     # Adaptive cost-performance mode: `effort="off"` on smooth steps, auto-escalating to `low` only on obstacle/stall recovery!
     "DS_ADAPT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, _planner=dict(reasoning_effort="adaptive")),
     # VSCR local conditional reflex + `low` effort
     "VSCR": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True),
+    # A/B candidate: `VSCR` + 0..1000 edge coordinate ruler
+    "VSCR_RULER": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True, _planner=dict(planner_ruler=True)),
     # VSCR local conditional reflex + Adaptive `off/low` effort (highest cost-performance SaaS combo!)
     "VSCR_ADAPT": dict(use_sheet=False, auto_sheet=False, on_demand_sheet=True, multi_frame=1, _use_jev=False, enable_playbooks=True, _planner=dict(reasoning_effort="adaptive")),
     # Optional JEV comparison baselines
@@ -170,6 +176,7 @@ def run_once(cfg: str, run_idx: int, proxy: str | None, max_steps: int, shared_d
             ds_billable_tok=billable_tok,
             ds_cache_ratio=round(p.usage["cache_read_input_tokens"] / in_tok, 3) if p.usage["calls"] else 1.0,
             ds_plan_cache_ratio=round(plan_cache_tok / max(1, plan_in_tok), 3) if plan_in_tok else 1.0,
+            ds_ruler=bool(getattr(p, "planner_ruler", False)),
             jev_calls=j.usage["calls"] if j else 0,
         )
         sheet = st.get_sheet(tid)
