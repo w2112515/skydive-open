@@ -1,18 +1,47 @@
 {
   "site": "xiaohongshu.com",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "rules": [
-    "上传文件前确认已切换至正确的「上传图文」或「上传视频」标签页。",
+    "上传文件前确认已切换至正确的「上传图文」(target=image) 或「上传视频」(target=video) 标签页，且笔记标题硬限 20 字以内。",
     "#话题总数不超过 10 个；输入 #关键词 后等待下拉容器弹出并点选首项变为蓝色胶囊（5 秒无下拉则退格删除裸词）。",
-    "开启「定时发布」后主提交按钮文案会由「发布」变为「定时发布」，且定时提前量须 >=2 小时。",
-    "主帖正文禁止直接挂外部链接防降权，引导信息放在延时首评或私信承接。"
+    "封面弹窗默认停留在「截取封面」，如需自定义封面需切到「上传封面」并等待约 4 秒裁剪渲染后再点「确定」。",
+    "开启「定时发布」后主提交按钮文案会由「发布」变为「定时发布」，且定时提前量须 >=2 小时；搬运或转载按需点选「添加内容类型声明」->「来源转载」。",
+    "主帖正文与首评严禁直接挂外部链接、微信号或导流二维码；以 URL 进入 /publish/success 作为发布成功视觉锚点。"
   ],
   "guardrails": {
+    "max_title_len": 20,
+    "max_body_len": 1000,
+    "max_images": 18,
+    "require_media": true,
     "max_hashtags": 10,
     "hashtag_dropdown_wait_s": 5,
     "require_blue_capsule_tag": true,
     "min_schedule_lead_hours": 2,
     "scheduled_submit_label": "定时发布",
-    "no_external_link_in_main_post": true
+    "no_external_link_in_main_post": true,
+    "cover_tab_switch": ["截取封面", "上传封面"],
+    "cover_crop_wait_s": 4,
+    "reprint_declaration_flow": ["添加内容类型声明", "来源转载"],
+    "success_url_hint": "/publish/success",
+    "reply_anchor_default": "root",
+    "home_url": "https://creator.xiaohongshu.com/publish/publish",
+    "creator_url": "https://creator.xiaohongshu.com/new/note-manager"
+  },
+  "capabilities": {
+    "display_name": "小红书",
+    "region": "CN",
+    "unit": "chars",
+    "max_title_len": 20,
+    "max_body_len": 1000,
+    "max_images": 18,
+    "max_hashtags": 10,
+    "require_media": true,
+    "supports_thread": false,
+    "supports_delayed_self_reply": true,
+    "supports_direct_api": false,
+    "recommended_publisher_mode": "browser",
+    "no_external_link_in_main_post": true,
+    "min_schedule_lead_hours": 2,
+    "home_url": "https://creator.xiaohongshu.com/publish/publish"
   }
 }

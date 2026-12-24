@@ -35,7 +35,7 @@ from .credentials import CredentialVault
 from .decision import create_decision_provider
 from .egress import preflight_egress_gate
 from .mailbox import MailboxVault, poll_verification
-from .media_router import EphemeralBrowserPipe, normalize_site_domain
+from .media_router import EphemeralBrowserPipe, classify_creator_manage_ocr, normalize_site_domain
 from .notify import notify, notify_rescue_card
 from .orchestrator import history_from_steps, run_task
 from .pixels import prepare_planner_jpeg
@@ -43,6 +43,14 @@ from .planner_deepseek import DeepSeekPlanner, compact_step_line
 from .playbook import ReflexSurfer, feed_unchanged_fast_check
 from .policy import Policy
 from .profiles import ProfileStore, quarantine_dangerous_downloads
+from .publish_engine import execute_due_publish_tick
+from .radar import (
+    RADAR_CANDIDATES_SCHEMA,
+    check_and_mark_winner,
+    ingest_radar_candidates,
+    is_login_start_url,
+    resolve_platform_home_url,
+)
 from .rescue import RescueCoordinator
 from .site_packs import SitePackRegistry
 from .skills import inspect_session_health
@@ -195,6 +203,7 @@ class SkyServiceEngine:
         egress_checker: Callable[[str | None], dict] | None = None,
         max_per_site: int | None = 2,
         site_cooldown: float = 0.0,
+        ops_event_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ):
         self.store = store
         self.profile_store = profile_store
@@ -239,6 +248,7 @@ class SkyServiceEngine:
         self.egress_checker = egress_checker
         self.max_per_site = max_per_site
         self.site_cooldown = site_cooldown
+        self.ops_event_callback = ops_event_callback
 
         self._stop = threading.Event()
         self._disp_thread: threading.Thread | None = None
@@ -300,6 +310,332 @@ class SkyServiceEngine:
                 return prepare_planner_jpeg(pil, max_width=1024, quality=80)
         return b""
 
+    def _emit_ops_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        cb = getattr(self, "ops_event_callback", None)
+        if cb is None:
+            return
+        try:
+            cb(str(event_type), dict(payload))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _heal_mission_start_url(
+        self,
+        tenant_id: str,
+        site_val: str,
+        raw_url: str,
+        *,
+        mission: dict[str, Any] | None = None,
+        watchlist: dict[str, Any] | None = None,
+        roster_stage: str = "",
+    ) -> str:
+        """Substitute `/i/flow/login` or `/login` on active accounts with watchlist URL or platform `home_url`."""
+        cand = str(raw_url or "").strip()
+        should_heal = bool(mission is not None or roster_stage == "active")
+        if not should_heal or (cand and not is_login_start_url(cand)):
+            return cand
+        if watchlist and watchlist.get("target_url"):
+            wl_u = str(watchlist["target_url"]).strip()
+            if wl_u and not is_login_start_url(wl_u):
+                return wl_u
+        if mission and mission.get("goal"):
+            for m_u in re.findall(r"https?://[^\s<>\"')]+", str(mission["goal"])):
+                if not is_login_start_url(m_u):
+                    return m_u
+        return resolve_platform_home_url(site_val, site_pack_registry=self.site_pack_registry) or cand
+
+    def _enrich_spawned_mission_task(self, task_id: int) -> None:
+        """Inject `RADAR_CANDIDATES_SCHEMA` and healed `params_json` onto newly spawned mission tasks."""
+        t = self.store.get(int(task_id))
+        if not t or not t.get("mission_id"):
+            return
+        tid = str(t.get("tenant_id") or "default")
+        mid = int(t["mission_id"])
+        mission = self.store.get_mission(mid, tenant_id=tid)
+        if not mission:
+            return
+        mode = str(mission.get("mission_mode") or "radar_scout").strip() or "radar_scout"
+        wl = None
+        wl_id = mission.get("watchlist_id")
+        if wl_id is not None and hasattr(self.store, "get_watchlist"):
+            wl = self.store.get_watchlist(int(wl_id), tenant_id=tid)
+        site_val = str(t.get("site") or mission.get("site") or "")
+        roster = self.store.get_roster_account(tid, str(t["profile"])) if hasattr(self.store, "get_roster_account") else None
+        existing_p: dict[str, Any] = {}
+        if t.get("params_json"):
+            try:
+                parsed = json.loads(t["params_json"])
+                if isinstance(parsed, dict):
+                    existing_p = parsed
+            except ValueError:
+                existing_p = {}
+        raw_start = str(existing_p.get("start_url") or (wl or {}).get("target_url") or "")
+        eff_start = self._heal_mission_start_url(
+            tid,
+            site_val,
+            raw_start,
+            mission=mission,
+            watchlist=wl,
+            roster_stage=str((roster or {}).get("stage") or ""),
+        )
+        new_p = {
+            **existing_p,
+            "mission_mode": mode,
+            "watchlist_id": int(wl_id) if wl_id is not None else existing_p.get("watchlist_id"),
+            "start_url": eff_start,
+        }
+        schema_str = t.get("result_schema")
+        is_surf = mode == "warmup" or bool(_SURF_GOAL_RE.search(str(mission.get("goal") or "")))
+        if not schema_str and mode in ("radar_scout", "notifications") and not is_surf:
+            schema_str = json.dumps(RADAR_CANDIDATES_SCHEMA, ensure_ascii=False)
+        with self.store._lock:
+            self.store.conn.execute(
+                "UPDATE tasks SET params_json=?, result_schema=? WHERE id=?",
+                (json.dumps(new_p, ensure_ascii=False), schema_str, int(task_id)),
+            )
+            self.store.conn.commit()
+
+    def run_mission_now(self, mission_id: int, tenant_id: str = "default") -> dict[str, Any]:
+        """Enqueue 1 immediate pulse task without mutating the mission's recurring schedule cursor."""
+        tid = (tenant_id or "default").strip()
+        mission = self.store.get_mission(int(mission_id), tenant_id=tid)
+        if not mission:
+            return {"ok": False, "error": "mission_not_found"}
+        prof_name = str(mission["profile"])
+        site_val = str(mission.get("site") or "")
+        mode = str(mission.get("mission_mode") or "radar_scout").strip() or "radar_scout"
+        wl = None
+        wl_id = mission.get("watchlist_id")
+        if wl_id is not None and hasattr(self.store, "get_watchlist"):
+            wl = self.store.get_watchlist(int(wl_id), tenant_id=tid)
+        roster = self.store.get_roster_account(tid, prof_name) if hasattr(self.store, "get_roster_account") else None
+        raw_start = str((wl or {}).get("target_url") or "")
+        if not raw_start:
+            try:
+                prof_obj = self.profile_store.load(prof_name, tenant_id=tid)
+                raw_start = str(prof_obj.start_url or "")
+            except Exception:  # noqa: BLE001
+                raw_start = ""
+        eff_start = self._heal_mission_start_url(
+            tid,
+            site_val,
+            raw_start,
+            mission=mission,
+            watchlist=wl,
+            roster_stage=str((roster or {}).get("stage") or ""),
+        )
+        task_params = {
+            "start_url": eff_start,
+            "watchlist_id": int(wl_id) if wl_id is not None else None,
+            "mission_mode": mode,
+            "run_now": True,
+        }
+        is_surf = mode == "warmup" or bool(_SURF_GOAL_RE.search(str(mission.get("goal") or "")))
+        schema = RADAR_CANDIDATES_SCHEMA if (mode in ("radar_scout", "notifications") and not is_surf) else None
+        task_id = self.store.enqueue(
+            str(mission["goal"]),
+            prof_name,
+            planner="auto",
+            site=site_val,
+            tenant_id=tid,
+            mission_id=int(mission_id),
+            result_schema=schema,
+            intent_key=f"pulse_now:{mission_id}",
+            task_params=task_params,
+            not_before_ts=0.0,
+        )
+        return {
+            "ok": True,
+            "task_id": int(task_id),
+            "mission_id": int(mission_id),
+            "stage": "queued",
+            "start_url": eff_start,
+            "mission_mode": mode,
+        }
+
+    def _enqueue_overdue_verification_tasks(self, now_ts: float) -> list[int]:
+        """Enqueue lightweight `max_steps=8` tasks for `verification_jobs` overdue by >20m."""
+        if not hasattr(self.store, "list_due_verification_jobs"):
+            return []
+        cutoff = float(now_ts) - 1200.0
+        overdue = self.store.list_due_verification_jobs(cutoff, limit=10)
+        spawned: list[int] = []
+        for job in overdue:
+            tid = str(job.get("tenant_id") or "default")
+            prof = str(job.get("profile") or "").strip()
+            site = str(job.get("site") or "").strip()
+            jid = int(job["id"])
+            t_url = str(job.get("target_url") or "").strip()
+            if not prof:
+                continue
+            with self.store._read_ctx() as rc:
+                existing = rc.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE tenant_id=? AND profile=? "
+                    "AND (intent_key=? OR status IN ('queued','running','waiting_rescue'))",
+                    (tid, prof, f"verify_metrics:{jid}"),
+                ).fetchone()[0]
+            if existing > 0:
+                continue
+            goal_txt = (
+                f"Open {t_url or resolve_platform_home_url(site, site_pack_registry=self.site_pack_registry)} "
+                "and verify post liveness and metrics (views, likes, bookmarks, replies, reposts). "
+                "Once visible, return done immediately."
+            )
+            task_id = self.store.enqueue(
+                goal_txt,
+                prof,
+                planner="auto",
+                site=site,
+                tenant_id=tid,
+                intent_key=f"verify_metrics:{jid}",
+                task_params={
+                    "start_url": t_url or resolve_platform_home_url(site, site_pack_registry=self.site_pack_registry),
+                    "verify_job_id": jid,
+                    "interaction_id": int(job["interaction_id"]),
+                    "max_steps": 8,
+                    "mission_mode": "verify_metrics",
+                },
+                not_before_ts=0.0,
+            )
+            spawned.append(int(task_id))
+        return spawned
+
+    def _harvest_verification_job_on_desk(
+        self,
+        job: dict[str, Any],
+        desk: Any,
+        *,
+        navigate: bool = True,
+    ) -> dict[str, Any]:
+        """Inspect a verification job on a warm `desk`, update telemetry, and check winner status."""
+        tid = str(job.get("tenant_id") or "default")
+        jid = int(job["id"])
+        iid = int(job["interaction_id"])
+        site = str(job.get("site") or "")
+        t_url = str(job.get("target_url") or "").strip()
+        stage = str(job.get("stage") or "T+2h_early_screen")
+        try:
+            if navigate and t_url and desk is not None:
+                try:
+                    desk.press("ctrl+l")
+                    desk.type_text(t_url)
+                    desk.press("Return")
+                    time.sleep(0.35)
+                except Exception:  # noqa: BLE001
+                    pass
+            pil_cur = desk.get_pil_image() if (desk is not None and hasattr(desk, "get_pil_image")) else None
+            ocr_txt = ocr_text_for_verification(pil_cur) if pil_cur is not None else ""
+            cls = classify_creator_manage_ocr(ocr_txt)
+            raw_m = cls.get("metrics") or {}
+            clean_m = {k: v for k, v in raw_m.items() if v is not None}
+            st_map = {
+                "live_confirmed": "published",
+                "shadow_or_rejected": "shadow_or_rejected",
+                "draft_or_failed": "draft_or_failed",
+                "under_review": "under_review",
+            }
+            live_st = st_map.get(str(cls.get("status") or ""), "submitted")
+            if hasattr(self.store, "update_interaction_verification"):
+                self.store.update_interaction_verification(
+                    iid,
+                    live_status=live_st,
+                    metrics=clean_m or None,
+                    target_url=t_url or None,
+                    tenant_id=tid,
+                    verify_stage=stage,
+                )
+            win_info = check_and_mark_winner(self.store, tid, site, iid)
+            res_payload = {
+                "live_status": live_st,
+                "ocr_status": cls.get("status"),
+                "metrics": clean_m,
+                "winner": bool(win_info.get("is_winner")),
+            }
+            self.store.finish_verification_job(jid, tenant_id=tid, status="done", result=res_payload)
+            self._emit_ops_event(
+                "telemetry_updated",
+                {"post": {"interaction_id": iid, "site": site, "live_status": live_st, "metrics": clean_m, "winner": bool(win_info.get("is_winner"))}},
+            )
+            return res_payload
+        except Exception as exc:  # noqa: BLE001
+            self.store.finish_verification_job(
+                jid, tenant_id=tid, status="failed", last_error=f"{type(exc).__name__}: {exc}"
+            )
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    def _piggyback_due_verifications(self, tenant_id: str, profile_name: str, site_val: str, desk: Any) -> int:
+        if desk is None or not hasattr(self.store, "list_due_verification_jobs"):
+            return 0
+        roster = self.store.get_roster_account(tenant_id, profile_name) if hasattr(self.store, "get_roster_account") else None
+        if roster and str(roster.get("stage") or "") in ("suspended", "logged_out", "needs_checkin"):
+            return 0
+        now_ts = time.time()
+        due_jobs = self.store.list_due_verification_jobs(
+            now_ts,
+            tenant_id=tenant_id,
+            profile=profile_name,
+            site=site_val or "",
+            limit=2,
+        )
+        updated = 0
+        for job in due_jobs:
+            claimed = self.store.claim_verification_job(int(job["id"]), tenant_id=tenant_id)
+            if not claimed:
+                continue
+            res = self._harvest_verification_job_on_desk(claimed, desk, navigate=True)
+            if "error" not in res:
+                updated += 1
+        return updated
+
+    def _record_mission_outcome_meta(
+        self,
+        mission: dict[str, Any],
+        tenant_id: str,
+        *,
+        status: str,
+        failure_reason: str = "",
+        pulse_run: dict[str, Any] | None = None,
+    ) -> None:
+        mid = int(mission["id"])
+        now_ts = time.time()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+        prev_fails = int(mission.get("consecutive_failures") or 0)
+        is_ok = status in ("done", "idle_skip")
+        new_fails = 0 if is_ok else (prev_fails + 1)
+        update_kw: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "last_status": str(status),
+            "last_error": "" if is_ok else str(failure_reason or "")[:400],
+            "last_run_at": now_iso,
+            "consecutive_failures": new_fails,
+        }
+        if not is_ok:
+            if new_fails >= 5:
+                update_kw["status"] = "paused"
+                alert_msg = (
+                    f"[{tenant_id}] 巡航 #{mid} ({mission.get('profile')}) 连续失败 {new_fails} 次已自动暂停："
+                    f"{failure_reason[:160]}"
+                )
+                try:
+                    self.store.add_event(
+                        "mission_auto_paused",
+                        json.dumps({"mission_id": mid, "consecutive_failures": new_fails, "last_error": failure_reason[:240]}, ensure_ascii=False),
+                        tenant_id=tenant_id,
+                    )
+                    notify(alert_msg, webhook=self.memory_store.get_webhook_url(tenant_id))
+                except Exception:  # noqa: BLE001
+                    pass
+            elif new_fails >= 3:
+                base_iv = max(600, int(mission.get("interval_min_s") or 1500))
+                update_kw["next_wake_at"] = now_ts + float(base_iv * 3)
+        if hasattr(self.store, "update_mission_status_meta"):
+            try:
+                self.store.update_mission_status_meta(mid, **update_kw)
+            except Exception:  # noqa: BLE001
+                pass
+        if pulse_run is not None:
+            self._emit_ops_event("pulse_run_updated", {"run": pulse_run})
+
     def _checkin_deactivate_account(self, tenant_id: str, item: Any, success: bool) -> None:
         key = f"{tenant_id}:{item.profile_name}"
         with self._checkin_lock:
@@ -311,12 +647,31 @@ class SkyServiceEngine:
                 pass
         if success:
             now_ts = time.time()
+            ck_expires: float | None = None
+            try:
+                prof = self.profile_store.load(item.profile_name, tenant_id=tenant_id)
+                if is_login_start_url(str(prof.start_url or "")):
+                    healed = resolve_platform_home_url(item.site, site_pack_registry=self.site_pack_registry)
+                    if healed:
+                        prof.start_url = healed
+                        self.profile_store.save(prof, tenant_id=tenant_id)
+                bdir = self.profile_store.browser_data_dir(item.profile_name, tenant_id=tenant_id)
+                ck_info = scan_profile_cookie_expiry(
+                    bdir,
+                    browser_engine=prof.browser_engine,
+                    site=item.site,
+                    last_login_verified_at=now_ts,
+                )
+                ck_expires = ck_info.get("effective_expires_at")
+            except Exception:  # noqa: BLE001
+                ck_expires = None
             try:
                 self.store.upsert_roster_account(
                     tenant_id=tenant_id,
                     profile=item.profile_name,
                     site=item.site,
                     stage="active",
+                    cookie_expires_at=ck_expires,
                     last_login_verified_at=now_ts,
                 )
             except Exception:  # noqa: BLE001
@@ -361,18 +716,44 @@ class SkyServiceEngine:
 
     def _dispatch_loop(self) -> None:
         last_maint = 0.0
+        last_verif_sweep = 0.0
         while not self._stop.is_set():
             now = time.time()
             if now - last_maint >= 2.0:
                 last_maint = now
                 try:
-                    self.store.trigger_due_missions(now)
+                    spawned = self.store.trigger_due_missions(now)
+                    for stid in spawned or []:
+                        try:
+                            self._enrich_spawned_mission_task(int(stid))
+                        except Exception:  # noqa: BLE001
+                            pass
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    pub_tick = execute_due_publish_tick(self, now)
+                    if pub_tick and (
+                        pub_tick.get("reconciled")
+                        or pub_tick.get("dispatched")
+                        or pub_tick.get("missed_groups")
+                        or pub_tick.get("blocked_groups")
+                    ):
+                        self._emit_ops_event("publish_updated", {"tick": pub_tick})
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
                     self.rescue.sweep_expired()
                     self.slot_manager.hibernate_idle_rescues(idle_seconds=self.rescue_hibernate_seconds)
                     ws_obj = getattr(self, "workspace", None)
                     if ws_obj is not None and hasattr(ws_obj, "reap_idle_stages"):
                         ws_obj.reap_idle_stages()
                     self.store.requeue_stale(300.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            if now - last_verif_sweep >= 60.0:
+                last_verif_sweep = now
+                try:
+                    self._enqueue_overdue_verification_tasks(now)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -466,7 +847,108 @@ class SkyServiceEngine:
                         task_params = parsed_p
                 except ValueError:
                     task_params = None
-            boot_url = str((task_params or {}).get("start_url") or "").strip() or profile.start_url
+
+            mission = None
+            mission_wl = None
+            max_steps_run = 20
+            if task_params and task_params.get("max_steps"):
+                try:
+                    max_steps_run = max(3, min(45, int(task_params["max_steps"])))
+                except (TypeError, ValueError):
+                    max_steps_run = 20
+            if task.get("mission_id"):
+                mission = self.store.get_mission(int(task["mission_id"]), tenant_id=tenant_id)
+                if mission:
+                    max_steps_run = max(3, int(mission.get("max_steps_per_pulse") or 28))
+                    wl_id_m = mission.get("watchlist_id") or (task_params or {}).get("watchlist_id")
+                    if wl_id_m is not None and hasattr(self.store, "get_watchlist"):
+                        try:
+                            mission_wl = self.store.get_watchlist(int(wl_id_m), tenant_id=tenant_id)
+                        except Exception:  # noqa: BLE001
+                            mission_wl = None
+
+            roster_cur = self.store.get_roster_account(tenant_id, prof_name) if hasattr(self.store, "get_roster_account") else None
+            raw_boot_url = str((task_params or {}).get("start_url") or "").strip() or profile.start_url
+            boot_url = self._heal_mission_start_url(
+                tenant_id,
+                str(task.get("site") or (mission or {}).get("site") or ""),
+                raw_boot_url,
+                mission=mission,
+                watchlist=mission_wl,
+                roster_stage=str((roster_cur or {}).get("stage") or ""),
+            )
+            if boot_url and boot_url != profile.start_url and is_login_start_url(str(profile.start_url or "")):
+                try:
+                    profile.start_url = boot_url
+                    self.profile_store.save(profile, tenant_id=tenant_id)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            pulse_run_id: int | None = None
+            pulse_run_finished = False
+            pulse_run_mode = str((mission or {}).get("mission_mode") or (task_params or {}).get("mission_mode") or "radar_scout")
+            pulse_site_val = str(task.get("site") or (mission or {}).get("site") or "")
+            if mission is not None and hasattr(self.store, "create_pulse_run"):
+                try:
+                    pr = self.store.create_pulse_run(
+                        tenant_id=tenant_id,
+                        mission_id=int(mission["id"]),
+                        task_id=tid,
+                        profile=prof_name,
+                        site=pulse_site_val,
+                        run_mode=pulse_run_mode,
+                    )
+                    pulse_run_id = int(pr["id"])
+                except Exception:  # noqa: BLE001
+                    pulse_run_id = None
+
+            def _complete_pulse_run(
+                st: str,
+                *,
+                steps: int = 0,
+                reflex_steps: int = 0,
+                posts_scanned: int = 0,
+                leads_captured: int = 0,
+                replies_drafted: int = 0,
+                replies_sent: int = 0,
+                metrics_updated: int = 0,
+                failure_reason: str = "",
+                summary: dict[str, Any] | None = None,
+                desktop_seconds: float = 0.0,
+                billed_tokens: int = 0,
+            ) -> None:
+                nonlocal pulse_run_finished
+                if mission is None or pulse_run_finished:
+                    return
+                pulse_run_finished = True
+                finished_pr = None
+                if pulse_run_id is not None and hasattr(self.store, "finish_pulse_run"):
+                    try:
+                        finished_pr = self.store.finish_pulse_run(
+                            pulse_run_id,
+                            tenant_id=tenant_id,
+                            status=st,
+                            steps=steps,
+                            reflex_steps=reflex_steps,
+                            posts_scanned=posts_scanned,
+                            leads_captured=leads_captured,
+                            replies_drafted=replies_drafted,
+                            replies_sent=replies_sent,
+                            metrics_updated=metrics_updated,
+                            failure_reason=failure_reason,
+                            summary=summary,
+                            desktop_seconds=desktop_seconds,
+                            billed_tokens=billed_tokens,
+                        )
+                    except Exception:  # noqa: BLE001
+                        finished_pr = None
+                self._record_mission_outcome_meta(
+                    mission,
+                    tenant_id,
+                    status=st,
+                    failure_reason=failure_reason,
+                    pulse_run=finished_pr,
+                )
 
             reused_warm = False
             with self._task_hooks_lock:
@@ -501,6 +983,13 @@ class SkyServiceEngine:
                     result_schema = json.loads(task["result_schema"])
                 except ValueError:
                     result_schema = None
+            if (
+                result_schema is None
+                and mission is not None
+                and pulse_run_mode in ("radar_scout", "notifications")
+                and not _SURF_GOAL_RE.search(str(mission.get("goal") or ""))
+            ):
+                result_schema = RADAR_CANDIDATES_SCHEMA
             prior = (
                 self.store.list_active_epoch_steps(tid)
                 if hasattr(self.store, "list_active_epoch_steps")
@@ -509,13 +998,6 @@ class SkyServiceEngine:
             init_hist = history_from_steps(prior)
             result_out: dict[str, Any] = {}
             rescue_state = {"cancelled": False}
-
-            mission = None
-            max_steps_run = 20
-            if task.get("mission_id"):
-                mission = self.store.get_mission(int(task["mission_id"]), tenant_id=tenant_id)
-                if mission:
-                    max_steps_run = max(3, int(mission.get("max_steps_per_pulse") or 15))
 
             decision_prov = (
                 None
@@ -607,6 +1089,12 @@ class SkyServiceEngine:
                         assignment_id=aid,
                         result={"ok": False, "session_state": "suspended", "reason": sus_reason},
                     )
+                    _complete_pulse_run(
+                        "blocked",
+                        steps=1,
+                        failure_reason=f"account_suspended:{sus_reason}",
+                        desktop_seconds=elapsed,
+                    )
                     return
 
                 if s_health.get("state") == "logged_out":
@@ -642,6 +1130,12 @@ class SkyServiceEngine:
                             "desktop_seconds": elapsed,
                         }, ensure_ascii=False)
                         self.store.finish(tid, "blocked", rep, assignment_id=aid)
+                        _complete_pulse_run(
+                            "blocked",
+                            steps=1,
+                            failure_reason=f"needs_checkin:{out_reason}",
+                            desktop_seconds=elapsed,
+                        )
                         return
                     else:
                         resumed_out = _on_rescue({
@@ -680,6 +1174,12 @@ class SkyServiceEngine:
                                 "desktop_seconds": elapsed,
                             }, ensure_ascii=False)
                             self.store.finish(tid, final_st, rep, assignment_id=aid)
+                            _complete_pulse_run(
+                                final_st,
+                                steps=1,
+                                failure_reason=f"session_logged_out:{out_reason}",
+                                desktop_seconds=elapsed,
+                            )
                             return
                         rescue_act = {"type": "human_rescued", "reason": f"session_logged_out:{out_reason}"}
                         rescue_out = {"changed": True, "resumed_from_rescue": True}
@@ -709,6 +1209,13 @@ class SkyServiceEngine:
                         }, ensure_ascii=False)
                         self.store.finish(tid, "done", rep, assignment_id=aid,
                                           result={"ok": True, "pulse_mode": "reflex_surfer", "steps": len(surf_hist)})
+                        _complete_pulse_run(
+                            "done",
+                            steps=len(surf_hist),
+                            reflex_steps=len(surf_hist),
+                            summary={"pulse_mode": "reflex_surfer"},
+                            desktop_seconds=elapsed,
+                        )
                         return
                 elif not skip_pulse_fast_paths and pil_init is not None:
                     unchanged, cur_dh = feed_unchanged_fast_check(pil_init, mission.get("cursor_dhash"))
@@ -730,6 +1237,13 @@ class SkyServiceEngine:
                         self.store.finish(
                             tid, "done", rep, assignment_id=aid,
                             result={"unchanged": True, "cursor_dhash": cur_dh},
+                        )
+                        _complete_pulse_run(
+                            "idle_skip",
+                            steps=1,
+                            reflex_steps=1,
+                            summary={"pulse_fast_exit": "feed_unchanged"},
+                            desktop_seconds=elapsed,
                         )
                         return
 
@@ -794,6 +1308,12 @@ class SkyServiceEngine:
                                         ensure_ascii=False,
                                     )
                                     self.store.finish(tid, final_st, rep, assignment_id=aid)
+                                    _complete_pulse_run(
+                                        final_st,
+                                        steps=1,
+                                        failure_reason="captcha_or_login",
+                                        desktop_seconds=elapsed,
+                                    )
                                     return
 
                                 # Human solved CAPTCHA -> record step 0 & re-scan fresh post-rescue feed!
@@ -878,6 +1398,13 @@ class SkyServiceEngine:
                                         "max_probability": max_p,
                                         "cursor_dhash": cur_dh,
                                     },
+                                )
+                                _complete_pulse_run(
+                                    "idle_skip",
+                                    steps=skip_step_no + 1,
+                                    reflex_steps=1,
+                                    summary={"pulse_fast_exit": "decision_radar_clear", "evaluated_signals": eval_n},
+                                    desktop_seconds=elapsed,
                                 )
                                 return
 
@@ -1275,6 +1802,67 @@ class SkyServiceEngine:
                     idle_pulse=False,
                 )
 
+            radar_stats: dict[str, Any] = {}
+            if mission is not None and status == "done":
+                try:
+                    clip_urls: list[str] = []
+                    step_notes: list[str] = []
+                    for entry in history:
+                        act_e = entry.get("action") or {}
+                        out_e = entry.get("outcome") or {}
+                        if isinstance(act_e, dict) and act_e.get("note"):
+                            step_notes.append(str(act_e["note"]))
+                        if isinstance(out_e, dict):
+                            for cu_k in ("clipboard_url", "copied_url", "url"):
+                                cu_v = out_e.get(cu_k)
+                                if isinstance(cu_v, str) and cu_v.startswith(("http://", "https://")):
+                                    clip_urls.append(cu_v)
+                            if out_e.get("new_clips"):
+                                for nc in out_e["new_clips"]:
+                                    if isinstance(nc, str) and nc.startswith(("http://", "https://")):
+                                        clip_urls.append(nc)
+                    ws_ref_r = getattr(self, "workspace", None)
+                    turbo_on = bool(ws_ref_r.is_turbo_mode(tenant_id)) if (ws_ref_r is not None and hasattr(ws_ref_r, "is_turbo_mode")) else False
+                    mem_ctx = self.memory_store.hydrate_context(tenant_id, site=site_val)
+                    radar_stats = ingest_radar_candidates(
+                        self.store,
+                        tenant_id=tenant_id,
+                        profile=prof_name,
+                        site=site_val,
+                        mission_id=int(mission["id"]),
+                        watchlist=mission_wl,
+                        result_out=result_out,
+                        clipboard_urls=clip_urls,
+                        step_notes=step_notes,
+                        turbo_enabled=turbo_on,
+                        rules_md=str(mem_ctx.get("persona_md") or ""),
+                        brand_voice="",
+                        own_handle=str((roster_cur or {}).get("handle") or ""),
+                        task_id=tid,
+                        pulse_run_id=pulse_run_id,
+                        decision_provider=decision_prov,
+                        webhook_url=self.memory_store.get_webhook_url(tenant_id),
+                    )
+                    if radar_stats.get("leads_captured") or radar_stats.get("notifications_promoted"):
+                        self._emit_ops_event(
+                            "leads_updated",
+                            {"stats": radar_stats, "mission_id": int(mission["id"])},
+                        )
+                except Exception:  # noqa: BLE001
+                    radar_stats = {}
+
+            # Complete explicit lightweight `verify_metrics` task if tagged
+            explicit_verif_updated = 0
+            if task_params and task_params.get("verify_job_id") and lease is not None:
+                try:
+                    vj = self.store.claim_verification_job(int(task_params["verify_job_id"]), tenant_id=tenant_id)
+                    if vj:
+                        vr = self._harvest_verification_job_on_desk(vj, lease.desk, navigate=False)
+                        if "error" not in vr:
+                            explicit_verif_updated += 1
+                except Exception:  # noqa: BLE001
+                    pass
+
             cur_row = self.store.get(tid)
             if (
                 rescue_state["cancelled"]
@@ -1304,6 +1892,14 @@ class SkyServiceEngine:
                             ensure_ascii=False,
                         ),
                         tenant_id=tenant_id,
+                    )
+                    _complete_pulse_run(
+                        "rate_limited",
+                        steps=len(history),
+                        reflex_steps=reflex_steps,
+                        failure_reason=cd_reason,
+                        desktop_seconds=elapsed,
+                        billed_tokens=max(0, int(p_usage.get("input_tokens", 0)) - int(p_usage.get("cache_read_input_tokens", 0))) + int(p_usage.get("output_tokens", 0)),
                     )
                     return
                 final_status = "blocked"
@@ -1344,6 +1940,24 @@ class SkyServiceEngine:
                 report_obj["last_screen_ocr"] = last_ocr
             report = json.dumps(report_obj, ensure_ascii=False)
             self.store.finish(tid, final_status, report, assignment_id=aid, result=result_out.get("result"))
+            billed_tok = (
+                max(0, int(p_usage.get("input_tokens", 0)) - int(p_usage.get("cache_read_input_tokens", 0)))
+                + int(p_usage.get("output_tokens", 0))
+            )
+            _complete_pulse_run(
+                final_status,
+                steps=len(history),
+                reflex_steps=reflex_steps,
+                posts_scanned=int(radar_stats.get("posts_scanned") or 0),
+                leads_captured=int(radar_stats.get("leads_captured") or 0),
+                replies_drafted=int(radar_stats.get("replies_drafted") or 0),
+                replies_sent=int(radar_stats.get("replies_sent") or 0),
+                metrics_updated=explicit_verif_updated,
+                failure_reason=str(report_obj.get("failure_reason") or ""),
+                summary={"radar": radar_stats} if radar_stats else {},
+                desktop_seconds=elapsed,
+                billed_tokens=billed_tok,
+            )
             on_campaign_task_finished(self.store, self.memory_store, tid, final_status)
             if task_hooks.get("on_task_finished"):
                 try:
@@ -1354,17 +1968,32 @@ class SkyServiceEngine:
             # Put back to queue cleanly if same profile was momentarily finishing previous pulse
             self.store.set_task_status(tid, "queued", report=str(exc))
         except Exception as exc:  # noqa: BLE001
-            self.store.finish(tid, "failed", f"{type(exc).__name__}: {exc}", assignment_id=aid)
+            err_msg = f"{type(exc).__name__}: {exc}"
+            self.store.finish(tid, "failed", err_msg, assignment_id=aid)
+            if "mission" in locals() and mission is not None and "_complete_pulse_run" in locals():
+                try:
+                    _complete_pulse_run(
+                        "failed",
+                        failure_reason=err_msg,
+                        desktop_seconds=round(time.time() - t_start, 2),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             on_campaign_task_finished(self.store, self.memory_store, tid, "failed")
             with self._task_hooks_lock:
                 fail_hook = (self._task_hooks.get(tid) or {}).get("on_task_finished")
             if fail_hook:
                 try:
-                    fail_hook("failed", {"status": "failed", "failure_reason": f"{type(exc).__name__}: {exc}"}, None)
+                    fail_hook("failed", {"status": "failed", "failure_reason": err_msg}, None)
                 except Exception:  # noqa: BLE001
                     pass
         finally:
             hb_stop.set()
+            if "mission" in locals() and mission is not None and "pulse_run_finished" in locals() and not pulse_run_finished and "_complete_pulse_run" in locals():
+                try:
+                    _complete_pulse_run("failed", failure_reason="unexpected_exit", desktop_seconds=round(time.time() - t_start, 2))
+                except Exception:  # noqa: BLE001
+                    pass
             with self._task_hooks_lock:
                 final_hooks = dict(self._task_hooks.get(tid) or {})
                 self._task_leases.pop(tid, None)
@@ -1387,6 +2016,13 @@ class SkyServiceEngine:
                     except Exception:  # noqa: BLE001
                         pass
                 else:
+                    if not self._stop.is_set() and getattr(lease, "desk", None) is not None:
+                        try:
+                            self._piggyback_due_verifications(
+                                tenant_id, prof_name, str(task.get("site") or ""), lease.desk
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     self.slot_manager.release(lease)
             with self._inflight_lock:
                 self._inflight_threads.discard(threading.current_thread())

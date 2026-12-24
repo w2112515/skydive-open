@@ -37,6 +37,19 @@ from .grounding import (
     tighten_text_input_box,
     verify_result_evidence,
 )
+from .media_router import (
+    CN_WALLED_GARDEN_SITES,
+    GLOBAL_API_CAPABLE_SITES,
+    classify_creator_manage_ocr,
+    normalize_site_domain,
+    plan_verification_schedule,
+)
+
+_SOCIAL_TELEMETRY_SITES: frozenset[str] = (
+    CN_WALLED_GARDEN_SITES
+    | GLOBAL_API_CAPABLE_SITES
+    | frozenset({"reddit.com", "linux.do", "threads.net", "bsky.app"})
+)
 from .planner_deepseek import compact_step_line, extract_planned_actions
 from .pixels import (
     dhash_bytes,
@@ -1780,6 +1793,12 @@ def _run_task_inner(
         r"(?:address\s+bar|url\s+bar|omnibox|location\s+bar|search\s+bar|reload|refresh|try\s+again|back\s+button|forward\s+button|new\s+tab|地址栏|搜索栏|刷新|重试)",
         re.IGNORECASE,
     )
+    _MENU_CHROME_TARGET_RE = re.compile(
+        r"(?:more\s+(?:menu|options)|three[\s-]?dots|⋯|\.\.\.|overflow\s+menu|context\s+menu|"
+        r"reply\s+icon|speech[\s-]?bubble|\bshare(?:\s+icon|\s+button|\s+menu)?\b|"
+        r"\boptions(?:\s+menu|\s+button)?\b|更多菜单|三个点|分享按钮|选项菜单)",
+        re.IGNORECASE,
+    )
     _ORCH_REDLINE_TARGET_RE = re.compile(
         r"(?:\bdelete\s+(?:my\s+|your\s+|this\s+)?account\b|\bdelete\b|\bremove\s+(?:my\s+|your\s+|this\s+)?account\b"
         r"|\bclose\s+(?:my\s+|your\s+|this\s+)?account\b|\bdeactivate(?:\s+account)?\b"
@@ -1795,6 +1814,8 @@ def _run_task_inner(
         # Strip URLs first so paths like `/forms/post` never falsely trigger `\bpost\b`!
         cleaned = re.sub(r"https?://\S+", "", raw_l)
         cleaned = re.sub(r"[a-z0-9.-]+\.[a-z]{2,}/\S*", "", cleaned, flags=re.IGNORECASE)
+        if _MENU_CHROME_TARGET_RE.search(cleaned) and not _ORCH_REDLINE_TARGET_RE.search(cleaned):
+            return False
         if _BROWSER_CHROME_TARGET_RE.search(cleaned) and not _ORCH_REDLINE_TARGET_RE.search(cleaned) and not re.search(
             r"(?:\bsubmit\b|提交)",
             cleaned,
@@ -1963,7 +1984,7 @@ def _run_task_inner(
                     return canonical_interaction_target_key(site, clean_ln), ""
         return "", ""
 
-    def _persist_task_interaction_if_needed(final_res: Any = None) -> None:
+    def _persist_task_interaction_if_needed(final_res: Any = None, *, cur_pil: Image.Image | None = None) -> None:
         nonlocal recorded_ledger_this_task
         if recorded_ledger_this_task or store is None or not hasattr(store, "record_interaction"):
             return
@@ -1978,20 +1999,95 @@ def _run_task_inner(
         reply_body = task_session_replies[-1] if task_session_replies else (all_typed_texts[-1] if all_typed_texts else "")
         if not eff_url and not reply_body:
             return
-        is_reply_goal = bool(re.search(r"(\breply\b|\bcomment\b|回复|评论)", f"{goal} {last_clicked_target}", re.IGNORECASE))
-        act_k = "reply" if (task_session_replies or is_reply_goal) else ("post" if reply_body else "share_link")
+        goal_and_target = f"{goal} {last_clicked_target}"
+        is_delete_goal = bool(re.search(r"(\bdelete\b|\bremove\b|\bdiscard\b|\bunpost\b|删除|移除|撤回)", goal_and_target, re.IGNORECASE))
+        is_reply_goal = bool(re.search(r"(\breply\b|\bcomment\b|回复|评论)", goal_and_target, re.IGNORECASE))
+        if is_delete_goal and not task_session_replies:
+            act_k = "delete"
+        elif task_session_replies or is_reply_goal:
+            act_k = "reply"
+        elif reply_body:
+            act_k = "post"
+        else:
+            act_k = "share_link"
+        tp = task_params if isinstance(task_params, dict) else {}
+        pub_gid = str(tp.get("publish_group_id") or "").strip()
+        pub_nid = str(tp.get("publish_node_id") or "").strip()
+        if act_k == "share_link" and not pub_nid and not pub_gid:
+            eff_prof = (profile_name or "").strip()
+            eff_dom = normalize_site_domain(site or eff_url or "")
+            if eff_prof == "ws-default" or eff_dom not in _SOCIAL_TELEMETRY_SITES:
+                return
+        lead_id_val = int(tp["lead_id"]) if tp.get("lead_id") is not None else None
+        author_h = str(tp.get("author_handle") or "").strip()
+        if result_out is not None and eff_url and act_k in ("post", "reply"):
+            result_out.setdefault("release_url", eff_url)
+            result_out.setdefault("armed_at_ts", time.time())
         try:
-            store.record_interaction(
-                tenant_id=tenant_id,
-                profile=profile_name or "default",
-                site=site or "generic",
-                action_kind=act_k,
-                target_key=t_key,
-                target_url=eff_url,
-                reply_text=reply_body,
-                task_id=task_id,
-            )
+            rec_kwargs: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "profile": profile_name or "default",
+                "site": site or "generic",
+                "action_kind": act_k,
+                "target_key": t_key,
+                "target_url": eff_url,
+                "reply_text": reply_body,
+                "task_id": task_id,
+            }
+            if pub_gid:
+                rec_kwargs["publish_group_id"] = pub_gid
+                rec_kwargs["post_group_id"] = pub_gid
+            if pub_nid:
+                rec_kwargs["publish_node_id"] = pub_nid
+            if lead_id_val is not None:
+                rec_kwargs["lead_id"] = lead_id_val
+            if author_h:
+                rec_kwargs["author_handle"] = author_h
+            iid = store.record_interaction(**rec_kwargs)
             recorded_ledger_this_task = True
+            if act_k in ("post", "reply") and iid:
+                # Stamp T+0 inline verification if screen frame is available
+                if cur_pil is not None and hasattr(store, "update_interaction_verification"):
+                    try:
+                        t0_ocr = ocr_text_for_verification(cur_pil) or ""
+                        t0_cls = classify_creator_manage_ocr(t0_ocr)
+                        raw_m = t0_cls.get("metrics") or {}
+                        clean_m = {k: v for k, v in raw_m.items() if v is not None}
+                        st_map = {
+                            "live_confirmed": "published",
+                            "shadow_or_rejected": "shadow_or_rejected",
+                            "draft_or_failed": "draft_or_failed",
+                            "under_review": "under_review",
+                        }
+                        live_st = st_map.get(str(t0_cls.get("status") or ""), "submitted")
+                        if live_st != "submitted" or clean_m:
+                            store.update_interaction_verification(
+                                int(iid),
+                                live_status=live_st,
+                                metrics=clean_m or None,
+                                target_url=eff_url or None,
+                                tenant_id=tenant_id,
+                                verify_stage="T+0_inline",
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
+                # Schedule follow-up verification jobs for standalone posts (publish_group nodes schedule in publish_engine)
+                if eff_url and not pub_gid and hasattr(store, "enqueue_verification_job"):
+                    try:
+                        sched = plan_verification_schedule(site or "generic", role="single")
+                        for chk in sched.get("checks") or []:
+                            store.enqueue_verification_job(
+                                tenant_id=tenant_id,
+                                interaction_id=int(iid),
+                                profile=profile_name or "default",
+                                site=site or "generic",
+                                target_url=eff_url,
+                                stage=str(chk["stage"]),
+                                mode=str(chk.get("mode") or "creator_manage_ocr"),
+                                due_ts=float(chk["run_at"]),
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -2148,6 +2244,8 @@ def _run_task_inner(
     last_input_click_xy: tuple[float, float] | None = None
     last_typed_xy: tuple[float, float] | None = None
     last_approved_outbound_text: str | None = None
+    turbo_rej_streak: int = 0
+    last_turbo_rej_core: str = ""
     pending_zoom_frame: bytes | None = None
     input_focused: bool = False
     focus_verified: bool = False
@@ -3023,23 +3121,29 @@ def _run_task_inner(
                             proposed_txt = str(act["args"][rk])
                             break
                 else:
-                    # Exclude bare URLs from general outbound draft fallback unless targeting a post/reply composer
-                    is_social_submit = bool(
+                    # Exclude menu/chrome triggers and bare navigation URLs from outbound draft fallback
+                    is_menu_chrome = bool(_MENU_CHROME_TARGET_RE.search(target_label_chk))
+                    is_social_submit = (not is_menu_chrome) and bool(
                         re.search(
                             r"(?:\bpost\b|\bpublish\b|\breply\b|\bcomment\b|\btweet\b|\bsend\b|发帖|发布|发表|回复|评论|发送)",
                             target_label_chk,
                             re.IGNORECASE,
                         )
                     )
-                    if last_typed_draft and (is_social_submit or not re.match(r"^https?://\S+$", last_typed_draft.strip(), re.IGNORECASE)):
+                    draft_is_bare_url = bool(
+                        last_typed_draft and re.match(r"^https?://\S+$", last_typed_draft.strip(), re.IGNORECASE)
+                    )
+                    if last_typed_draft and not draft_is_bare_url:
                         proposed_txt = last_typed_draft
-                    else:
+                    elif is_social_submit:
                         non_url_typed = [t for t in all_typed_texts if not re.match(r"^https?://\S+$", str(t).strip(), re.IGNORECASE)]
                         proposed_txt = (
                             task_session_replies[-1]
                             if task_session_replies
                             else (non_url_typed[-1] if non_url_typed else "")
                         )
+                    else:
+                        proposed_txt = ""
                 if not proposed_txt and kind == "click" and not (
                     _ORCH_REDLINE_TARGET_RE.search(target_label_chk)
                     or re.search(r"(?:\bsubmit\b|提交)", target_label_chk, re.IGNORECASE)
@@ -3086,6 +3190,11 @@ def _run_task_inner(
                         flags=re.IGNORECASE,
                     ).strip() or rej_reason
                     err_str = f"turbo_self_review_rejected: {rej_core}"
+                    if rej_core.lower() == last_turbo_rej_core.lower():
+                        turbo_rej_streak += 1
+                    else:
+                        last_turbo_rej_core = rej_core
+                        turbo_rej_streak = 1
                     outcome = {
                         "ok": False,
                         "changed": False,
@@ -3093,12 +3202,42 @@ def _run_task_inner(
                         "auto_turbo": True,
                         "approval_status": "rejected",
                         "error": err_str,
+                        "turbo_rej_streak": turbo_rej_streak,
                     }
                     history.append({"step": step, "action": act, "outcome": outcome})
                     record(step, act, outcome=outcome, before_path=before_path)
+                    if turbo_rej_streak >= 3:
+                        fail_diag = f"turbo_repeated_rejection:{rej_core}"
+                        if result_out is not None:
+                            result_out["blocked_reason"] = fail_diag
+                            result_out["approval_status"] = "rejected"
+                        _emit_ws({
+                            "phase": "approval_resolved",
+                            "step": step,
+                            "status": "rejected",
+                            "summary": f"连续 {turbo_rej_streak} 次触发同一自审拦截，已熔断停止：{rej_core[:80]}",
+                        })
+                        return history, "blocked"
                     focus_hint = f"TURBO SELF-REVIEW REJECTED ACTION: {rej_reason}"
                     effective_max_steps = min(max_steps + 6, effective_max_steps + 2)
                     continue
+                turbo_rej_streak = 0
+                last_turbo_rej_core = ""
+                if d_status == "approved" and sens_kind == "outbound_submit":
+                    tp_arm = task_params if isinstance(task_params, dict) else {}
+                    if tp_arm.get("publish_node_id") and store is not None and hasattr(store, "mark_publish_node_armed"):
+                        try:
+                            store.mark_publish_node_armed(
+                                str(tp_arm["publish_node_id"]),
+                                tenant_id=tenant_id,
+                                armed_at_ts=time.time(),
+                                task_id=task_id,
+                                status="publishing",
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if result_out is not None:
+                        result_out["armed_at_ts"] = time.time()
                 if d_status in ("rejected", "cancelled"):
                     pending.clear()
                     _drain_stream()
@@ -3500,7 +3639,7 @@ def _run_task_inner(
             if ok_done and conf_score >= done_confidence:
                 if result_out is not None:
                     result_out["result"] = proposed_result
-                _persist_task_interaction_if_needed(proposed_result)
+                _persist_task_interaction_if_needed(proposed_result, cur_pil=pil_img)
                 _compile_and_persist_artifacts()
                 return history, "done"
 

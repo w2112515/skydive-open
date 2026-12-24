@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .workspace_ui_ops import OPS_CSS, OPS_JS, OPS_MODALS_HTML
+
 
 def _safe_json_for_script(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
@@ -62,6 +64,14 @@ def render_workspace_html(initial_state: dict[str, Any] | None = None) -> str:
   --warn-soft: rgba(146, 64, 14, 0.08);
   --err: #b91c1c;
   --err-soft: rgba(185, 28, 28, 0.08);
+  --info: #1d4ed8;
+  --info-soft: rgba(29, 78, 216, 0.08);
+  --row-selected: rgba(18, 18, 21, 0.055);
+  --row-focus-bar: #121215;
+  --slot-dashed: rgba(18, 18, 21, 0.16);
+  --thread-rail: rgba(18, 18, 21, 0.14);
+  --meter-track: rgba(18, 18, 21, 0.09);
+  --ring-track: rgba(18, 18, 21, 0.12);
   --shimmer-hi: #121215;
   --shimmer-lo: #767680;
   --shadow-float: 0 0 0 1px rgba(18, 18, 21, 0.06), 0 8px 28px rgba(18, 18, 21, 0.06);
@@ -108,6 +118,14 @@ html[data-theme="dark"] {{
   --warn-soft: rgba(251, 191, 36, 0.10);
   --err: #f87171;
   --err-soft: rgba(248, 113, 113, 0.11);
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.11);
+  --row-selected: rgba(255, 255, 255, 0.065);
+  --row-focus-bar: #f4f4f7;
+  --slot-dashed: rgba(255, 255, 255, 0.16);
+  --thread-rail: rgba(255, 255, 255, 0.16);
+  --meter-track: rgba(255, 255, 255, 0.10);
+  --ring-track: rgba(255, 255, 255, 0.14);
   --shimmer-hi: #f4f4f7;
   --shimmer-lo: #82828f;
   --shadow-float: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 12px 32px rgba(0, 0, 0, 0.45);
@@ -163,8 +181,10 @@ svg.ico-xs {{ width: 12px; height: 12px; }}
 
 ::-webkit-scrollbar {{ width: 5px; height: 5px; }}
 ::-webkit-scrollbar-track {{ background: transparent; }}
+::-webkit-scrollbar-corner {{ background: transparent; }}
 ::-webkit-scrollbar-thumb {{ background: rgba(128, 128, 138, 0.22); border-radius: 99px; }}
 ::-webkit-scrollbar-thumb:hover {{ background: rgba(128, 128, 138, 0.40); }}
+html[data-theme="dark"] textarea, html[data-theme="dark"] input {{ color-scheme: dark; }}
 
 /* ===== Shared Controls ===== */
 .icon-btn {{
@@ -347,11 +367,13 @@ svg.ico-xs {{ width: 12px; height: 12px; }}
 }}
 textarea.input, #mem-voice, #mem-rules {{
   height: auto;
-  min-height: 76px;
+  min-height: 92px;
   padding: 9px 11px;
   line-height: 1.55;
   resize: vertical;
 }}
+#mem-voice {{ min-height: 110px; }}
+#mem-rules {{ min-height: 220px; }}
 .gate-err {{
   min-height: 18px;
   margin: 8px 0 4px;
@@ -470,14 +492,16 @@ textarea.input, #mem-voice, #mem-rules {{
 .rail-new-btn:hover {{ background: var(--bg-subtle); border-color: var(--hairline-strong); }}
 .rail-cmd-btn {{
   height: 32px;
-  padding: 0 8px;
+  min-width: 58px;
+  padding: 0 9px;
   border-radius: 8px;
   border: 1px solid var(--hairline);
   background: var(--bg-elevated);
   box-shadow: var(--specular);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: space-between;
+  gap: 6px;
   color: var(--ink-2);
   font-size: 11px;
   white-space: nowrap;
@@ -2230,6 +2254,7 @@ textarea.input, #mem-voice, #mem-rules {{
   .thr-row {{ min-height: 36px; }}
   .thr-act-btn {{ width: 28px; height: 28px; }}
 }}
+{OPS_CSS}
 </style>
 </head>
 <body>
@@ -2285,19 +2310,24 @@ textarea.input, #mem-voice, #mem-rules {{
         <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <span>对话</span>
       </button>
-      <button type="button" class="space-tab" data-space="identities">
-        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-        <span>账号空间</span>
-        <span class="space-cnt" id="cnt-accts"></span>
+      <button type="button" class="space-tab" data-space="queue">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18M8 14h4"/></svg>
+        <span>排期与草稿</span>
+        <span class="space-cnt" id="cnt-queue"></span>
       </button>
-      <button type="button" class="space-tab" data-space="autopilot">
-        <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-        <span>自动巡航</span>
-        <span class="space-cnt" id="cnt-pulses"></span>
+      <button type="button" class="space-tab" data-space="radar">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 20V10M18 20V4M6 20v-4"/></svg>
+        <span>线索与战报</span>
+        <span class="space-cnt" id="cnt-radar"></span>
+      </button>
+      <button type="button" class="space-tab" data-space="accounts">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>账号与巡航</span>
+        <span class="space-cnt" id="cnt-accts"></span>
       </button>
       <button type="button" class="space-tab" data-space="memory">
         <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5V16a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.5A6 6 0 0 0 12 3Z"/><path d="M9 21h6"/></svg>
-        <span>记忆与偏好</span>
+        <span>记忆与门禁</span>
       </button>
     </nav>
 
@@ -2334,7 +2364,8 @@ textarea.input, #mem-voice, #mem-rules {{
         <div class="tb-right">
           <button type="button" class="turbo-toggle-pill" id="turbo-toggle-btn" aria-pressed="false" title="开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认" aria-label="开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认">
             <span class="sdot" id="turbo-dot"></span>
-            <span>⚡ 全自动</span>
+            <svg class="ico ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8Z"/></svg>
+            <span>全自动</span>
           </button>
           <button type="button" class="reopen-live-btn hidden" id="btn-reopen-live" title="展开云浏览器">
             <span class="sdot" id="reopen-dot"></span>
@@ -2446,6 +2477,7 @@ textarea.input, #mem-voice, #mem-rules {{
           </div>
 
           <div class="lw-url-wrap">
+            <span class="lw-ctx-chip hidden" id="lw-context-chip"></span>
             <button type="button" class="domain-pill" id="lw-url-btn" title="点击输入网址并回车访问">
               <span class="sdot" id="lw-dot"></span>
               <span class="domain-pill-txt" id="lw-domain">云浏览器</span>
@@ -2579,43 +2611,69 @@ textarea.input, #mem-voice, #mem-rules {{
   </div>
 </div>
 
-<!-- Modal: Create Autopilot Pulse (custom picker) -->
+<!-- Modal: Create / Edit Autopilot Pulse (custom pickers) -->
 <div id="modal-pulse" class="modal-scrim hidden" role="dialog" aria-modal="true">
-  <div class="modal-card">
+  <div class="modal-card" style="max-width:468px;">
     <div class="modal-head">
-      <h2>新建定时巡航</h2>
+      <h2 id="pulse-modal-title">新建定时巡航</h2>
       <button type="button" class="icon-btn" data-close="modal-pulse" aria-label="关闭"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     </div>
     <form id="form-pulse">
+      <div class="modal-row grid-2">
+        <div>
+          <label class="field-label">绑定账号</label>
+          <div class="cp-wrap" id="cp-pulse-acct"></div>
+        </div>
+        <div>
+          <label class="field-label">目标平台</label>
+          <div class="cp-wrap" id="cp-pulse-site"></div>
+        </div>
+      </div>
+      <div class="modal-row grid-2">
+        <div>
+          <label class="field-label">巡航模式</label>
+          <div class="cp-wrap" id="cp-pulse-mode"></div>
+        </div>
+        <div>
+          <label class="field-label">区域时区</label>
+          <div class="cp-wrap" id="cp-pulse-tz"></div>
+        </div>
+      </div>
       <div class="modal-row">
-        <label class="field-label">目标平台</label>
-        <div class="cp-wrap" id="cp-pulse-site"></div>
+        <label class="field-label">关联观察名单（选填）</label>
+        <div class="cp-wrap" id="cp-pulse-wl"></div>
       </div>
       <div class="modal-row">
         <label class="field-label" for="pulse-goal">巡航目标</label>
-        <input id="pulse-goal" class="input" placeholder="例如：巡检最新评论与私信" required>
+        <input id="pulse-goal" class="input" placeholder="例如：巡检核心同行动态并草拟高意向回复" required>
       </div>
       <div class="modal-row grid-3">
         <div>
           <label class="field-label" for="pulse-iv">间隔（分）</label>
-          <input id="pulse-iv" class="input num" type="number" min="5" value="30">
+          <input id="pulse-iv" class="input num" type="number" min="5" value="45">
         </div>
         <div>
           <label class="field-label" for="pulse-h0">开始（时）</label>
-          <input id="pulse-h0" class="input num" type="number" min="0" max="23" value="9">
+          <input id="pulse-h0" class="input num" type="number" min="0" max="23" value="8">
         </div>
         <div>
           <label class="field-label" for="pulse-h1">结束（时）</label>
-          <input id="pulse-h1" class="input num" type="number" min="1" max="24" value="22">
+          <input id="pulse-h1" class="input num" type="number" min="1" max="24" value="21">
         </div>
+      </div>
+      <div class="modal-row">
+        <label class="field-label" for="pulse-max-steps">单轮步数上限</label>
+        <input id="pulse-max-steps" class="input num" type="number" min="8" max="60" value="28">
       </div>
       <div class="modal-foot">
         <button type="button" class="btn" data-close="modal-pulse">取消</button>
-        <button type="submit" class="btn btn-ink">创建</button>
+        <button type="submit" class="btn btn-ink">保存</button>
       </div>
     </form>
   </div>
 </div>
+
+{OPS_MODALS_HTML}
 
 <!-- Command Palette (Cmd/Ctrl+K) -->
 <div id="cmd-modal" class="modal-scrim hidden" role="dialog" aria-modal="true">
@@ -2671,7 +2729,7 @@ textarea.input, #mem-voice, #mem-rules {{
     showBrowserChrome: false,
     splitOpen: false,
     splitPct: savedSplit,
-    railOpen: savedRailPref !== null ? (savedRailPref === '1') : (window.innerWidth >= 1180),
+    railOpen: savedRailPref !== null ? (savedRailPref === '1') : (window.innerWidth >= 980),
     stageFull: false,
     replayIdx: null,
     editingUrl: false,
@@ -2944,6 +3002,7 @@ textarea.input, #mem-voice, #mem-rules {{
   function showGate() {{
     stopPolling();
     closeSSE();
+    closeOpsSSE();
     $('app-shell').classList.add('hidden');
     $('gate-screen').classList.remove('hidden');
     $('gate-desc').textContent = (S.gate && S.gate.mode === 'invite_only')
@@ -2993,6 +3052,7 @@ textarea.input, #mem-voice, #mem-rules {{
     S.accounts = d.accounts || [];
     S.pulses = d.pulses || [];
     S.platforms = d.platforms || [];
+    if (d.counts) Object.assign(S.opsCounts, d.counts);
     S.stage = d.stage || {{ open: false, mode: 'idle' }};
     if (!S.accSite && S.platforms.length) S.accSite = S.platforms[0].site;
     if (!S.pulseSite && S.platforms.length) S.pulseSite = S.platforms[0].site;
@@ -3005,6 +3065,8 @@ textarea.input, #mem-voice, #mem-rules {{
     refreshScopePicker();
     refreshModalPickers();
     renderRail();
+    syncOpsCounts();
+    connectOpsSSE();
     if (!S.activeThreadId || !S.threads.some((t) => t.id === S.activeThreadId)) {{
       S.activeThreadId = S.threads[0] ? S.threads[0].id : null;
     }}
@@ -3042,7 +3104,7 @@ textarea.input, #mem-voice, #mem-rules {{
     const effAcct = activeThreadProfile();
     const chipLbl = S.scopeMode === 'matrix'
       ? `多账号矩阵 (${{validAccts.length}})`
-      : (validAccts.find((a) => a.id === effAcct)?.label ? `@${{validAccts.find((a) => a.id === effAcct).label}}` : '默认浏览器');
+      : (validAccts.find((a) => a.id === effAcct)?.label ? fmtHandle(validAccts.find((a) => a.id === effAcct).label, effAcct) : '默认浏览器');
     $('acct-chip-lbl').textContent = chipLbl;
 
     const pop = $('pop-acct');
@@ -3055,7 +3117,7 @@ textarea.input, #mem-voice, #mem-rules {{
       html += '<div class="pop-sep"></div>';
       html += validAccts.map((a) => `<button type="button" class="pop-item" data-pick-scope="single" data-pick-acct="${{esc(a.id)}}">
         <span class="sdot ${{a.health === 'ready' ? 'ok' : (a.health === 'attention' ? 'warn' : '')}}"></span>
-        <span>@${{esc(a.label)}}</span>
+        <span>${{esc(fmtHandle(a.label, a.id))}}</span>
         <small>${{S.scopeMode === 'single' && S.selectedAccount === a.id ? '当前' : esc(a.platform_label)}}</small>
       </button>`).join('');
     }}
@@ -3083,7 +3145,7 @@ textarea.input, #mem-voice, #mem-rules {{
 
   // ===== Whisper Collapsible Rail & Spaces =====
   function isOverlayMode() {{
-    return window.innerWidth < 1180 || S.splitOpen;
+    return window.innerWidth <= 980 || S.splitOpen;
   }}
 
   function syncRailState() {{
@@ -3113,8 +3175,15 @@ textarea.input, #mem-voice, #mem-rules {{
   }}
 
   async function switchSpace(space) {{
+    const rawSpace = String(space || 'chat');
+    let scrollTarget = '';
+    if (rawSpace === 'identities') {{ space = 'accounts'; scrollTarget = 'sec-accounts'; }}
+    else if (rawSpace === 'autopilot') {{ space = 'accounts'; scrollTarget = 'sec-pulses'; }}
     S.space = space;
-    if (isOverlayMode()) S.railOpen = false;
+    if (isOverlayMode()) {{
+      S.railOpen = false;
+      syncRailState();
+    }}
     document.querySelectorAll('.space-tab').forEach((b) => b.classList.toggle('active', b.dataset.space === space));
     const inChat = space === 'chat';
     $('chat-scroll').classList.toggle('hidden', !inChat);
@@ -3123,10 +3192,20 @@ textarea.input, #mem-voice, #mem-rules {{
     if (inChat) {{
       syncLayout();
       renderChat();
-    }} else if (space === 'identities') {{
-      renderIdentitiesSpace();
-    }} else if (space === 'autopilot') {{
-      renderAutopilotSpace();
+    }} else if (space === 'queue') {{
+      renderQueueSpace();
+      await loadQueueData();
+    }} else if (space === 'radar') {{
+      renderRadarSpace();
+      await loadRadarData();
+    }} else if (space === 'accounts') {{
+      renderAccountsCockpitSpace();
+      if (scrollTarget) {{
+        requestAnimationFrame(() => {{
+          const el = $(scrollTarget);
+          if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+        }});
+      }}
     }} else if (space === 'memory') {{
       await loadAndRenderMemorySpace();
     }}
@@ -3177,8 +3256,7 @@ textarea.input, #mem-voice, #mem-rules {{
   }}
 
   function renderRail() {{
-    $('cnt-accts').textContent = S.accounts.length ? String(S.accounts.length) : '';
-    $('cnt-pulses').textContent = S.pulses.filter((p) => p.status === 'active').length ? String(S.pulses.filter((p) => p.status === 'active').length) : '';
+    syncOpsCounts();
     const box = $('rail-threads');
     const groups = groupThreads(S.threads);
     if (!groups.length) {{
@@ -3278,113 +3356,11 @@ textarea.input, #mem-voice, #mem-rules {{
   }}
 
   function renderIdentitiesSpace() {{
-    const sv = $('space-view');
-    const cards = S.accounts.map((a) => {{
-      const osLbl = (a.os_fingerprint || 'macos').toLowerCase() === 'windows' ? 'Windows' : 'macOS';
-      const dotCls = a.health === 'ready' ? 'ok' : (a.health === 'attention' ? 'warn' : '');
-      const osIco = osLbl === 'Windows'
-        ? '<svg class="ico ico-xs" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8"/><rect x="13" y="3" width="8" height="8"/><rect x="3" y="13" width="8" height="8"/><rect x="13" y="13" width="8" height="8"/></svg>'
-        : '<svg class="ico ico-xs" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>';
-      return `<article class="id-card">
-        <div class="id-card-top">
-          <div class="monogram">${{esc(monogramText(a.label, a.site))}}</div>
-          <div style="min-width:0;flex:1;">
-            <div class="id-name">${{esc(a.label)}}</div>
-            <div class="id-meta"><span class="sdot ${{dotCls}}"></span><span>${{esc(a.health_label || (a.health === 'ready' ? '已就绪' : '待验证'))}}</span></div>
-          </div>
-        </div>
-        <div class="id-badges">
-          <span class="chip-meta">${{esc(a.platform_label || a.site)}}</span>
-          <span class="chip-meta">${{osIco}}<span>${{osLbl}}</span></span>
-        </div>
-        <div class="id-card-foot">
-          <button type="button" class="btn btn-sm" data-open-acct="${{esc(a.id)}}" data-site="${{esc(a.site)}}">打开云浏览器</button>
-          <button type="button" class="btn btn-sm btn-danger-quiet" data-del-acct="${{esc(a.id)}}">移除</button>
-        </div>
-      </article>`;
-    }}).join('');
-    sv.innerHTML = `<div class="space-inner">
-      <div class="space-hdr">
-        <h2>账号空间</h2>
-        ${{cards ? '<button type="button" class="btn btn-ink" id="sp-btn-connect">连接新账号</button>' : ''}}
-      </div>
-      ${{cards ? `<div class="space-cards">${{cards}}</div>` : `<div class="space-empty"><p>尚未连接任何托管账号，登录后会话将加密持久化保存。</p><button type="button" class="btn" id="sp-btn-connect-empty">连接第一个账号</button></div>`}}
-    </div>`;
-    const openAdd = () => openModal('modal-account');
-    if ($('sp-btn-connect')) $('sp-btn-connect').addEventListener('click', openAdd);
-    if ($('sp-btn-connect-empty')) $('sp-btn-connect-empty').addEventListener('click', openAdd);
-    sv.querySelectorAll('[data-open-acct]').forEach((b) => {{
-      b.addEventListener('click', async () => {{
-        try {{
-          const res = await api('/api/v1/workspace/stage/open', {{ method: 'POST', body: {{ account_id: b.dataset.openAcct, site: b.dataset.site }} }});
-          S.stage = res.stage; S.splitOpen = true; S.replayIdx = null; S.frameSeq = 0;
-          syncLayout();
-        }} catch (err) {{ toast(err.message); }}
-      }});
-    }});
-    sv.querySelectorAll('[data-del-acct]').forEach((b) => {{
-      b.addEventListener('click', async () => {{
-        try {{
-          const res = await api('/api/v1/workspace/accounts/delete', {{ method: 'POST', body: {{ account_id: b.dataset.delAcct }} }});
-          S.accounts = res.accounts || [];
-          if (S.selectedAccount === b.dataset.delAcct) S.selectedAccount = '';
-          refreshScopePicker(); renderRail(); renderIdentitiesSpace();
-          toast('已移除账号');
-        }} catch (err) {{ toast(err.message); }}
-      }});
-    }});
+    renderAccountsCockpitSpace();
   }}
 
   function renderAutopilotSpace() {{
-    const sv = $('space-view');
-    const rows = S.pulses.map((p) => {{
-      const active = p.status === 'active';
-      return `<article class="pulse-card">
-        <div class="pulse-main">
-          <div class="pulse-goal">${{esc(p.goal)}}</div>
-          <div class="pulse-sub">
-            <span class="chip-meta">${{esc(p.platform_label || p.site)}}</span>
-            <span>${{esc(p.window_label)}}</span>
-            <span>每 ${{p.interval_min}} 分钟</span>
-          </div>
-        </div>
-        <div class="pulse-ctrl">
-          <button type="button" class="ios-switch" role="switch" aria-checked="${{active ? 'true' : 'false'}}" aria-label="切换巡航开关" data-pulse-id="${{p.id}}" data-pulse-next="${{active ? 'pause' : 'resume'}}"></button>
-          <button type="button" class="icon-btn" data-pulse-del="${{p.id}}" title="停止" aria-label="停止">
-            <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
-        </div>
-      </article>`;
-    }}).join('');
-    sv.innerHTML = `<div class="space-inner">
-      <div class="space-hdr">
-        <h2>自动巡航</h2>
-        ${{rows ? '<button type="button" class="btn btn-ink" id="sp-btn-pulse">新建巡航</button>' : ''}}
-      </div>
-      ${{rows ? `<div class="pulse-list">${{rows}}</div>` : `<div class="space-empty"><p>还没有定时巡航任务。可按活跃时段低打扰巡检动态、评论与线索。</p><button type="button" class="btn" id="sp-btn-pulse-empty">创建定时巡航</button></div>`}}
-    </div>`;
-    const openNew = () => openModal('modal-pulse');
-    if ($('sp-btn-pulse')) $('sp-btn-pulse').addEventListener('click', openNew);
-    if ($('sp-btn-pulse-empty')) $('sp-btn-pulse-empty').addEventListener('click', openNew);
-    sv.querySelectorAll('[data-pulse-id]').forEach((sw) => {{
-      sw.addEventListener('click', async () => {{
-        try {{
-          const res = await api('/api/v1/workspace/pulses', {{ method: 'POST', body: {{ action: sw.dataset.pulseNext, id: Number(sw.dataset.pulseId) }} }});
-          S.pulses = res.pulses || [];
-          renderRail(); renderAutopilotSpace();
-        }} catch (err) {{ toast(err.message); }}
-      }});
-    }});
-    sv.querySelectorAll('[data-pulse-del]').forEach((btn) => {{
-      btn.addEventListener('click', async () => {{
-        try {{
-          const res = await api('/api/v1/workspace/pulses', {{ method: 'POST', body: {{ action: 'stop', id: Number(btn.dataset.pulseDel) }} }});
-          S.pulses = res.pulses || [];
-          renderRail(); renderAutopilotSpace();
-          toast('已停止巡航');
-        }} catch (err) {{ toast(err.message); }}
-      }});
-    }});
+    renderAccountsCockpitSpace();
   }}
 
   async function loadAndRenderMemorySpace() {{
@@ -3454,13 +3430,13 @@ textarea.input, #mem-voice, #mem-rules {{
       </div>
     </section>` : '';
 
-    sv.innerHTML = `<div class="space-inner">
-      <div class="space-hdr"><h2>记忆与偏好</h2></div>
+    sv.innerHTML = `<div class="space-inner" id="space-memory" style="padding-bottom:52px;">
+      <div class="space-hdr"><h2>记忆与门禁</h2></div>
       <section class="space-section">
         <h3>长期记忆与表达风格</h3>
         <div class="modal-row" style="display:flex;align-items:center;justify-content:space-between;gap:14px;padding-bottom:14px;margin-bottom:14px;border-bottom:1px solid var(--hairline);">
           <div style="min-width:0;">
-            <div style="font-size:13px;font-weight:500;color:var(--ink);">⚡ 全自动执行与独立 AI 自审</div>
+            <div style="font-size:13px;font-weight:500;color:var(--ink);display:inline-flex;align-items:center;gap:6px;"><svg class="ico ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8Z"/></svg><span>全自动执行与独立 AI 自审</span></div>
             <div style="font-size:12px;color:var(--ink-3);margin-top:2px;">开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认</div>
           </div>
           <button type="button" class="ios-switch" id="mem-turbo-switch" role="switch" aria-checked="${{S.turboMode ? 'true' : 'false'}}" aria-label="开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认"></button>
@@ -3468,11 +3444,14 @@ textarea.input, #mem-voice, #mem-rules {{
         <form id="form-memory">
           <div class="modal-row">
             <label class="field-label" for="mem-voice">品牌口吻</label>
-            <textarea id="mem-voice" class="input" placeholder="例如：克制、真诚、有实操细节，避免营销感与感叹号堆砌…">${{esc(S.memory.brand_voice)}}</textarea>
+            <textarea id="mem-voice" class="input" maxlength="4000" placeholder="例如：克制、真诚、有实操细节，避免营销感与感叹号堆砌…">${{esc(S.memory.brand_voice)}}</textarea>
           </div>
           <div class="modal-row">
-            <label class="field-label" for="mem-rules">常驻规则</label>
-            <textarea id="mem-rules" class="input" style="min-height:92px;" placeholder="例如：所有外发内容先交由我确认；汇总数据时保留原始链接…">${{esc(S.memory.rules_md)}}</textarea>
+            <div class="field-label-row">
+              <label class="field-label" for="mem-rules">常驻规则</label>
+              <span class="char-counter mono num" id="mem-rules-counter">0 / 16,000</span>
+            </div>
+            <textarea id="mem-rules" class="input" maxlength="16000" style="min-height:220px;" placeholder="例如：所有外发内容先交由我确认；汇总数据时保留原始链接…">${{esc(S.memory.rules_md)}}</textarea>
           </div>
           <div class="modal-row">
             <label class="field-label" for="mem-webhook">Webhook 通知地址（选填）</label>
@@ -3488,6 +3467,10 @@ textarea.input, #mem-voice, #mem-rules {{
 
     if ($('mem-turbo-switch')) {{
       $('mem-turbo-switch').addEventListener('click', () => toggleTurboMode());
+    }}
+    if ($('mem-rules')) {{
+      syncRulesCounter();
+      $('mem-rules').addEventListener('input', syncRulesCounter);
     }}
 
     $('form-memory').addEventListener('submit', async (e) => {{
@@ -3615,7 +3598,7 @@ textarea.input, #mem-voice, #mem-rules {{
   let _prevSplitOpen = false;
   function syncLayout() {{
     const empty = S.messages.length === 0;
-    if (S.splitOpen && !_prevSplitOpen && isOverlayMode()) {{
+    if (S.splitOpen && !_prevSplitOpen) {{
       S.railOpen = false;
     }}
     _prevSplitOpen = S.splitOpen;
@@ -3656,6 +3639,7 @@ textarea.input, #mem-voice, #mem-rules {{
     }}
 
     syncLiveWindow();
+    syncStageContextChip();
     requestAnimationFrame(fitStageFrame);
   }}
 
@@ -3868,13 +3852,13 @@ textarea.input, #mem-voice, #mem-rules {{
   }}
 
   async function scrubToKeyframe(kfIdx) {{
-    if (!S.activeThreadId) return;
+    if (!S.stageTaskId && !S.activeThreadId) return;
     S.replayIdx = kfIdx;
     const myGen = ++S.blobGen;
     stopPolling();
     syncLiveWindow();
     try {{
-      const r = await fetch(`/api/v1/workspace/threads/${{S.activeThreadId}}/keyframes/${{kfIdx}}`, {{ credentials: 'same-origin' }});
+      const r = await fetch(keyframeFetchUrl(kfIdx), {{ credentials: 'same-origin' }});
       if (!r.ok || S.replayIdx !== kfIdx || myGen < S.blobGen) return;
       await setStageBlobDecoded(await r.blob(), myGen);
     }} catch (_e) {{}}
@@ -3889,7 +3873,7 @@ textarea.input, #mem-voice, #mem-rules {{
       pullFrameOnce(0);
     }} else if (S.keyframes.length) {{
       const last = S.keyframes[S.keyframes.length - 1];
-      fetch(`/api/v1/workspace/threads/${{S.activeThreadId}}/keyframes/${{last.index}}`, {{ credentials: 'same-origin' }})
+      fetch(keyframeFetchUrl(last.index), {{ credentials: 'same-origin' }})
         .then((r) => (r.ok ? r.blob() : null))
         .then((b) => {{ if (b && S.replayIdx === null) setStageBlobDecoded(b, myGen); }})
         .catch(() => {{}});
@@ -3933,7 +3917,7 @@ textarea.input, #mem-voice, #mem-rules {{
       if (r.status === 204 || r.status === 304) {{
         if (S.keyframes.length && !S.hasDecodedFrame) {{
           const last = S.keyframes[S.keyframes.length - 1];
-          const kr = await fetch(`/api/v1/workspace/threads/${{S.activeThreadId}}/keyframes/${{last.index}}`, {{ credentials: 'same-origin' }});
+          const kr = await fetch(keyframeFetchUrl(last.index), {{ credentials: 'same-origin' }});
           if (kr.ok && S.replayIdx === null) {{
             const myGen = ++S.blobGen;
             await setStageBlobDecoded(await kr.blob(), myGen, {{ live: true }});
@@ -4010,6 +3994,9 @@ textarea.input, #mem-voice, #mem-rules {{
     stopPolling();
     S.replayIdx = null;
     S.frameSeq = 0;
+    S.stageTaskId = null;
+    S.stageContextLabel = '';
+    syncStageContextChip();
     const det = await api(`/api/v1/workspace/threads/${{tid}}`);
     S.messages = det.messages || [];
     S.approvals = det.approvals || [];
@@ -4152,7 +4139,7 @@ textarea.input, #mem-voice, #mem-rules {{
       if (Array.isArray(d.accounts)) {{
         S.accounts = d.accounts;
         refreshScopePicker(); renderRail();
-        if (S.space === 'identities') renderIdentitiesSpace();
+        if (S.space === 'accounts' || S.space === 'identities') renderAccountsCockpitSpace();
       }}
     }});
 
@@ -4226,11 +4213,12 @@ textarea.input, #mem-voice, #mem-rules {{
     const isAutoTurbo = Boolean(a.auto_turbo || (a.meta && a.meta.auto_turbo));
     if (isAutoTurbo) {{
       const ok = (a.status === 'approved' || a.status === 'edited_approved');
+      const boltSvg = '<svg class="ico ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8Z"/></svg>';
       if (ok) {{
-        return `<div class="sentinel-receipt ok turbo-receipt"><span class="sentinel-receipt-txt">⚡ 自审通过 · 已自动执行「${{esc(targetLbl)}}」</span></div>`;
+        return `<div class="sentinel-receipt ok turbo-receipt">${{boltSvg}}<span class="sentinel-receipt-txt">自审通过 · 已自动执行「${{esc(targetLbl)}}」</span></div>`;
       }}
       const rawNote = String(a.ui_note || (a.meta && a.meta.ui_note) || a.review_note || (a.meta && a.meta.review_note) || '内容需重拟').trim();
-      return `<div class="sentinel-receipt warn turbo-receipt"><span class="sentinel-receipt-txt">⚡ 自审拦截 · 已退回重拟（${{esc(rawNote)}}）</span></div>`;
+      return `<div class="sentinel-receipt warn turbo-receipt">${{boltSvg}}<span class="sentinel-receipt-txt">自审拦截 · 已退回重拟（${{esc(rawNote)}}）</span></div>`;
     }}
     if (a.status !== 'pending') {{
       const ok = (a.status === 'approved' || a.status === 'edited_approved');
@@ -4292,7 +4280,10 @@ textarea.input, #mem-voice, #mem-rules {{
         return `<div class="deliv-card">
           <div class="deliv-head">
             <span class="deliv-head-l"><svg class="ico ico-xs" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg><span>${{esc(d.title || d.label || '已确认文稿')}}</span></span>
-            <button type="button" class="btn btn-quiet btn-sm" style="height:22px;padding:0 7px;font-size:11px;" data-copy-code="${{encodeURIComponent(txt)}}">复制</button>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button type="button" class="btn btn-quiet btn-sm" style="height:22px;padding:0 7px;font-size:11px;" data-send-studio="${{encodeURIComponent(txt)}}">存入排期</button>
+              <button type="button" class="btn btn-quiet btn-sm" style="height:22px;padding:0 7px;font-size:11px;" data-copy-code="${{encodeURIComponent(txt)}}">复制</button>
+            </div>
           </div>
           <div class="deliv-draft-body">${{esc(txt)}}</div>
         </div>`;
@@ -4476,6 +4467,12 @@ textarea.input, #mem-voice, #mem-rules {{
       btn.addEventListener('click', (e) => {{
         e.preventDefault();
         navigator.clipboard.writeText(decodeURIComponent(btn.dataset.copyCode)).then(() => toast('已复制'));
+      }});
+    }});
+    node.querySelectorAll('[data-send-studio]').forEach((btn) => {{
+      btn.addEventListener('click', (e) => {{
+        e.preventDefault();
+        openStudio({{ prefillText: decodeURIComponent(btn.dataset.sendStudio) }});
       }});
     }});
     node.querySelectorAll('.sentinel-editor').forEach((ta) => {{
@@ -4968,6 +4965,9 @@ textarea.input, #mem-voice, #mem-rules {{
     S.keyframes = [];
     S.splitOpen = false;
     S.replayIdx = null;
+    S.stageTaskId = null;
+    S.stageContextLabel = '';
+    syncStageContextChip();
     S.space = 'chat';
     document.querySelectorAll('.space-tab').forEach((x) => x.classList.toggle('active', x.dataset.space === 'chat'));
     $('chat-scroll').classList.remove('hidden');
@@ -4999,7 +4999,7 @@ textarea.input, #mem-voice, #mem-rules {{
   }});
 
   $('pi-connect').addEventListener('click', () => openModal('modal-account'));
-  $('pi-pulse').addEventListener('click', () => openModal('modal-pulse'));
+  $('pi-pulse').addEventListener('click', () => openPulseModal(null));
   $('pi-memory').addEventListener('click', () => {{ closeAllPops(); switchSpace('memory'); }});
   $('pi-open-live').addEventListener('click', async () => {{
     closeAllPops();
@@ -5083,52 +5083,71 @@ textarea.input, #mem-voice, #mem-rules {{
         }},
       }});
       S.accounts = res.accounts || [];
-      S.stage = res.stage; S.splitOpen = true; S.replayIdx = null; S.frameSeq = 0;
+      S.stage = res.stage; S.stageContextLabel = '新账号 · 登录视窗'; S.stageTaskId = null;
+      S.splitOpen = true; S.replayIdx = null; S.frameSeq = 0;
       $('acc-label').value = ''; $('acc-pass').value = ''; $('acc-user').value = '';
       closeModal('modal-account');
+      syncStageContextChip();
       refreshScopePicker(); renderRail();
-      if (S.space === 'identities') renderIdentitiesSpace();
+      if (S.space === 'accounts' || S.space === 'identities') renderAccountsCockpitSpace();
       syncLayout();
       toast('已打开登录视窗');
     }} catch (err) {{ toast(err.message); }}
   }});
 
-  // Create pulse modal submit
+  // Create / Edit pulse modal submit
   $('form-pulse').addEventListener('submit', async (e) => {{
     e.preventDefault();
     try {{
+      const payload = {{
+        action: S.pulseEditId ? 'update' : 'create',
+        site: S.pulseSite || (S.platforms[0]?.site || 'x.com'),
+        account: S.pulseAccount || '',
+        timezone_id: S.pulseTz || defaultTzForSite(S.pulseSite),
+        mission_mode: S.pulseMode || 'radar_scout',
+        watchlist_id: S.pulseWatchlistId ? Number(S.pulseWatchlistId) : null,
+        max_steps_per_pulse: Number(($('pulse-max-steps') && $('pulse-max-steps').value) || 28),
+        goal: $('pulse-goal').value.trim(),
+        interval_min: Number($('pulse-iv').value || 45),
+        hour_start: Number($('pulse-h0').value || 8),
+        hour_end: Number($('pulse-h1').value || 21),
+      }};
+      if (S.pulseEditId) payload.id = S.pulseEditId;
       const res = await api('/api/v1/workspace/pulses', {{
         method: 'POST',
-        body: {{
-          action: 'create',
-          site: S.pulseSite || (S.platforms[0]?.site || 'xiaohongshu.com'),
-          goal: $('pulse-goal').value.trim(),
-          interval_min: Number($('pulse-iv').value || 30),
-          hour_start: Number($('pulse-h0').value || 9),
-          hour_end: Number($('pulse-h1').value || 22),
-        }},
+        body: payload,
       }});
       S.pulses = res.pulses || [];
       if (res.accounts) {{ S.accounts = res.accounts; refreshScopePicker(); }}
       $('pulse-goal').value = '';
+      const wasEdit = Boolean(S.pulseEditId);
+      S.pulseEditId = null;
       closeModal('modal-pulse');
       renderRail();
-      if (S.space === 'autopilot') renderAutopilotSpace();
-      toast('已创建定时巡航');
+      if (S.space === 'accounts' || S.space === 'autopilot') renderAccountsCockpitSpace();
+      toast(wasEdit ? '已更新定时巡航' : '已创建定时巡航');
     }} catch (err) {{ toast(err.message); }}
   }});
 
-  // Command Palette (`⌘K`) & Rail Toggle (`⌘.`)
+  {OPS_JS}
+
+  // Command Palette (`⌘K`) — 18 searchable operations actions
   const CMDS = [
     {{ id: 'new', label: '新建对话', kbd: '', run: newThread }},
+    {{ id: 'studio', label: '新建发布内容 (排期 / 串推 / 首评)', kbd: 'C', run: () => openStudio() }},
     {{ id: 'turbo', label: '开启 / 关闭全自动自审模式', kbd: '', run: () => toggleTurboMode() }},
     {{ id: 'rail', label: '展开 / 收起侧栏', kbd: '⌘.', run: () => toggleRail() }},
-    {{ id: 'chat', label: '前往：对话', kbd: '', run: () => switchSpace('chat') }},
-    {{ id: 'identities', label: '前往：账号空间', kbd: '', run: () => switchSpace('identities') }},
-    {{ id: 'autopilot', label: '前往：自动巡航', kbd: '', run: () => switchSpace('autopilot') }},
-    {{ id: 'memory', label: '前往：记忆与偏好', kbd: '', run: () => switchSpace('memory') }},
+    {{ id: 'chat', label: '前往：对话', kbd: 'G C', run: () => switchSpace('chat') }},
+    {{ id: 'queue', label: '前往：排期与草稿', kbd: 'G Q', run: () => switchSpace('queue') }},
+    {{ id: 'radar', label: '前往：线索与战报', kbd: 'G R', run: () => switchSpace('radar') }},
+    {{ id: 'accounts', label: '前往：账号与巡航 (账号空间 / 自动巡航)', kbd: 'G A', run: () => switchSpace('accounts') }},
+    {{ id: 'memory', label: '前往：记忆与门禁', kbd: 'G M', run: () => switchSpace('memory') }},
     {{ id: 'connect', label: '连接新账号', kbd: '', run: () => openModal('modal-account') }},
-    {{ id: 'pulse', label: '新建定时巡航', kbd: '', run: () => openModal('modal-pulse') }},
+    {{ id: 'checkin', label: '早间连扫保活 (/checkin)', kbd: '', run: openCheckinModal }},
+    {{ id: 'pulse', label: '新建定时巡航', kbd: '', run: () => openPulseModal(null) }},
+    {{ id: 'run-pulse', label: '立即试跑活跃巡航', kbd: '', run: () => {{ const p = S.pulses.find((x) => x.status === 'active') || S.pulses[0]; if (p) runPulseNow(p.id); else openPulseModal(null); }} }},
+    {{ id: 'watchlists', label: '管理观察名单', kbd: '', run: openWatchlistsModal }},
+    {{ id: 'slots', label: '配置黄金时间槽', kbd: '', run: openSlotsModal }},
     {{ id: 'theme', label: '切换亮色 / 暗色', kbd: '', run: toggleTheme }},
     {{ id: 'canvas', label: '打开无限画布', kbd: '', run: () => {{ location.href = '/canvas'; }} }},
     {{ id: 'console', label: '打开运行概览', kbd: '', run: () => {{ location.href = '/console'; }} }},
@@ -5165,7 +5184,7 @@ textarea.input, #mem-voice, #mem-rules {{
       return;
     }}
     if (e.key === 'Tab') {{
-      const openM = ['cmd-modal', 'modal-account', 'modal-pulse'].map((id) => $(id)).find((el) => el && !el.classList.contains('hidden'));
+      const openM = ['cmd-modal', 'modal-account', 'modal-pulse', 'modal-studio', 'modal-slots', 'modal-watchlists', 'modal-acct-env', 'modal-checkin'].map((id) => $(id)).find((el) => el && !el.classList.contains('hidden'));
       if (openM) {{
         const focusables = Array.from(openM.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')).filter((el) => el.offsetParent !== null);
         if (focusables.length) {{
@@ -5176,12 +5195,14 @@ textarea.input, #mem-voice, #mem-rules {{
       }}
     }}
     if (e.key === 'Escape') {{
-      const openM = ['cmd-modal', 'modal-account', 'modal-pulse'].filter((id) => !$(id).classList.contains('hidden'));
+      const openM = ['cmd-modal', 'modal-account', 'modal-pulse', 'modal-studio', 'modal-slots', 'modal-watchlists', 'modal-acct-env', 'modal-checkin'].filter((id) => !$(id).classList.contains('hidden'));
       if (openM.length) {{ openM.forEach(closeModal); return; }}
       if (isOverlayMode() && S.railOpen) {{ toggleRail(false); return; }}
       if (S.stageFull) {{ S.stageFull = false; syncLayout(); return; }}
       if (S.threadStatus === 'running' || S.threadStatus === 'streaming' || S.threadStatus === 'awaiting_approval') stopRun();
+      return;
     }}
+    if (handleOpsKeydown(e)) return;
   }});
   $('cmd-in').addEventListener('input', () => {{ S.cmdIdx = 0; renderCmds(); }});
   $('cmd-in').addEventListener('keydown', (e) => {{

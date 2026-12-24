@@ -250,7 +250,7 @@ class TenantMemoryStore:
         parts: list[str] = []
         persona = str(ctx.get("persona_md") or "").strip()
         if persona:
-            parts.append(f"Brand Persona & Rules: {persona[:800]}")
+            parts.append(f"Brand Persona & Rules: {persona[:4800]}")
         lessons = ctx.get("site_lessons") or []
         if lessons:
             ls_lines = [

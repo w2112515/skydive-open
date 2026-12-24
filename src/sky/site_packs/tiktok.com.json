@@ -1,16 +1,39 @@
 {
   "site": "tiktok.com",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "rules": [
-    "等待视频上传进度达到 100% 且版权预检徽标完成后再点击「Post」。",
-    "输入 #hashtag 后从弹出联想列表点选绑定标签，避免纯文本未生效。",
-    "区分 DIRECT_POST 与仅保存草稿（UPLOAD/draft）状态，避免未真正公开发布而误报成功。",
-    "若内容为 AI 生成，按合规开关要求勾选声明并确认封面帧已加载。"
+    "等待视频上传进度达到 100% 且版权预检徽标完成后再点击「Post」；Draft.js 正文编辑器优先使用剪贴板粘贴。",
+    "输入 #hashtag 后从弹出联想列表点选绑定标签，避免纯文本未生效；如遇 Allow 确认弹窗需点击放行。",
+    "定时发布分钟数须按 5 分钟档位取整；区分 DIRECT_POST 与仅保存草稿（UPLOAD/draft）状态。",
+    "若内容为 AI 生成，按合规开关要求勾选声明并确认封面帧已加载；发后跳转到 /tiktokstudio/content 核验落地。"
   ],
   "guardrails": {
+    "max_body_len": 2200,
+    "require_media": true,
     "require_copyright_check_done": true,
     "require_hashtag_popup_select": true,
     "distinguish_direct_post_vs_draft": true,
-    "require_upload_100": true
+    "require_upload_100": true,
+    "schedule_minute_bucket": 5,
+    "confirm_allow_modal": true,
+    "use_clipboard_for_draftjs_editor": true,
+    "success_url_hint": "/tiktokstudio/content",
+    "reply_anchor_default": "root",
+    "home_url": "https://www.tiktok.com/tiktokstudio/upload",
+    "creator_url": "https://www.tiktok.com/tiktokstudio/content"
+  },
+  "capabilities": {
+    "display_name": "TikTok",
+    "region": "GLOBAL",
+    "unit": "chars",
+    "max_title_len": 150,
+    "max_body_len": 2200,
+    "require_media": true,
+    "supports_thread": false,
+    "supports_delayed_self_reply": true,
+    "supports_direct_api": true,
+    "schedule_minute_bucket": 5,
+    "recommended_publisher_mode": "auto",
+    "home_url": "https://www.tiktok.com/tiktokstudio/upload"
   }
 }

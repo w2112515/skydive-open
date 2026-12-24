@@ -452,6 +452,7 @@ def test_seven_site_packs_and_quarantine_self_healing(tmp_path: Path) -> None:
         "youtube.com",
         "bilibili.com",
         "kuaishou.com",
+        "x.com",
     }
     assert set(reg.list_sites()) == expected_sites
 

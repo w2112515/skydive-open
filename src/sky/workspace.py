@@ -25,6 +25,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
@@ -45,17 +46,243 @@ def _is_internal_ws_profile(name: str) -> bool:
     return p == WS_DEFAULT_PROFILE or p.startswith("_ws_")
 
 PLATFORM_CATALOG: dict[str, dict[str, str]] = {
-    "xiaohongshu.com": {"label": "小红书", "login_url": "https://creator.xiaohongshu.com/login", "region": "CN"},
-    "douyin.com": {"label": "抖音", "login_url": "https://creator.douyin.com/", "region": "CN"},
-    "channels.weixin.qq.com": {"label": "视频号", "login_url": "https://channels.weixin.qq.com/login.html", "region": "CN"},
-    "bilibili.com": {"label": "B站", "login_url": "https://passport.bilibili.com/login", "region": "CN"},
-    "x.com": {"label": "X", "login_url": "https://x.com/i/flow/login", "region": "GLOBAL"},
-    "reddit.com": {"label": "Reddit", "login_url": "https://www.reddit.com/login/", "region": "GLOBAL"},
-    "linkedin.com": {"label": "LinkedIn", "login_url": "https://www.linkedin.com/login", "region": "GLOBAL"},
-    "tiktok.com": {"label": "TikTok", "login_url": "https://www.tiktok.com/login", "region": "GLOBAL"},
-    "linux.do": {"label": "linux.do", "login_url": "https://linux.do/login", "region": "GLOBAL"},
-    "generic": {"label": "通用网页", "login_url": "https://example.com", "region": "GLOBAL"},
+    "xiaohongshu.com": {
+        "label": "小红书",
+        "login_url": "https://creator.xiaohongshu.com/login",
+        "home_url": "https://creator.xiaohongshu.com/",
+        "region": "CN",
+    },
+    "douyin.com": {
+        "label": "抖音",
+        "login_url": "https://creator.douyin.com/",
+        "home_url": "https://creator.douyin.com/",
+        "region": "CN",
+    },
+    "channels.weixin.qq.com": {
+        "label": "视频号",
+        "login_url": "https://channels.weixin.qq.com/login.html",
+        "home_url": "https://channels.weixin.qq.com/",
+        "region": "CN",
+    },
+    "bilibili.com": {
+        "label": "B站",
+        "login_url": "https://passport.bilibili.com/login",
+        "home_url": "https://member.bilibili.com/platform/home",
+        "region": "CN",
+    },
+    "x.com": {
+        "label": "X",
+        "login_url": "https://x.com/i/flow/login",
+        "home_url": "https://x.com/home",
+        "region": "GLOBAL",
+    },
+    "reddit.com": {
+        "label": "Reddit",
+        "login_url": "https://www.reddit.com/login/",
+        "home_url": "https://www.reddit.com/",
+        "region": "GLOBAL",
+    },
+    "linkedin.com": {
+        "label": "LinkedIn",
+        "login_url": "https://www.linkedin.com/login",
+        "home_url": "https://www.linkedin.com/feed/",
+        "region": "GLOBAL",
+    },
+    "tiktok.com": {
+        "label": "TikTok",
+        "login_url": "https://www.tiktok.com/login",
+        "home_url": "https://www.tiktok.com/",
+        "region": "GLOBAL",
+    },
+    "linux.do": {
+        "label": "linux.do",
+        "login_url": "https://linux.do/login",
+        "home_url": "https://linux.do/",
+        "region": "GLOBAL",
+    },
+    "generic": {
+        "label": "通用网页",
+        "login_url": "https://example.com",
+        "home_url": "https://example.com",
+        "region": "GLOBAL",
+    },
 }
+
+_CN_SITES = frozenset({
+    "xiaohongshu.com", "douyin.com", "channels.weixin.qq.com", "bilibili.com",
+    "kuaishou.com", "weibo.com", "zhihu.com",
+})
+_HIGH_RISK_GLOBAL_SITES = frozenset({
+    "x.com", "twitter.com", "reddit.com", "tiktok.com", "linkedin.com", "instagram.com",
+})
+_ALLOWED_MEDIA_MIMES = frozenset({
+    "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif",
+    "video/mp4", "video/webm", "video/quicktime",
+})
+_MAX_WORKSPACE_MEDIA_BYTES = 15 * 1024 * 1024
+_RULES_MAX_CHARS = 16000
+_BRAND_VOICE_MAX_CHARS = 4000
+_TURBO_RULES_PROMPT_CHARS = 6000
+_FAST_MEM_CTX_CHARS = 4000
+_PENDING_LEAD_STAGES = ("new", "captured", "reply_drafted", "drafted")
+_TELEMETRY_CHECKED_STATUSES = ("live", "verified_live", "published", "shadow_limited", "deleted", "failed")
+_TELEMETRY_ALIVE_STATUSES = ("live", "verified_live", "published")
+_ALLOWED_MEDIA_ITEM_KEYS = frozenset({
+    "media_id", "url", "rel_path", "filename", "mime", "mime_type",
+    "width", "height", "duration_s", "sha256", "size_bytes",
+})
+
+
+def _sanitize_media_item(item: Any) -> dict[str, Any] | str | None:
+    if isinstance(item, str):
+        s = item.strip()
+        if not s or s.lower().startswith("data:") or len(s) > 4096:
+            return None
+        return s
+    if not isinstance(item, dict):
+        return None
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        if k not in _ALLOWED_MEDIA_ITEM_KEYS:
+            continue
+        if isinstance(v, str):
+            sv = v.strip()
+            if sv.lower().startswith("data:") or len(sv) > 4096:
+                continue
+            out[k] = sv
+        elif isinstance(v, (int, float, bool)) or v is None:
+            out[k] = v
+    return out if out else None
+
+
+def _sanitize_nodes_media(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned_nodes: list[dict[str, Any]] = []
+    for raw_n in nodes or []:
+        if not isinstance(raw_n, dict):
+            continue
+        nd = dict(raw_n)
+        for mkey in ("media_paths", "media"):
+            if mkey in nd and isinstance(nd[mkey], list):
+                items: list[Any] = []
+                for it in nd[mkey]:
+                    san = _sanitize_media_item(it)
+                    if san is not None:
+                        items.append(san)
+                nd[mkey] = items
+        cleaned_nodes.append(nd)
+    return cleaned_nodes
+
+
+def _normalize_warmup_tier(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("warming", "growing"):
+        return "warming"
+    if val == "trusted":
+        return "trusted"
+    return "cold_start"
+
+
+def _word_trunc(text: str, max_len: int) -> str:
+    """Truncate text cleanly at a word boundary (for Latin text) and append `…`."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[: max(1, max_len - 1)]
+    # Only snap back to a space if the cut lands inside an ASCII word
+    if len(s) > max_len and s[max_len - 1].isascii() and s[max_len - 1].isalnum():
+        sp = cut.rfind(" ")
+        if sp >= max(1, len(cut) // 2):
+            cut = cut[:sp]
+    return cut.rstrip(" ,;:-—–") + "…"
+
+
+class IdempotencyConflictError(Exception):
+    """Raised when an `Idempotency-Key` conflicts with an existing or in-flight request (HTTP 409)."""
+
+
+def _strip_tenant_id(obj: Any) -> Any:
+    """Recursively strip internal `tenant_id` keys from API/SSE payloads."""
+    if isinstance(obj, dict):
+        return {k: _strip_tenant_id(v) for k, v in obj.items() if k != "tenant_id"}
+    if isinstance(obj, list):
+        return [_strip_tenant_id(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_strip_tenant_id(v) for v in obj]
+    return obj
+
+
+def _mask_proxy_url(proxy_url: str) -> str:
+    """Mask raw proxy credentials while preserving scheme and host:port."""
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        if not host:
+            return f"{scheme}://***"
+        if parsed.username or parsed.password:
+            return f"{scheme}://***@{host}{port}"
+        return f"{scheme}://{host}{port}"
+    except Exception:  # noqa: BLE001
+        return "***"
+
+
+def _default_tz_for_site(site: str) -> str:
+    """Region-aware default IANA timezone (never hardcodes Asia/Shanghai for global sites)."""
+    try:
+        from .radar import default_timezone_for_site  # type: ignore[import-not-found]
+        tz = str(default_timezone_for_site(site) or "").strip()
+        if tz:
+            return tz
+    except Exception:  # noqa: BLE001
+        pass
+    norm = _normalize_site_host(site)
+    if norm in _CN_SITES:
+        return "Asia/Shanghai"
+    cat = PLATFORM_CATALOG.get(norm)
+    if cat and cat.get("region") == "CN":
+        return "Asia/Shanghai"
+    return "America/New_York"
+
+
+def _home_url_for_site(site: str) -> str:
+    norm = _normalize_site_host(site)
+    cat = PLATFORM_CATALOG.get(norm) or PLATFORM_CATALOG.get("generic") or {}
+    return str(cat.get("home_url") or cat.get("login_url") or "https://example.com")
+
+
+def _is_login_start_url(raw_url: str) -> bool:
+    s = str(raw_url or "").strip().lower()
+    if not s:
+        return True
+    return bool(re.search(r"(?:/i/flow/login|/login(?:\.html|/)?(?:\?|$|#)|/signin|/sign-in|/passport\.)", s))
+
+
+def _safe_parse_schedule_ts(raw_val: Any, tz_id: str) -> float | None:
+    """Parse an epoch float or local ISO datetime string in `tz_id` to UTC epoch seconds."""
+    if raw_val is None or raw_val == "":
+        return None
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val)
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    from datetime import datetime as _dt, timezone as _tz
+    from .publish_engine import _resolve_tz
+
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    parsed = _dt.fromisoformat(iso)
+    if parsed.tzinfo is None:
+        tz_obj, _ = _resolve_tz(tz_id)
+        parsed = parsed.replace(tzinfo=tz_obj)
+    return parsed.astimezone(_tz.utc).timestamp()
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _BROWSER_VERB_RE = re.compile(
@@ -1165,6 +1392,49 @@ class WorkspaceGateAuth:
         return self.status_summary(is_owner=True)
 
 
+class GlobalOpsEventBus:
+    """Tenant-isolated SSE event bus for global workspace Ops updates (`publish`, `leads`, `pulse`, `telemetry`)."""
+
+    def __init__(self, maxlen: int = 240) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._seq = 0
+        self._events: dict[str, collections.deque[dict[str, Any]]] = {}
+        self._maxlen = maxlen
+
+    def publish(self, tenant_id: str, event_type: str, data: dict[str, Any]) -> int:
+        tid = (tenant_id or "default").strip()
+        clean_data = _strip_tenant_id(data if isinstance(data, dict) else {"value": data})
+        with self._cond:
+            self._seq += 1
+            eid = self._seq
+            buf = self._events.setdefault(tid, collections.deque(maxlen=self._maxlen))
+            buf.append({"id": eid, "event": str(event_type), "data": clean_data, "ts": time.time()})
+            self._cond.notify_all()
+            return eid
+
+    def wait_events(
+        self,
+        tenant_id: str,
+        last_event_id: int = 0,
+        *,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        deadline = time.time() + max(0.05, timeout)
+        with self._cond:
+            while True:
+                buf = self._events.get(tid)
+                if buf:
+                    ready = [e for e in buf if e["id"] > last_event_id]
+                    if ready:
+                        return ready
+                rem = deadline - time.time()
+                if rem <= 0:
+                    return []
+                self._cond.wait(timeout=min(rem, 0.5))
+
+
 class ThreadEventBus:
     """Per-thread SSE event bus with bounded ring buffer supporting `Last-Event-ID` replay."""
 
@@ -1376,6 +1646,7 @@ class WorkspaceCoordinator:
             secure_cookie=secure_cookie,
         )
         self.bus = ThreadEventBus()
+        self.ops_bus = GlobalOpsEventBus()
         self._lock = threading.Lock()
         self._prefs_lock = threading.Lock()
         self._runs: dict[int, _ActiveRun] = {}
@@ -1383,7 +1654,245 @@ class WorkspaceCoordinator:
         self._input_locks: dict[str, threading.Lock] = {}  # per-tenant FIFO X11 input serialization
         self._live_keyframes: dict[int, list[dict[str, Any]]] = {}  # thread_id -> live keyframes
         self._vscr_stats_cache: dict[str, dict[str, Any]] = {}
+        try:
+            setattr(self.engine, "ops_event_callback", self.publish_ops_event)
+        except Exception:  # noqa: BLE001
+            pass
         self._reconcile_orphans_on_startup()
+
+    # -- Global Ops SSE Event Bus -------------------------------------------
+    def publish_ops_event(self, tenant_id: str, event_type: str, payload: dict[str, Any] | None = None) -> int:
+        """Emit a tenant-scoped global Ops SSE event with zero `tenant_id` leakage."""
+        clean = _strip_tenant_id(dict(payload or {}))
+        return self.ops_bus.publish(tenant_id, event_type, clean)
+
+    def subscribe_global_events(
+        self,
+        tenant_id: str,
+        *,
+        last_event_id: int = 0,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        """Wait for new global Ops SSE events for `tenant_id`."""
+        return self.ops_bus.wait_events(tenant_id, last_event_id, timeout=timeout)
+
+    def _safe_assess_egress_risk(
+        self,
+        site: str,
+        *,
+        proxy_url: str = "",
+        timezone_id: str = "",
+        region_pool: str = "GLOBAL",
+    ) -> dict[str, Any]:
+        norm_site = _normalize_site_host(site)
+        eff_tz = str(timezone_id or "").strip() or _default_tz_for_site(norm_site)
+        try:
+            from .egress import assess_account_egress_risk  # type: ignore[attr-defined]
+            res = assess_account_egress_risk(
+                norm_site,
+                proxy_url=proxy_url,
+                timezone_id=eff_tz,
+                region_pool=region_pool,
+            )
+            if isinstance(res, dict):
+                out = dict(res)
+                out.setdefault("message", out.get("summary") or "")
+                out.setdefault("summary", out.get("message") or "")
+                out.setdefault("level", "ok")
+                out.setdefault("codes", [])
+                out.setdefault("aligned", out["level"] == "ok")
+                return out
+        except Exception:  # noqa: BLE001
+            pass
+        codes: list[str] = []
+        msgs: list[str] = []
+        level = "ok"
+        if not str(proxy_url or "").strip() and norm_site in _HIGH_RISK_GLOBAL_SITES:
+            codes.append("direct_datacenter_ip")
+            msgs.append("直连机房 IP · 建议绑家宽")
+            level = "high"
+        if norm_site in _HIGH_RISK_GLOBAL_SITES and eff_tz == "Asia/Shanghai":
+            codes.append("timezone_mismatch")
+            msgs.append(f"时区未对齐 ({eff_tz})")
+            if level == "ok":
+                level = "warn"
+        elif norm_site in _CN_SITES and eff_tz and eff_tz != "Asia/Shanghai":
+            codes.append("timezone_mismatch")
+            msgs.append(f"时区未对齐 ({eff_tz})")
+            if level == "ok":
+                level = "warn"
+        if norm_site in _CN_SITES and str(region_pool or "").upper() == "GLOBAL":
+            codes.append("region_pool_mismatch")
+            if level == "ok":
+                level = "warn"
+        elif norm_site in _HIGH_RISK_GLOBAL_SITES and str(region_pool or "").upper() == "CN":
+            codes.append("region_pool_mismatch")
+            if level == "ok":
+                level = "warn"
+        summary = "；".join(msgs)
+        return {
+            "level": level,
+            "codes": codes,
+            "message": summary,
+            "summary": summary,
+            "aligned": level == "ok",
+        }
+
+    def _safe_daily_quota_snapshot(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        site: str,
+        *,
+        tz_id: str = "",
+        roster_row: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        eff_tz = str(tz_id or "").strip() or _default_tz_for_site(site)
+        rr = roster_row or (self.store.get_roster_account(tenant_id, profile_name) if hasattr(self.store, "get_roster_account") else None) or {}
+        try:
+            from .radar import get_daily_quota_snapshot  # type: ignore[import-not-found]
+            snap = get_daily_quota_snapshot(self.store, tenant_id, profile_name, site, tz_id=eff_tz)
+            if isinstance(snap, dict):
+                post_u = int(snap.get("post_used", snap.get("posts_used", 0)) or 0)
+                post_l = int(snap.get("post_limit", snap.get("posts_limit", rr.get("daily_post_limit") or 1)) or 1)
+                rep_u = int(snap.get("reply_used", snap.get("replies_used", 0)) or 0)
+                rep_l = int(snap.get("reply_limit", snap.get("replies_limit", rr.get("daily_reply_limit") or 5)) or 5)
+                fol_u = int(snap.get("follow_used", 0) or 0)
+                fol_l = int(snap.get("follow_limit", rr.get("daily_follow_limit") or 8) or 8)
+                dm_u = int(snap.get("dm_used", 0) or 0)
+                dm_l = int(snap.get("dm_limit", rr.get("daily_dm_limit") or 0) or 0)
+                return {
+                    **snap,
+                    "post_used": post_u,
+                    "post_limit": post_l,
+                    "posts_used": post_u,
+                    "reply_used": rep_u,
+                    "reply_limit": rep_l,
+                    "replies_used": rep_u,
+                    "follow_used": fol_u,
+                    "follow_limit": fol_l,
+                    "dm_used": dm_u,
+                    "dm_limit": dm_l,
+                    "timezone_id": eff_tz,
+                }
+        except Exception:  # noqa: BLE001
+            pass
+        from datetime import datetime as _dt, timezone as _tz
+        from .publish_engine import _resolve_tz
+
+        tz_obj, resolved_tz = _resolve_tz(eff_tz)
+        local_now = _dt.now(_tz.utc).astimezone(tz_obj)
+        day_start_ts = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(_tz.utc).timestamp()
+        post_u = self.store.count_rate_events_since(tenant_id, profile_name, "post", day_start_ts)
+        rep_u = self.store.count_rate_events_since(tenant_id, profile_name, "reply", day_start_ts)
+        fol_u = self.store.count_rate_events_since(tenant_id, profile_name, "follow", day_start_ts)
+        dm_u = self.store.count_rate_events_since(tenant_id, profile_name, "dm", day_start_ts)
+        post_l = int(rr.get("daily_post_limit") if rr.get("daily_post_limit") is not None else 1)
+        rep_l = int(rr.get("daily_reply_limit") if rr.get("daily_reply_limit") is not None else 5)
+        fol_l = int(rr.get("daily_follow_limit") if rr.get("daily_follow_limit") is not None else 8)
+        dm_l = int(rr.get("daily_dm_limit") if rr.get("daily_dm_limit") is not None else 0)
+        return {
+            "post_used": post_u,
+            "post_limit": post_l,
+            "posts_used": post_u,
+            "reply_used": rep_u,
+            "reply_limit": rep_l,
+            "replies_used": rep_u,
+            "follow_used": fol_u,
+            "follow_limit": fol_l,
+            "dm_used": dm_u,
+            "dm_limit": dm_l,
+            "timezone_id": resolved_tz,
+        }
+
+    def _safe_cookie_ttl(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        site: str,
+        *,
+        browser_engine: str = "camoufox",
+        stored_expires_at: float | None = None,
+        last_login_verified_at: float | None = None,
+    ) -> tuple[float | None, float | None]:
+        exp_ts = float(stored_expires_at) if stored_expires_at else None
+        if exp_ts is None:
+            try:
+                from .checkin import scan_profile_cookie_expiry
+                bdir = self.profile_store.browser_data_dir(profile_name, tenant_id=tenant_id)
+                info = scan_profile_cookie_expiry(
+                    bdir,
+                    browser_engine=browser_engine,
+                    site=site,
+                    last_login_verified_at=last_login_verified_at,
+                )
+                raw_exp = info.get("cookie_expires_at") or info.get("earliest_expiry_ts")
+                if raw_exp:
+                    exp_ts = float(raw_exp)
+                elif info.get("remaining_seconds") is not None:
+                    rem_s = float(info["remaining_seconds"])
+                    return (time.time() + rem_s, round(rem_s / 3600.0, 1))
+            except Exception:  # noqa: BLE001
+                pass
+        if exp_ts is None:
+            return (None, None)
+        return (exp_ts, round((exp_ts - time.time()) / 3600.0, 1))
+
+    def _count_pending_leads(self, tenant_id: str) -> int:
+        """Exact pending lead count across all canonical pending stages (zero double-counting)."""
+        try:
+            placeholders = ",".join("?" for _ in _PENDING_LEAD_STAGES)
+            with self.store._read_ctx() as rc:
+                row = rc.execute(
+                    f"SELECT COUNT(*) FROM leads WHERE tenant_id=? AND stage IN ({placeholders})",
+                    (str(tenant_id or "default"), *_PENDING_LEAD_STAGES),
+                ).fetchone()
+                return int(row[0] if row else 0)
+        except Exception:  # noqa: BLE001
+            lc = self.store.count_leads_by_stage(tenant_id)
+            return int(lc.get("captured", 0)) + int(lc.get("reply_drafted", 0)) + int(lc.get("drafted", 0))
+
+    def _ops_counts(self, tenant_id: str) -> dict[str, int]:
+        try:
+            groups = self.store.list_publish_groups(
+                tenant_id,
+                statuses=("scheduled", "queued", "publishing", "waiting_child", "platform_scheduled"),
+                limit=500,
+            )
+            q_sched = len(groups)
+        except Exception:  # noqa: BLE001
+            q_sched = 0
+        try:
+            leads_pending = self._count_pending_leads(tenant_id)
+        except Exception:  # noqa: BLE001
+            leads_pending = 0
+        try:
+            runs = self.store.list_pulse_runs(tenant_id, limit=100)
+            pulses_failed = sum(1 for r in runs if str(r.get("status") or "") in ("failed", "blocked"))
+        except Exception:  # noqa: BLE001
+            pulses_failed = 0
+        try:
+            accts = self._friendly_account_list(tenant_id)
+            accts_risk = sum(
+                1 for a in accts
+                if str((a.get("egress_risk") or {}).get("level") or "ok") in ("high", "warn")
+            )
+            accts_attn = sum(
+                1 for a in accts
+                if str((a.get("egress_risk") or {}).get("level") or "ok") in ("high", "warn")
+                or bool(a.get("cookie_expiring_soon"))
+                or a.get("health") in ("attention", "blocked")
+            )
+        except Exception:  # noqa: BLE001
+            accts_risk = 0
+            accts_attn = 0
+        return {
+            "queue_scheduled": q_sched,
+            "leads_pending": leads_pending,
+            "pulses_failed": pulses_failed,
+            "accounts_risk": accts_risk,
+            "accounts_attention": accts_attn,
+        }
 
     def _reconcile_orphans_on_startup(self) -> None:
         """Close orphaned pending approvals, stale in-flight threads, and their zombie tasks left by a restart."""
@@ -1440,6 +1949,24 @@ class WorkspaceCoordinator:
             h_key, h_lbl = health_map.get(raw_stage, ("idle", "已就绪"))
             os_fp = str(r.get("os_fingerprint") or (prof.os_fingerprint if prof else "macos") or "macos")
             os_label = "macOS 隐身指纹" if os_fp == "macos" else ("Windows 隐身指纹" if os_fp == "windows" else "桌面指纹")
+            raw_proxy = str((prof.proxy if prof else "") or r.get("proxy_url") or "").strip()
+            eff_tz = str(r.get("timezone_id") or (prof.timezone_id if prof and prof.timezone_id != "UTC" else "") or "").strip() or _default_tz_for_site(site)
+            eff_region = str(r.get("region_pool") or ("CN" if _normalize_site_host(site) in _CN_SITES else "GLOBAL"))
+            erisk = self._safe_assess_egress_risk(
+                site,
+                proxy_url=raw_proxy,
+                timezone_id=eff_tz,
+                region_pool=eff_region,
+            )
+            quota = self._safe_daily_quota_snapshot(tenant_id, pname, site, tz_id=eff_tz, roster_row=r)
+            ck_exp, ck_ttl_h = self._safe_cookie_ttl(
+                tenant_id,
+                pname,
+                site,
+                browser_engine=(prof.browser_engine if prof else "camoufox"),
+                stored_expires_at=r.get("cookie_expires_at"),
+                last_login_verified_at=r.get("last_login_verified_at"),
+            )
             out.append({
                 "id": pname,
                 "label": str(r.get("handle") or pname),
@@ -1449,8 +1976,24 @@ class WorkspaceCoordinator:
                 "health_label": h_lbl,
                 "engine_label": "Camoufox" if (prof and prof.browser_engine == "camoufox") else "安全内核",
                 "os_label": os_label,
-                "region": str(r.get("region_pool") or "GLOBAL"),
-                "has_proxy": bool(prof and prof.proxy),
+                "os_fingerprint": os_fp,
+                "region": eff_region,
+                "has_proxy": bool(raw_proxy),
+                "proxy_masked": _mask_proxy_url(raw_proxy),
+                "timezone_id": eff_tz,
+                "egress_risk": erisk,
+                "warmup_tier": _normalize_warmup_tier(r.get("warmup_tier")),
+                "daily_quota": quota,
+                "daily_post_limit": quota["post_limit"],
+                "daily_reply_limit": quota["reply_limit"],
+                "daily_follow_limit": quota["follow_limit"],
+                "daily_dm_limit": quota["dm_limit"],
+                "cookie_expires_at": ck_exp,
+                "cookie_ttl_hours": ck_ttl_h,
+                "cookie_remaining_h": ck_ttl_h,
+                "cookie_expiring_soon": bool(isinstance(ck_ttl_h, (int, float)) and ck_ttl_h <= 36.0),
+                "device_label": str(r.get("device_label") or ""),
+                "publisher_mode": str(r.get("publisher_mode") or "browser"),
                 "has_credentials": bool(prof and prof.credential_ref),
                 "notes": str(r.get("notes") or ""),
                 "trust_score": round(float(r.get("trust_score") or 15.0)),
@@ -1459,18 +2002,42 @@ class WorkspaceCoordinator:
 
     def _friendly_pulses(self, tenant_id: str) -> list[dict[str, Any]]:
         out = []
+        latest_by_mid: dict[int, dict[str, Any]] = {}
+        try:
+            for r in self.store.list_pulse_runs(tenant_id, limit=200):
+                mid_r = int(r.get("mission_id") or 0)
+                if mid_r and mid_r not in latest_by_mid:
+                    latest_by_mid[mid_r] = _strip_tenant_id(r)
+        except Exception:  # noqa: BLE001
+            pass
         for m in self.store.list_missions(tenant_id=tenant_id):
-            h0 = int(m.get("active_hour_start") or 8)
-            h1 = int(m.get("active_hour_end") or 23)
+            mid = int(m["id"])
+            h0 = int(m.get("active_hour_start") if m.get("active_hour_start") is not None else 8)
+            h1 = int(m.get("active_hour_end") if m.get("active_hour_end") is not None else 23)
+            site_m = str(m.get("site") or "")
+            max_s = int(m.get("max_steps_per_pulse") or 28)
             out.append({
-                "id": int(m["id"]),
+                "id": mid,
                 "account": str(m.get("profile") or ""),
-                "site": str(m.get("site") or ""),
-                "platform_label": _human_platform_label(str(m.get("site") or "")),
+                "profile": str(m.get("profile") or ""),
+                "site": site_m,
+                "platform_label": _human_platform_label(site_m),
                 "goal": str(m.get("goal") or ""),
                 "status": str(m.get("status") or "active"),
+                "active_hour_start": h0,
+                "active_hour_end": h1,
                 "window_label": f"{h0:02d}:00–{h1:02d}:00",
+                "timezone_id": str(m.get("timezone_id") or _default_tz_for_site(site_m)),
                 "interval_min": max(1, int(round(int(m.get("interval_min_s") or 1800) / 60))),
+                "max_steps_per_pulse": max_s,
+                "max_steps": max_s,
+                "mission_mode": str(m.get("mission_mode") or "radar_scout"),
+                "watchlist_id": m.get("watchlist_id"),
+                "consecutive_failures": int(m.get("consecutive_failures") or 0),
+                "last_status": str(m.get("last_status") or ""),
+                "last_error": str(m.get("last_error") or ""),
+                "last_run_at": str(m.get("last_run_at") or ""),
+                "last_run": latest_by_mid.get(mid),
                 "pulses_run": int(m.get("pulses_run") or 0),
                 "next_wake_at": float(m.get("next_wake_at") or 0.0),
             })
@@ -1519,6 +2086,7 @@ class WorkspaceCoordinator:
         mem_info = self.get_memory(tenant_id)
         mem_view = {k: v for k, v in mem_info.items() if k not in ("ok", "tenant_id")}
         turbo_on = bool(mem_info.get("turbo_mode", False))
+        ops_counts = self._ops_counts(tenant_id)
         return {
             "ok": True,
             "authenticated": True,
@@ -1532,8 +2100,11 @@ class WorkspaceCoordinator:
             "savings": self._savings_summary(tenant_id),
             "stage": active_stage,
             "pending_approvals_count": len(pending_approvals),
+            "ops_counts": ops_counts,
+            "counts": ops_counts,
+            "rules_max_chars": _RULES_MAX_CHARS,
             "platforms": [
-                {"site": k, "label": v["label"], "region": v["region"]}
+                {"site": k, "label": v["label"], "region": v["region"], "home_url": v.get("home_url", v["login_url"])}
                 for k, v in PLATFORM_CATALOG.items()
                 if k != "generic"
             ],
@@ -1841,7 +2412,7 @@ class WorkspaceCoordinator:
                 ]
                 mem_ctx = self.engine.memory_store.format_planner_context(run.tenant_id, site=site)
                 if mem_ctx:
-                    sys_parts.append(f"用户长期偏好与记忆：\n{mem_ctx[:600]}")
+                    sys_parts.append(f"用户长期偏好与记忆：\n{mem_ctx[:_FAST_MEM_CTX_CHARS]}")
                 payload = {
                     "model": os.environ.get("SKY_FAST_MODEL", "deepseek-chat"),
                     "stream": True,
@@ -3339,14 +3910,58 @@ class WorkspaceCoordinator:
         if not target_name:
             raise ValueError("未找到待确认的账号")
         roster = [r for r in self.store.list_roster(tenant_id=tenant_id) if r["profile"] == target_name]
-        site = roster[0].get("site") if roster else (st.site if st else "generic")
+        site = str(roster[0].get("site") if roster else (st.site if st else "generic") or "generic")
+        # Heal login start_url to authenticated platform home_url
+        if self.profile_store.exists(target_name, tenant_id=tenant_id):
+            prof = self.profile_store.load(target_name, tenant_id=tenant_id)
+            if _is_login_start_url(prof.start_url):
+                prof.start_url = _home_url_for_site(site)
+                self.profile_store.save(prof, tenant_id=tenant_id)
+        # Day-0 account tier classification (safe fallback when no OCR text yet)
+        ocr_text = ""
+        try:
+            desk, _w, _h = self._active_desk_for_stage(st)
+            if desk is not None and hasattr(desk, "read_ocr_text"):
+                ocr_text = str(desk.read_ocr_text() or "")
+            elif desk is not None and hasattr(desk, "last_ocr_text"):
+                ocr_text = str(getattr(desk, "last_ocr_text") or "")
+        except Exception:  # noqa: BLE001
+            ocr_text = ""
+        warmup_tier = "cold_start"
+        trust_score = 15.0
+        post_lim, rep_lim, fol_lim, dm_lim = 1, 5, 8, 0
+        try:
+            from .commander import classify_day0_account_tier
+            tier_info = classify_day0_account_tier(ocr_text, site=site)
+            if str(tier_info.get("tier") or "") == "veteran_fast_lane":
+                warmup_tier = "trusted"
+                trust_score = float(tier_info.get("trust_score") or 70.0)
+                post_lim, rep_lim, fol_lim, dm_lim = 3, 20, 20, 8
+            else:
+                trust_score = float(tier_info.get("trust_score") or 15.0)
+        except Exception:  # noqa: BLE001
+            pass
         self.store.upsert_roster_account(
             tenant_id=tenant_id,
             profile=target_name,
-            site=str(site or "generic"),
+            site=site,
             stage="active",
             last_login_verified_at=time.time(),
+            trust_score=trust_score,
         )
+        try:
+            self.store.update_roster_config(
+                tenant_id,
+                target_name,
+                warmup_tier=warmup_tier,
+                daily_post_limit=post_lim,
+                daily_reply_limit=rep_lim,
+                daily_follow_limit=fol_lim,
+                daily_dm_limit=dm_lim,
+                timezone_id=(roster[0].get("timezone_id") if roster and roster[0].get("timezone_id") else _default_tz_for_site(site)),
+            )
+        except Exception:  # noqa: BLE001
+            pass
         self.close_stage(tenant_id)
         return {"ok": True, "accounts": self._friendly_account_list(tenant_id), "stage": self.get_stage_state(tenant_id)}
 
@@ -3761,8 +4376,8 @@ class WorkspaceCoordinator:
 
     def update_memory(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         cur = self.get_memory(tenant_id)
-        brand_voice = str(payload["brand_voice"] if "brand_voice" in payload else cur["brand_voice"]).strip()[:2000]
-        rules_md = str(payload["rules_md"] if "rules_md" in payload else cur["rules_md"]).strip()[:4000]
+        brand_voice = str(payload["brand_voice"] if "brand_voice" in payload else cur["brand_voice"]).strip()[:_BRAND_VOICE_MAX_CHARS]
+        rules_md = str(payload["rules_md"] if "rules_md" in payload else cur["rules_md"]).strip()[:_RULES_MAX_CHARS]
         webhook_raw = str(payload["webhook_url"] if "webhook_url" in payload else cur["webhook_url"]).strip()
         turbo_mode = (
             _coerce_bool(payload["turbo_mode"], default=bool(cur.get("turbo_mode", False)))
@@ -4055,7 +4670,7 @@ class WorkspaceCoordinator:
                 prompt_text = (
                     f"USER GOAL:\n{goal_txt[:1200] or '(not specified)'}\n\n"
                     f"BRAND VOICE:\n{brand_voice[:800] or '(default)'}\n\n"
-                    f"WORKSPACE RULES:\n{rules_md[:1600] or '(none)'}\n\n"
+                    f"WORKSPACE RULES:\n{rules_md[:_TURBO_RULES_PROMPT_CHARS] or '(none)'}\n\n"
                     f"TARGET SITE: {eff_site}\n"
                     f"ACTION KIND: {act_kind}\n"
                     f"{timing_note}"
@@ -4262,8 +4877,46 @@ class WorkspaceCoordinator:
             if not res:
                 raise PermissionError("巡航任务不存在")
             return {"ok": True, "pulses": self._friendly_pulses(tenant_id)}
-        site = str(payload.get("site") or "xiaohongshu.com").strip().lower()
-        prof_name = str(payload.get("account") or "").strip()
+        if act == "update":
+            mid = int(payload["id"])
+            existing = next((m for m in self.store.list_missions(tenant_id=tenant_id) if int(m["id"]) == mid), None)
+            if not existing:
+                raise PermissionError("巡航任务不存在")
+            kw: dict[str, Any] = {}
+            if payload.get("goal") is not None:
+                kw["goal"] = str(payload["goal"]).strip()
+            if payload.get("site") is not None:
+                kw["site"] = _normalize_site_host(str(payload["site"]))
+            if payload.get("account") or payload.get("profile"):
+                kw["profile"] = str(payload.get("account") or payload.get("profile")).strip()
+            if payload.get("interval_min") is not None:
+                iv_m = max(5, int(payload["interval_min"]))
+                kw["interval_min_s"] = iv_m * 60
+                kw["interval_max_s"] = int(iv_m * 1.45 * 60)
+            if payload.get("hour_start") is not None:
+                kw["active_hour_start"] = max(0, min(23, int(payload["hour_start"])))
+            if payload.get("hour_end") is not None:
+                kw["active_hour_end"] = max(1, min(24, int(payload["hour_end"])))
+            if payload.get("timezone_id") is not None and str(payload["timezone_id"]).strip():
+                kw["timezone_id"] = str(payload["timezone_id"]).strip()
+            if payload.get("max_steps_per_pulse") is not None or payload.get("max_steps") is not None:
+                raw_ms = payload.get("max_steps_per_pulse") if payload.get("max_steps_per_pulse") is not None else payload.get("max_steps")
+                kw["max_steps_per_pulse"] = max(5, min(80, int(raw_ms)))
+            if payload.get("mission_mode") is not None and str(payload["mission_mode"]).strip():
+                kw["mission_mode"] = str(payload["mission_mode"]).strip()
+            if "watchlist_id" in payload:
+                if payload["watchlist_id"] in (None, "", 0, "0"):
+                    kw["clear_watchlist_id"] = True
+                else:
+                    kw["watchlist_id"] = int(payload["watchlist_id"])
+            if payload.get("status") is not None and str(payload["status"]).strip():
+                kw["status"] = str(payload["status"]).strip()
+            updated = self.store.update_mission_config(mid, tenant_id=tenant_id, **kw)
+            if not updated:
+                raise PermissionError("巡航任务不存在")
+            return {"ok": True, "pulses": self._friendly_pulses(tenant_id), "accounts": self._friendly_account_list(tenant_id)}
+        site = _normalize_site_host(str(payload.get("site") or "xiaohongshu.com")) or "xiaohongshu.com"
+        prof_name = str(payload.get("account") or payload.get("profile") or "").strip()
         prof = self._ensure_profile(tenant_id, prof_name, site)
         goal = str(payload.get("goal") or "").strip()
         if not goal:
@@ -4271,6 +4924,18 @@ class WorkspaceCoordinator:
         iv_min = max(5, int(payload.get("interval_min") or 30))
         h0 = max(0, min(23, int(payload.get("hour_start") if payload.get("hour_start") is not None else 9)))
         h1 = max(1, min(24, int(payload.get("hour_end") if payload.get("hour_end") is not None else 22)))
+        roster_row = self.store.get_roster_account(tenant_id, prof.name) if hasattr(self.store, "get_roster_account") else None
+        eff_tz = (
+            str(payload.get("timezone_id") or "").strip()
+            or str((roster_row or {}).get("timezone_id") or "").strip()
+            or (prof.timezone_id if prof.timezone_id and prof.timezone_id != "UTC" else "")
+            or _default_tz_for_site(site)
+        )
+        raw_ms = payload.get("max_steps_per_pulse") if payload.get("max_steps_per_pulse") is not None else payload.get("max_steps")
+        max_steps = max(5, min(80, int(raw_ms if raw_ms is not None else 28)))
+        wl_raw = payload.get("watchlist_id")
+        wl_id = int(wl_raw) if wl_raw not in (None, "", 0, "0") else None
+        mission_mode = str(payload.get("mission_mode") or "radar_scout").strip() or "radar_scout"
         self.store.create_mission(
             tenant_id=tenant_id,
             profile=prof.name,
@@ -4280,10 +4945,1252 @@ class WorkspaceCoordinator:
             interval_max_s=int(iv_min * 1.45 * 60),
             active_hour_start=h0,
             active_hour_end=h1,
-            timezone_id=prof.timezone_id or "Asia/Shanghai",
+            timezone_id=eff_tz,
+            max_steps_per_pulse=max_steps,
+            mission_mode=mission_mode,
+            watchlist_id=wl_id,
             wake_immediately=False,
         )
         return {"ok": True, "pulses": self._friendly_pulses(tenant_id), "accounts": self._friendly_account_list(tenant_id)}
+
+    # =======================================================================
+    # v1.6 Growth Operations OS — 14 Canonical Coordinator Methods
+    # =======================================================================
+
+    # 1) Platform capabilities matrix
+    def get_platforms_capabilities(self) -> dict[str, Any]:
+        from .publish_engine import list_platform_capabilities
+        caps = list_platform_capabilities(getattr(self.engine, "site_pack_registry", None))
+        return {"ok": True, "platforms": caps}
+
+    # 2) Media asset upload / list / read (strict tenant `_ws_media/` containment)
+    def _ws_media_dir(self, tenant_id: str) -> Path:
+        base = (self.profile_store.root / str(tenant_id or "default") / "_ws_media").resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+    def _format_media_asset(self, row: dict[str, Any]) -> dict[str, Any]:
+        mid = str(row["media_id"])
+        clean = _strip_tenant_id(dict(row))
+        clean["url"] = f"/api/v1/workspace/media/{mid}"
+        clean["preview_url"] = f"/api/v1/workspace/media/{mid}"
+        return clean
+
+    def list_media(self, tenant_id: str, *, profile: str = "", limit: int = 100) -> dict[str, Any]:
+        eff_prof = str(profile or "").strip() or None
+        rows = self.store.list_media_assets(tenant_id, profile=eff_prof, limit=limit)
+        items = [self._format_media_asset(r) for r in rows]
+        return {"ok": True, "media": items, "items": items}
+
+    def upload_media(
+        self,
+        tenant_id: str,
+        filename: str,
+        raw_bytes: bytes,
+        mime_type: str = "",
+        *,
+        profile: str = "",
+        width: int = 0,
+        height: int = 0,
+        duration_s: float = 0.0,
+    ) -> dict[str, Any]:
+        if not raw_bytes:
+            raise ValueError("媒体文件为空")
+        if len(raw_bytes) > _MAX_WORKSPACE_MEDIA_BYTES:
+            raise ValueError(f"媒体文件超过 {_MAX_WORKSPACE_MEDIA_BYTES // (1024 * 1024)}MB 限制")
+        raw_name = str(filename or "upload.bin").replace("\\", "/").split("/")[-1].strip()
+        if not raw_name or raw_name in (".", "..") or ".." in raw_name:
+            raise PermissionError("非法文件名")
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name)[:120].strip("._") or "upload.bin"
+        ext = Path(safe_name).suffix.lower()
+        guessed_mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+        if not guessed_mime:
+            ext_map = {
+                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4",
+                ".webm": "video/webm", ".mov": "video/quicktime",
+            }
+            guessed_mime = ext_map.get(ext, "")
+        if guessed_mime not in _ALLOWED_MEDIA_MIMES:
+            raise ValueError(f"不支持的媒体类型: {guessed_mime or 'unknown'}")
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        eff_w = max(0, int(width or 0))
+        eff_h = max(0, int(height or 0))
+        if guessed_mime.startswith("image/"):
+            try:
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    eff_w, eff_h = int(img.width), int(img.height)
+            except Exception:  # noqa: BLE001
+                pass
+        media_dir = self._ws_media_dir(tenant_id)
+        stored_name = f"{secrets.token_hex(8)}_{safe_name}"
+        dest = (media_dir / stored_name).resolve()
+        if media_dir not in dest.parents:
+            raise PermissionError("非法媒体路径")
+        dest.write_bytes(raw_bytes)
+        asset = self.store.create_media_asset(
+            tenant_id=tenant_id,
+            profile=str(profile or "").strip(),
+            filename=safe_name,
+            rel_path=stored_name,
+            mime_type=guessed_mime,
+            size_bytes=len(raw_bytes),
+            width=eff_w,
+            height=eff_h,
+            duration_s=max(0.0, float(duration_s or 0.0)),
+            sha256=sha256_hex,
+        )
+        fmt = self._format_media_asset(asset)
+        return {"ok": True, "media": fmt, **fmt}
+
+    def read_media(self, tenant_id: str, media_id: str) -> tuple[bytes, str, str] | None:
+        mid = str(media_id or "").strip()
+        if not mid or "/" in mid or "\\" in mid or ".." in mid:
+            return None
+        asset = self.store.get_media_asset(mid, tenant_id=tenant_id)
+        if asset is None:
+            return None
+        rel = str(asset.get("rel_path") or "").replace("\\", "/").strip()
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            return None
+        media_dir = self._ws_media_dir(tenant_id)
+        target = (media_dir / rel).resolve()
+        if media_dir not in target.parents or not target.is_file():
+            return None
+        return target.read_bytes(), str(asset.get("mime_type") or "application/octet-stream"), str(asset.get("filename") or mid)
+
+    # 3) Publish preflight & golden slots
+    def preflight_publish(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from .publish_engine import preflight_publish_group
+        prof = str(payload.get("profile") or "").strip()
+        site = _normalize_site_host(str(payload.get("site") or "x.com")) or "x.com"
+        title = str(payload.get("title") or "")
+        nodes = _sanitize_nodes_media(list(payload.get("nodes") or []))
+        ps = dict(payload.get("platform_settings") or {})
+        auto_split = _coerce_bool(payload.get("auto_split_outlinks", True), default=True)
+        rr = self.store.get_roster_account(tenant_id, prof) if prof else None
+        tz_id = str(payload.get("timezone_id") or (rr or {}).get("timezone_id") or _default_tz_for_site(site))
+        quota = self._safe_daily_quota_snapshot(tenant_id, prof, site, tz_id=tz_id, roster_row=rr) if prof else None
+        sched_ts = _safe_parse_schedule_ts(payload.get("scheduled_at_ts") or payload.get("scheduled_at"), tz_id)
+        report = preflight_publish_group(
+            self.store,
+            tenant_id=tenant_id,
+            profile=prof,
+            site=site,
+            title=title,
+            nodes=nodes,
+            platform_settings=ps,
+            auto_split_outlinks=auto_split,
+            tz_id=tz_id,
+            daily_quota_preview={"used": quota["post_used"], "limit": quota["post_limit"], "timezone_id": tz_id} if quota else None,
+            scheduled_at_ts=sched_ts,
+            site_pack_registry=getattr(self.engine, "site_pack_registry", None),
+        )
+        clean = _strip_tenant_id(report)
+        return {"ok": True, "report": clean, **clean}
+
+    def _format_open_slots(self, raw_slots: list[dict[str, Any]], tz_id: str) -> list[dict[str, Any]]:
+        from datetime import datetime as _dt, timezone as _tz
+        from .publish_engine import _resolve_tz
+        tz_obj, resolved_tz = _resolve_tz(tz_id)
+        out: list[dict[str, Any]] = []
+        for sl in raw_slots:
+            ts = float(sl.get("scheduled_at_ts") or sl.get("ts") or 0.0)
+            local_dt = _dt.fromtimestamp(ts, tz=_tz.utc).astimezone(tz_obj)
+            label = str(sl.get("label") or local_dt.strftime("%m/%d %H:%M"))
+            out.append({
+                **sl,
+                "ts": ts,
+                "scheduled_at_ts": ts,
+                "iso": local_dt.isoformat(),
+                "label": label,
+                "timezone_id": str(sl.get("timezone_id") or resolved_tz),
+            })
+        return out
+
+    def get_publish_slots(
+        self,
+        tenant_id: str,
+        profile: str = "",
+        site: str = "",
+        count: int = 10,
+    ) -> dict[str, Any]:
+        from .publish_engine import default_slot_rules_for_site, resolve_next_open_slots
+        eff_prof = str(profile or "").strip()
+        rr = self.store.get_roster_account(tenant_id, eff_prof) if eff_prof else None
+        eff_site = _normalize_site_host(str(site or (rr or {}).get("site") or "x.com")) or "x.com"
+        eff_tz = str((rr or {}).get("timezone_id") or _default_tz_for_site(eff_site))
+        rules = self.store.list_publish_slot_rules(tenant_id, profile=eff_prof or f"__site__:{eff_site}")
+        if not rules and eff_prof:
+            rules = self.store.list_publish_slot_rules(tenant_id, profile=f"__site__:{eff_site}")
+        if not rules:
+            tpl = default_slot_rules_for_site(eff_site, tz_id=eff_tz)
+            rules = list(tpl.get("rules") or [])
+            eff_tz = str(tpl.get("timezone_id") or eff_tz)
+        elif rules[0].get("timezone_id"):
+            eff_tz = str(rules[0]["timezone_id"])
+        open_raw = resolve_next_open_slots(
+            self.store,
+            tenant_id=tenant_id,
+            profile=eff_prof or f"__site__:{eff_site}",
+            site=eff_site,
+            count=max(1, min(50, int(count or 10))),
+        )
+        open_fmt = self._format_open_slots(open_raw, eff_tz)
+        clean_rules = _strip_tenant_id(rules)
+        return {
+            "ok": True,
+            "profile": eff_prof,
+            "site": eff_site,
+            "timezone_id": eff_tz,
+            "rules": clean_rules,
+            "open_slots": open_fmt,
+            "next_slots": open_fmt,
+            "slots": open_fmt,
+            "next_slot": open_fmt[0] if open_fmt else None,
+        }
+
+    def save_publish_slots(
+        self,
+        tenant_id: str,
+        profile: str,
+        site: str = "",
+        timezone_id: str = "",
+        rules: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        eff_prof = str(profile or "").strip()
+        rr = self.store.get_roster_account(tenant_id, eff_prof) if eff_prof else None
+        eff_site = _normalize_site_host(str(site or (rr or {}).get("site") or "x.com")) or "x.com"
+        eff_tz = str(timezone_id or (rr or {}).get("timezone_id") or _default_tz_for_site(eff_site))
+        store_prof = eff_prof or f"__site__:{eff_site}"
+        self.store.replace_publish_slot_rules(
+            tenant_id,
+            store_prof,
+            list(rules or []),
+            site=eff_site,
+            timezone_id=eff_tz,
+        )
+        return self.get_publish_slots(tenant_id, profile=eff_prof, site=eff_site, count=10)
+
+    # 4) Publish groups CRUD & run controls
+    def _format_publish_group(self, grp: dict[str, Any] | None) -> dict[str, Any] | None:
+        if grp is None:
+            return None
+        clean = _strip_tenant_id(grp)
+        clean["id"] = clean.get("group_id")
+        clean.setdefault("jitter_minutes", 0)
+        return clean
+
+    def list_publish_groups(
+        self,
+        tenant_id: str,
+        *,
+        status: str = "",
+        profile: str = "",
+        site: str = "",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        st_arg = str(status or "").strip()
+        statuses = (st_arg,) if (st_arg and st_arg != "all") else None
+        rows = self.store.list_publish_groups(
+            tenant_id,
+            statuses=statuses,
+            profile=str(profile or "").strip(),
+            site=_normalize_site_host(site) if site else "",
+            limit=max(1, min(500, int(limit or 100))),
+        )
+        items = [self._format_publish_group(r) for r in rows]
+        counts = self._ops_counts(tenant_id)
+        return {"ok": True, "groups": items, "items": items, "counts": counts}
+
+    def create_publish_group(
+        self,
+        tenant_id: str,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        from .publish_engine import (
+            compute_request_hash,
+            preflight_publish_group,
+            resolve_next_open_slots,
+            run_publish_group_action,
+            split_outlinks_to_self_reply,
+        )
+        ik = str(idempotency_key or payload.get("idempotency_key") or "").strip()
+        idem_scope = f"{tenant_id}:publish_groups_create"
+        if ik:
+            req_hash = compute_request_hash({k: v for k, v in payload.items() if k != "idempotency_key"})
+            chk = self.store.check_or_reserve_idempotency_key(idem_scope, ik, req_hash)
+            if chk["state"] == "replay":
+                rep = chk.get("response") or {"ok": True}
+                if isinstance(rep, dict):
+                    rep = {**rep, "idempotent_replay": True}
+                return _strip_tenant_id(rep)
+            if chk["state"] in ("conflict", "in_flight"):
+                raise IdempotencyConflictError(
+                    f"Idempotency-Key {ik!r} 冲突或仍在处理中 ({chk['state']})"
+                )
+
+        try:
+            mode = str(payload.get("mode") or "draft").strip().lower()
+            if mode not in ("draft", "next_slot", "schedule_at", "publish_now"):
+                raise ValueError(f"不支持的发布模式: {mode!r}")
+            raw_profiles = payload.get("profiles")
+            profiles: list[str] = []
+            if isinstance(raw_profiles, list) and raw_profiles:
+                profiles = [str(p).strip() for p in raw_profiles if str(p).strip()]
+            elif payload.get("profile"):
+                profiles = [str(payload["profile"]).strip()]
+            if not profiles:
+                accts = self._friendly_account_list(tenant_id)
+                if accts:
+                    profiles = [str(accts[0]["id"])]
+                else:
+                    raise ValueError("请先连接至少一个账号")
+            profiles = list(dict.fromkeys(profiles))
+
+            raw_nodes = _sanitize_nodes_media(list(payload.get("nodes") or []))
+            if not raw_nodes and payload.get("content_text") is not None:
+                raw_nodes = _sanitize_nodes_media([{
+                    "seq_index": 0,
+                    "node_kind": "root",
+                    "reply_anchor": "none",
+                    "delay_s": 0,
+                    "content_text": str(payload.get("content_text") or ""),
+                    "media_paths": list(payload.get("media_paths") or []),
+                }])
+            auto_split = _coerce_bool(payload.get("auto_split_outlinks", True), default=True)
+            title = str(payload.get("title") or "").strip()
+            topics = list(payload.get("topics") or []) if isinstance(payload.get("topics"), list) else []
+            ps = dict(payload.get("platform_settings") or {})
+            source = str(payload.get("source") or "workspace").strip() or "workspace"
+            flow_id = str(payload.get("flow_id") or (f"fl_{secrets.token_hex(6)}" if len(profiles) > 1 else "")).strip()
+            created_groups: list[dict[str, Any]] = []
+            first_task_id: int | None = None
+            first_stage: dict[str, Any] | None = None
+            last_report: dict[str, Any] | None = None
+
+            for prof in profiles:
+                rr = self.store.get_roster_account(tenant_id, prof)
+                site = _normalize_site_host(str(payload.get("site") or (rr or {}).get("site") or "x.com")) or "x.com"
+                tz_id = str(payload.get("timezone_id") or (rr or {}).get("timezone_id") or _default_tz_for_site(site))
+                nodes_eff = [dict(n) for n in raw_nodes]
+                if auto_split and mode != "draft" and _is_x_twitter_site(site):
+                    split_res = split_outlinks_to_self_reply(nodes_eff, delay_s=60)
+                    if isinstance(split_res, dict) and isinstance(split_res.get("nodes"), list):
+                        nodes_eff = split_res["nodes"]
+                sched_ts: float | None = None
+                slot_key = ""
+                init_status = "draft"
+                if mode == "schedule_at":
+                    sched_ts = _safe_parse_schedule_ts(payload.get("scheduled_at_ts") or payload.get("scheduled_at"), tz_id)
+                    if sched_ts is None:
+                        raise ValueError("schedule_at 模式必须提供发布时间 scheduled_at")
+                    init_status = "scheduled"
+                elif mode == "next_slot":
+                    slots = resolve_next_open_slots(self.store, tenant_id=tenant_id, profile=prof, site=site, count=1)
+                    if slots:
+                        sched_ts = float(slots[0].get("scheduled_at_ts") or slots[0].get("ts") or (time.time() + 1800))
+                        slot_key = str(slots[0].get("slot_key") or "")
+                    else:
+                        sched_ts = time.time() + 1800.0
+                    init_status = "scheduled"
+                elif mode == "publish_now":
+                    init_status = "queued"
+
+                report = preflight_publish_group(
+                    self.store,
+                    tenant_id=tenant_id,
+                    profile=prof,
+                    site=site,
+                    title=title,
+                    nodes=nodes_eff,
+                    platform_settings=ps,
+                    auto_split_outlinks=auto_split,
+                    tz_id=tz_id,
+                    scheduled_at_ts=sched_ts,
+                    site_pack_registry=getattr(self.engine, "site_pack_registry", None),
+                )
+                last_report = _strip_tenant_id(report)
+                if mode != "draft" and not report["publishable"]:
+                    raise ValueError(
+                        "发布预检未通过: " + "；".join(str(b.get("message") or b.get("code")) for b in report["hard_blockers"])
+                    )
+                grp = self.store.create_publish_group(
+                    tenant_id=tenant_id,
+                    profile=prof,
+                    site=site,
+                    nodes=nodes_eff,
+                    flow_id=flow_id,
+                    publisher_route=str(payload.get("publisher_route") or "auto"),
+                    status=init_status,
+                    title=title or str((nodes_eff[0] if nodes_eff else {}).get("content_text") or "")[:64],
+                    topics=topics,
+                    platform_settings=ps,
+                    scheduled_at_ts=sched_ts,
+                    slot_key=slot_key,
+                    timezone_id=tz_id,
+                    auto_split_outlinks=auto_split,
+                    preflight=report,
+                    source=source,
+                    thread_id=int(payload["thread_id"]) if payload.get("thread_id") is not None else None,
+                )
+                if mode == "publish_now":
+                    run_res = run_publish_group_action(self.engine, tenant_id, grp["group_id"], "publish_now")
+                    if run_res.get("group"):
+                        grp = run_res["group"]
+                    tid_run = run_res.get("task_id")
+                    if tid_run and first_task_id is None:
+                        first_task_id = int(tid_run)
+                        att = self.attach_stage_to_task(tenant_id, first_task_id, context_label=f"队列 · {grp['group_id']}")
+                        first_stage = att.get("stage")
+                created_groups.append(self._format_publish_group(grp))
+
+            counts = self._ops_counts(tenant_id)
+            primary_grp = created_groups[0] if created_groups else None
+            if primary_grp is not None:
+                self.publish_ops_event(tenant_id, "publish_updated", {"group": primary_grp, "counts": {"queue_scheduled": counts["queue_scheduled"]}})
+            resp_out: dict[str, Any] = {
+                "ok": True,
+                "flow_id": flow_id,
+                "group": primary_grp,
+                "groups": created_groups,
+                "preflight": last_report,
+                "counts": counts,
+            }
+            if first_task_id is not None:
+                resp_out["task_id"] = first_task_id
+            if first_stage is not None:
+                resp_out["stage"] = first_stage
+            if ik:
+                self.store.finalize_idempotency_key(idem_scope, ik, response_status=200, response_body=resp_out)
+            return resp_out
+        except Exception as exc:
+            if ik:
+                try:
+                    self.store.finalize_idempotency_key(idem_scope, ik, response_status=400, response_body={"ok": False, "error": str(exc)})
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+
+    def update_publish_group(self, tenant_id: str, group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        existing = self.store.get_publish_group(group_id, tenant_id=tenant_id)
+        if existing is None:
+            raise KeyError(f"publish_group not found: {group_id}")
+        tz_id = str(payload.get("timezone_id") or existing.get("timezone_id") or _default_tz_for_site(str(existing.get("site") or "")))
+        kw: dict[str, Any] = {}
+        for k in ("title", "topics", "platform_settings", "publisher_route", "timezone_id", "auto_split_outlinks"):
+            if k in payload and payload[k] is not None:
+                kw[k] = payload[k]
+        if "scheduled_at_ts" in payload or "scheduled_at" in payload:
+            sched_ts = _safe_parse_schedule_ts(payload.get("scheduled_at_ts") if "scheduled_at_ts" in payload else payload.get("scheduled_at"), tz_id)
+            if sched_ts is not None:
+                kw["scheduled_at_ts"] = sched_ts
+                kw["slot_key"] = ""
+        if "nodes" in payload and isinstance(payload["nodes"], list):
+            kw["nodes"] = _sanitize_nodes_media(payload["nodes"])
+        updated = self.store.update_publish_group(group_id, tenant_id=tenant_id, **kw)
+        if updated is None:
+            raise KeyError(f"publish_group not found: {group_id}")
+        fmt = self._format_publish_group(updated)
+        counts = self._ops_counts(tenant_id)
+        self.publish_ops_event(tenant_id, "publish_updated", {"group": fmt, "counts": {"queue_scheduled": counts["queue_scheduled"]}})
+        return {"ok": True, "group": fmt, "counts": counts}
+
+    def delete_publish_group(self, tenant_id: str, group_id: str) -> dict[str, Any]:
+        deleted = self.store.soft_delete_publish_group(group_id, tenant_id=tenant_id, reason="deleted_by_user")
+        if deleted is None:
+            raise KeyError(f"publish_group not found: {group_id}")
+        fmt = self._format_publish_group(deleted)
+        counts = self._ops_counts(tenant_id)
+        self.publish_ops_event(tenant_id, "publish_updated", {"group": fmt, "counts": {"queue_scheduled": counts["queue_scheduled"]}})
+        return {"ok": True, "group": fmt, "counts": counts}
+
+    def run_publish_group(
+        self,
+        tenant_id: str,
+        group_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        from .publish_engine import compute_request_hash, resolve_next_open_slots, run_publish_group_action
+        p = dict(payload or {})
+        act = str(action or p.get("action") or "").strip().lower()
+        existing = self.store.get_publish_group(group_id, tenant_id=tenant_id)
+        if existing is None:
+            raise KeyError(f"publish_group not found: {group_id}")
+        ik = str(idempotency_key or p.get("idempotency_key") or "").strip()
+        idem_scope = f"{tenant_id}:publish_group_run:{group_id}"
+        if ik:
+            req_hash = compute_request_hash({"action": act, **p})
+            chk = self.store.check_or_reserve_idempotency_key(idem_scope, ik, req_hash)
+            if chk["state"] == "replay":
+                rep = chk.get("response") or {"ok": True}
+                if isinstance(rep, dict):
+                    rep = {**rep, "idempotent_replay": True}
+                return _strip_tenant_id(rep)
+            if chk["state"] in ("conflict", "in_flight"):
+                raise IdempotencyConflictError(f"Idempotency-Key {ik!r} 冲突或处理中")
+
+        sched_ts: float | None = None
+        if act == "reschedule":
+            tz_id = str(p.get("timezone_id") or existing.get("timezone_id") or _default_tz_for_site(str(existing.get("site") or "")))
+            if str(p.get("mode") or "").lower() == "next_slot":
+                slots = resolve_next_open_slots(
+                    self.store,
+                    tenant_id=tenant_id,
+                    profile=str(existing["profile"]),
+                    site=str(existing["site"]),
+                    count=1,
+                )
+                sched_ts = float(slots[0].get("scheduled_at_ts") or slots[0].get("ts")) if slots else (time.time() + 1800.0)
+            else:
+                sched_ts = _safe_parse_schedule_ts(p.get("scheduled_at_ts") or p.get("scheduled_at"), tz_id)
+
+        res = run_publish_group_action(
+            self.engine,
+            tenant_id,
+            group_id,
+            act,
+            scheduled_at_ts=sched_ts,
+            release_url=str(p.get("release_url") or ""),
+            release_id=str(p.get("release_id") or ""),
+        )
+        if not res.get("ok"):
+            err_out = _strip_tenant_id(res)
+            if ik:
+                self.store.finalize_idempotency_key(idem_scope, ik, response_status=400, response_body=err_out)
+            raise ValueError(str(err_out.get("message") or err_out.get("error") or "执行失败"))
+
+        fmt_grp = self._format_publish_group(res.get("group"))
+        tid_run = res.get("task_id")
+        stage_obj: dict[str, Any] | None = None
+        if act in ("publish_now", "resume_failed", "force_republish_after_check") and tid_run:
+            att = self.attach_stage_to_task(tenant_id, int(tid_run), context_label=f"队列 · {act}")
+            stage_obj = att.get("stage")
+        counts = self._ops_counts(tenant_id)
+        if fmt_grp is not None:
+            self.publish_ops_event(tenant_id, "publish_updated", {"group": fmt_grp, "counts": {"queue_scheduled": counts["queue_scheduled"]}})
+        out: dict[str, Any] = {
+            "ok": True,
+            "action": act,
+            "group": fmt_grp,
+            "counts": counts,
+        }
+        if tid_run is not None:
+            out["task_id"] = int(tid_run)
+        if stage_obj is not None:
+            out["stage"] = stage_obj
+        for extra_k in ("resumed_node_id", "skipped_published_nodes", "preflight", "dispatched"):
+            if extra_k in res and res[extra_k] is not None:
+                out[extra_k] = _strip_tenant_id(res[extra_k])
+        if ik:
+            self.store.finalize_idempotency_key(idem_scope, ik, response_status=200, response_body=out)
+        return out
+
+    # 5) Leads inbox & Sniper Reply actions
+    def _format_lead(self, row: dict[str, Any]) -> dict[str, Any]:
+        clean = _strip_tenant_id(dict(row))
+        clean["profile"] = clean.get("assigned_profile") or ""
+        return clean
+
+    def list_leads_inbox(
+        self,
+        tenant_id: str,
+        *,
+        stage: str = "",
+        site: str = "",
+        account: str = "",
+        min_score: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        st_arg = str(stage or "").strip()
+        if st_arg == "all":
+            st_arg = ""
+        rows = self.store.list_leads(
+            tenant_id,
+            stage=("" if st_arg == "pending" else st_arg),
+            site=_normalize_site_host(site) if site else "",
+            account=str(account or "").strip(),
+            min_score=int(min_score or 0),
+            limit=max(1, min(500, int(limit or 100))),
+        )
+        if st_arg == "pending":
+            rows = [r for r in rows if str(r.get("stage") or "") in _PENDING_LEAD_STAGES]
+        raw_counts = self.store.count_leads_by_stage(tenant_id)
+        pending = self._count_pending_leads(tenant_id)
+        counts = {**raw_counts, "pending": pending}
+        return {"ok": True, "leads": [self._format_lead(r) for r in rows], "counts": counts}
+
+    def act_on_lead(
+        self,
+        tenant_id: str,
+        lead_id: int,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        p = dict(payload or {})
+        act = str(action or p.get("action") or "").strip().lower()
+        lead = self.store.get_lead(int(lead_id), tenant_id=tenant_id)
+        if lead is None:
+            raise KeyError(f"lead not found: {lead_id}")
+        now_ts = time.time()
+        task_id_out: int | None = None
+        stage_out: dict[str, Any] | None = None
+
+        if act == "approve_reply":
+            reply_text = str(p.get("reply_text") if p.get("reply_text") is not None else lead.get("reply_draft") or "").strip()
+            if not reply_text:
+                raise ValueError("回复内容不能为空")
+            site = str(lead.get("site") or "x.com")
+            prof = str(p.get("account") or p.get("profile") or lead.get("assigned_profile") or "").strip()
+            if not prof:
+                accts = [a for a in self._friendly_account_list(tenant_id) if _normalize_site_host(a["site"]) == _normalize_site_host(site)]
+                if not accts:
+                    accts = self._friendly_account_list(tenant_id)
+                if not accts:
+                    raise ValueError("请先连接一个可用账号")
+                prof = str(accts[0]["id"])
+            author = str(lead.get("author_handle") or "").strip()
+            if author:
+                last_ts = self.store.last_author_interaction_ts(tenant_id, prof, author)
+                if last_ts is not None and (now_ts - float(last_ts)) < 24 * 3600:
+                    raise ValueError(f"作者 {author} 仍在 24h 冷却保护期内，暂不重复触达")
+            rr = self.store.get_roster_account(tenant_id, prof)
+            tz_id = str((rr or {}).get("timezone_id") or _default_tz_for_site(site))
+            quota = self._safe_daily_quota_snapshot(tenant_id, prof, site, tz_id=tz_id, roster_row=rr)
+            if quota["reply_limit"] > 0 and quota["reply_used"] >= quota["reply_limit"]:
+                raise ValueError(f"已达到今日回复配额上限 ({quota['reply_used']}/{quota['reply_limit']})")
+            mode = str(p.get("mode") or "now").strip().lower()
+            target_url = str(lead.get("source_url") or "")
+            goal = f"前往 {target_url or site} 回复 {author or '目标帖子'}，严格原样发送以下专业回复：{reply_text}"
+            not_before = now_ts + 300.0 if mode == "queue" else now_ts
+            task_id_out = self.store.enqueue(
+                goal,
+                prof,
+                site=site,
+                tenant_id=tenant_id,
+                not_before_ts=not_before,
+                task_params={"start_url": target_url, "lead_id": int(lead_id), "reply_text": reply_text},
+            )
+            self.store.record_rate_event(
+                tenant_id=tenant_id,
+                profile=prof,
+                action_kind="reply",
+                site=site,
+                target_key=str(lead.get("target_key") or target_url),
+                author_handle=author,
+                task_id=task_id_out,
+                created_ts=now_ts,
+            )
+            from datetime import datetime as _dt, timezone as _tz
+            updated = self.store.update_lead_stage(
+                int(lead_id),
+                "replied",
+                tenant_id=tenant_id,
+                reply_draft=reply_text,
+                sniper_task_id=task_id_out,
+                replied_at=_dt.now(_tz.utc).isoformat(timespec="seconds"),
+                clear_snooze=True,
+                note=f"approved ({mode})",
+                actor="user",
+            )
+            if mode == "now":
+                att = self.attach_stage_to_task(tenant_id, task_id_out, context_label=f"线索 #{lead_id} · 狙击回复")
+                stage_out = att.get("stage")
+        elif act == "snooze":
+            hours = max(0.5, min(168.0, float(p.get("snooze_hours") or 4.0)))
+            updated = self.store.update_lead_stage(
+                int(lead_id),
+                "snoozed",
+                tenant_id=tenant_id,
+                snoozed_until=now_ts + hours * 3600.0,
+                note=f"snoozed {hours:g}h",
+                actor="user",
+            )
+        elif act == "dismiss":
+            updated = self.store.update_lead_stage(int(lead_id), "dismissed", tenant_id=tenant_id, note="dismissed", actor="user")
+        elif act == "restore":
+            restore_st = str(p.get("stage") or "reply_drafted").strip()
+            if restore_st in ("dismissed", "snoozed", ""):
+                restore_st = "reply_drafted"
+            updated = self.store.update_lead_stage(
+                int(lead_id),
+                restore_st,
+                tenant_id=tenant_id,
+                clear_snooze=True,
+                note="restored",
+                actor="user",
+            )
+        elif act == "regenerate_draft":
+            author = str(lead.get("author_handle") or "there")
+            snip = re.sub(r"\s+", " ", str(lead.get("snippet") or lead.get("title") or "")).strip()[:80]
+            promo_ok = bool(lead.get("promo_allowed"))
+            if _is_x_twitter_site(str(lead.get("site") or "")):
+                draft = (
+                    f"Good point on \"{snip[:48]}\". One pattern worth checking is separating the baseline "
+                    f"metric from the trailing change so readers can verify it quickly."
+                )
+            else:
+                draft = (
+                    f"围绕你提到的「{snip[:42]}」，建议先拆出前后对比数据再下结论，实操排查会更稳。"
+                    + ("我们这边刚好沉淀了同类对照模板，需要可发你参考。" if promo_ok else "")
+                )
+            updated = self.store.update_lead_stage(
+                int(lead_id),
+                "reply_drafted",
+                tenant_id=tenant_id,
+                reply_draft=draft,
+                note="regenerated draft",
+                actor="agent",
+            )
+        elif act == "set_stage":
+            target_st = str(p.get("stage") or "").strip()
+            valid_stages = {"new", "captured", "reply_drafted", "drafted", "snoozed", "replied", "mutual_or_engaged", "dm_opened", "won", "dismissed"}
+            if target_st not in valid_stages:
+                raise ValueError(f"无效线索阶段: {target_st!r}")
+            updated = self.store.update_lead_stage(int(lead_id), target_st, tenant_id=tenant_id, note="manual stage", actor="user")
+        else:
+            raise ValueError(f"不支持的线索动作: {act!r}")
+
+        fmt_lead = self._format_lead(updated or lead)
+        raw_counts = self.store.count_leads_by_stage(tenant_id)
+        pending = self._count_pending_leads(tenant_id)
+        self.publish_ops_event(tenant_id, "leads_updated", {"lead": fmt_lead, "counts": {"leads_pending": pending}})
+        out: dict[str, Any] = {"ok": True, "lead": fmt_lead, "counts": {**raw_counts, "pending": pending}}
+        if task_id_out is not None:
+            out["task_id"] = task_id_out
+        if stage_out is not None:
+            out["stage"] = stage_out
+        return out
+
+    # 6) Watchlists CRUD
+    def list_watchlists(
+        self,
+        tenant_id: str,
+        *,
+        site: str = "",
+        profile: str | None = None,
+        tier: str = "",
+        enabled_only: bool = False,
+    ) -> dict[str, Any]:
+        rows = self.store.list_watchlists(tenant_id, site=site, profile=profile, tier=tier, enabled_only=enabled_only)
+        return {"ok": True, "watchlists": _strip_tenant_id(rows)}
+
+    def manage_watchlist(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        act = str(payload.get("action") or "create").strip().lower()
+        wl_out: dict[str, Any] | None = None
+        if act == "create":
+            wl_out = self.store.create_watchlist(
+                tenant_id=tenant_id,
+                site=str(payload.get("site") or "x.com"),
+                tier=str(payload.get("tier") or "tier2_peer"),
+                label=str(payload.get("label") or ""),
+                target_url=str(payload.get("target_url") or ""),
+                profile=str(payload.get("profile") or ""),
+                handles=list(payload.get("handles") or []),
+                keywords=list(payload.get("keywords") or []),
+                negative_terms=list(payload.get("negative_terms") or []),
+                max_age_min=int(payload["max_age_min"]) if payload.get("max_age_min") is not None else None,
+                author_cooldown_hours=int(payload["author_cooldown_hours"]) if payload.get("author_cooldown_hours") is not None else None,
+                auto_pilot_min_score=int(payload.get("auto_pilot_min_score") or 88),
+            )
+        elif act == "update":
+            wid = int(payload["id"])
+            upd_fields = {k: payload[k] for k in ("site", "tier", "label", "target_url", "profile", "handles", "keywords", "negative_terms", "max_age_min", "author_cooldown_hours", "auto_pilot_min_score", "enabled") if k in payload}
+            wl_out = self.store.update_watchlist(wid, tenant_id=tenant_id, **upd_fields)
+            if wl_out is None:
+                raise KeyError(f"watchlist not found: {wid}")
+        elif act == "delete":
+            wid = int(payload["id"])
+            if not self.store.delete_watchlist(wid, tenant_id=tenant_id):
+                raise KeyError(f"watchlist not found: {wid}")
+        else:
+            raise ValueError(f"不支持的观察名单动作: {act!r}")
+        rows = _strip_tenant_id(self.store.list_watchlists(tenant_id))
+        return {"ok": True, "watchlist": _strip_tenant_id(wl_out) if wl_out else None, "watchlists": rows}
+
+    # 7) Pulse runs & immediate single-pulse trigger
+    def list_pulse_runs(
+        self,
+        tenant_id: str,
+        *,
+        mission_id: int | None = None,
+        profile: str = "",
+        status: str = "",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        rows = self.store.list_pulse_runs(
+            tenant_id,
+            mission_id=mission_id,
+            profile=str(profile or "").strip(),
+            status=str(status or "").strip(),
+            limit=max(1, min(200, int(limit or 50))),
+        )
+        clean_runs = _strip_tenant_id(rows)
+        failed_cnt = sum(1 for r in clean_runs if str(r.get("status") or "") in ("failed", "blocked"))
+        return {"ok": True, "runs": clean_runs, "sitreps": clean_runs, "counts": {"failed": failed_cnt, "total": len(clean_runs)}}
+
+    def run_pulse_now(self, tenant_id: str, mission_id: int) -> dict[str, Any]:
+        mid = int(mission_id)
+        mission = next((m for m in self.store.list_missions(tenant_id=tenant_id) if int(m["id"]) == mid), None)
+        if mission is None:
+            raise KeyError(f"mission not found: {mid}")
+        tid_run: int | None = None
+        run_row: dict[str, Any] | None = None
+        if hasattr(self.engine, "run_mission_now"):
+            res = self.engine.run_mission_now(mid, tenant_id=tenant_id)
+            if isinstance(res, dict):
+                tid_run = int(res["task_id"]) if res.get("task_id") is not None else None
+                run_row = _strip_tenant_id(res["run"]) if isinstance(res.get("run"), dict) else None
+            elif isinstance(res, int):
+                tid_run = res
+        if tid_run is None:
+            prof_name = str(mission.get("profile") or "")
+            site_m = str(mission.get("site") or "x.com")
+            max_steps = int(mission.get("max_steps_per_pulse") or 28)
+            start_url = _home_url_for_site(site_m)
+            if mission.get("watchlist_id"):
+                wl = self.store.get_watchlist(int(mission["watchlist_id"]), tenant_id=tenant_id)
+                if wl and wl.get("target_url"):
+                    start_url = str(wl["target_url"])
+            elif prof_name and self.profile_store.exists(prof_name, tenant_id=tenant_id):
+                prof_obj = self.profile_store.load(prof_name, tenant_id=tenant_id)
+                if prof_obj.start_url and not _is_login_start_url(prof_obj.start_url):
+                    start_url = prof_obj.start_url
+            t_params = {
+                "start_url": start_url,
+                "mission_id": mid,
+                "mission_mode": str(mission.get("mission_mode") or "radar_scout"),
+                "watchlist_id": mission.get("watchlist_id"),
+                "max_steps": max_steps,
+                "manual_run_now": True,
+            }
+            tid_run = self.store.enqueue(
+                str(mission.get("goal") or ""),
+                prof_name,
+                site=site_m,
+                tenant_id=tenant_id,
+                task_params=t_params,
+            )
+            run_row = _strip_tenant_id(self.store.create_pulse_run(
+                tenant_id=tenant_id,
+                mission_id=mid,
+                task_id=tid_run,
+                profile=prof_name,
+                site=site_m,
+                run_mode=str(mission.get("mission_mode") or "radar_scout"),
+            ))
+        if run_row is None and tid_run is not None:
+            existing_runs = self.store.list_pulse_runs(tenant_id, mission_id=mid, limit=5)
+            matched = next((r for r in existing_runs if r.get("task_id") == tid_run), None)
+            if matched is not None:
+                run_row = _strip_tenant_id(matched)
+            else:
+                run_row = _strip_tenant_id(self.store.create_pulse_run(
+                    tenant_id=tenant_id,
+                    mission_id=mid,
+                    task_id=tid_run,
+                    profile=str(mission.get("profile") or ""),
+                    site=str(mission.get("site") or "x.com"),
+                    run_mode=str(mission.get("mission_mode") or "radar_scout"),
+                ))
+        att = self.attach_stage_to_task(tenant_id, tid_run, context_label=f"巡航 #{mid} · 实时监控")
+        counts = self._ops_counts(tenant_id)
+        if run_row is not None:
+            self.publish_ops_event(tenant_id, "pulse_run_updated", {"run": run_row, "counts": {"pulses_failed": counts["pulses_failed"]}})
+        pulse_view = next((p for p in self._friendly_pulses(tenant_id) if int(p["id"]) == mid), None)
+        return {"ok": True, "task_id": tid_run, "run": run_row, "stage": att.get("stage"), "pulse": pulse_view}
+
+    # 8) Telemetry KPIs, single-post verify & winner remake
+    def get_telemetry(
+        self,
+        tenant_id: str,
+        *,
+        days: int = 7,
+        site: str = "",
+        profile: str = "",
+        winner_only: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        rows = self.store.list_interactions_telemetry(
+            tenant_id,
+            site=_normalize_site_host(site) if site else "",
+            profile=str(profile or "").strip(),
+            days=max(1, min(365, int(days or 7))),
+            winner_only=bool(winner_only),
+            limit=max(1, min(500, int(limit or 100))),
+        )
+        posts: list[dict[str, Any]] = []
+        checked_cnt = 0
+        alive_cnt = 0
+        total_views = 0
+        total_likes = 0
+        total_bookmarks = 0
+        total_replies = 0
+        winners = 0
+        for r in rows:
+            item = _strip_tenant_id(dict(r))
+            item["content_preview"] = str(item.get("reply_text") or item.get("target_url") or "")
+            ls = str(item.get("live_status") or "").strip().lower()
+            if ls in _TELEMETRY_CHECKED_STATUSES:
+                checked_cnt += 1
+                if ls in _TELEMETRY_ALIVE_STATUSES:
+                    alive_cnt += 1
+            total_views += int(item.get("views_count") or 0)
+            total_likes += int(item.get("likes_count") or 0)
+            total_bookmarks += int(item.get("bookmarks_count") or 0)
+            total_replies += int(item.get("replies_count") or 0)
+            if item.get("winner_flag"):
+                winners += 1
+            posts.append(item)
+        pub_n = len(posts)
+        survival_pct: float | None = round(100.0 * alive_cnt / checked_cnt, 1) if checked_cnt > 0 else None
+        kpis = {
+            "published_7d": pub_n,
+            "posts_7d": pub_n,
+            "checked_count": checked_cnt,
+            "alive_count": alive_cnt,
+            "survival_rate": survival_pct,
+            "total_views": total_views,
+            "total_likes": total_likes,
+            "total_bookmarks": total_bookmarks,
+            "total_replies": total_replies,
+            "winner_count": winners,
+        }
+        return {"ok": True, "kpis": kpis, "summary": kpis, "posts": posts, "rows": posts}
+
+    def verify_telemetry_post(self, tenant_id: str, interaction_id: int) -> dict[str, Any]:
+        iid = int(interaction_id)
+        rows = self.store.list_interactions_telemetry(tenant_id, days=365, limit=500)
+        row = next((r for r in rows if int(r["id"]) == iid), None)
+        if row is None:
+            raise KeyError(f"interaction not found: {iid}")
+        prof = str(row.get("profile") or "")
+        site = str(row.get("site") or "x.com")
+        t_url = str(row.get("target_url") or "")
+        self.store.enqueue_verification_job(
+            tenant_id=tenant_id,
+            interaction_id=iid,
+            publish_group_id=str(row.get("publish_group_id") or ""),
+            publish_node_id=str(row.get("publish_node_id") or ""),
+            profile=prof,
+            site=site,
+            target_url=t_url,
+            stage="T+2h_early_screen",
+            mode="creator_manage_ocr",
+            due_ts=time.time(),
+        )
+        tid_v = self.store.enqueue(
+            f"打开 {t_url or site} 只读核验帖子存活状态与浏览/点赞/收藏/回复数据，不做任何修改。",
+            prof,
+            site=site,
+            tenant_id=tenant_id,
+            task_params={"start_url": t_url or _home_url_for_site(site), "max_steps": 8, "verify_interaction_id": iid},
+        )
+        post_clean = _strip_tenant_id({**row, "content_preview": str(row.get("reply_text") or t_url)[:140]})
+        self.publish_ops_event(tenant_id, "telemetry_updated", {"post": post_clean})
+        return {"ok": True, "task_id": tid_v, "post": post_clean}
+
+    def remake_from_winner(self, tenant_id: str, interaction_id: int, *, profile: str = "") -> dict[str, Any]:
+        iid = int(interaction_id)
+        rows = self.store.list_interactions_telemetry(tenant_id, days=365, limit=500)
+        row = next((r for r in rows if int(r["id"]) == iid), None)
+        if row is None:
+            raise KeyError(f"interaction not found: {iid}")
+        site = str(row.get("site") or "x.com")
+        eff_prof = str(profile or row.get("profile") or "").strip()
+        src_text = str(row.get("reply_text") or "").strip()
+        source_hook = _word_trunc(src_text.splitlines()[0], 120) if src_text else str(row.get("target_url") or "")
+        hook_ref = _word_trunc(source_hook, 72)
+        vc = generate_orthogonal_voice_card(tenant_id, f"remake:{iid}:{secrets.token_hex(2)}")
+        if _is_x_twitter_site(site):
+            draft_text = f"Follow-up angle on \"{hook_ref}\":\n\nWhat changed when we compared the latest quarter directly against the baseline?"
+            self_reply_hint = "Source note: add verified primary link here (+60s)."
+        else:
+            draft_text = f"换个角度拆解「{_word_trunc(source_hook, 48)}」：\n\n1. 先看核心反差指标\n2. 列出可复用的 3 步做法\n3. 补充这次新验证的结论"
+            self_reply_hint = "可在此补充数据来源或延展说明（+60s 自动首评）。"
+        nodes = [
+            {
+                "seq_index": 0,
+                "node_kind": "root",
+                "reply_anchor": "none",
+                "delay_s": 0,
+                "content_text": draft_text,
+                "media_paths": [],
+            },
+            {
+                "seq_index": 1,
+                "node_kind": "delayed_self_reply",
+                "reply_anchor": "root",
+                "delay_s": 60,
+                "content_text": self_reply_hint,
+                "media_paths": [],
+            },
+        ]
+        rr = self.store.get_roster_account(tenant_id, eff_prof) if eff_prof else None
+        tz_id = str((rr or {}).get("timezone_id") or _default_tz_for_site(site))
+        grp = self.store.create_publish_group(
+            tenant_id=tenant_id,
+            profile=eff_prof or "default",
+            site=site,
+            nodes=nodes,
+            status="draft",
+            title=f"裂变：{_word_trunc(source_hook, 36)}",
+            timezone_id=tz_id,
+            source="remake",
+        )
+        fmt_grp = self._format_publish_group(grp)
+        counts = self._ops_counts(tenant_id)
+        self.publish_ops_event(tenant_id, "publish_updated", {"group": fmt_grp, "counts": {"queue_scheduled": counts["queue_scheduled"]}})
+        return {
+            "ok": True,
+            "group": fmt_grp,
+            "draft_text": draft_text,
+            "draft_posts": [draft_text],
+            "self_reply_hint": self_reply_hint,
+            "source_hook": source_hook,
+            "voice_card_angle": vc.get("opening_habit"),
+        }
+
+    # 9) Online account config (proxy, timezone, tier, daily quotas, device_label, publisher_mode)
+    def update_account_config(self, tenant_id: str, profile_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        pname = str(profile_name or "").strip()
+        if not pname or _is_internal_ws_profile(pname):
+            raise ValueError("无效账号标识")
+        rr = self.store.get_roster_account(tenant_id, pname)
+        exists_prof = self.profile_store.exists(pname, tenant_id=tenant_id)
+        if rr is None and not exists_prof:
+            raise KeyError(f"account not found: {pname}")
+        prof = self.profile_store.load(pname, tenant_id=tenant_id) if exists_prof else Profile(name=pname, tenant_id=tenant_id)
+        site = str((rr or {}).get("site") or (urlparse(prof.start_url).hostname if prof.start_url else "") or "generic")
+        raw_proxy = str(payload["proxy"] if "proxy" in payload else (payload["proxy_url"] if "proxy_url" in payload else (prof.proxy or (rr or {}).get("proxy_url") or ""))).strip()
+        if "proxy" in payload or "proxy_url" in payload:
+            prof.proxy = raw_proxy or None
+        if "timezone_id" in payload and str(payload["timezone_id"] or "").strip():
+            prof.timezone_id = str(payload["timezone_id"]).strip()
+        if "os_fingerprint" in payload and str(payload["os_fingerprint"] or "").strip() in ("macos", "windows", "linux"):
+            prof.os_fingerprint = str(payload["os_fingerprint"]).strip()
+        self.profile_store.save(prof, tenant_id=tenant_id)
+
+        eff_tz = str(payload.get("timezone_id") or prof.timezone_id or (rr or {}).get("timezone_id") or _default_tz_for_site(site))
+        eff_region = str(payload.get("region_pool") or (rr or {}).get("region_pool") or ("CN" if _normalize_site_host(site) in _CN_SITES else "GLOBAL"))
+        erisk = self._safe_assess_egress_risk(site, proxy_url=raw_proxy, timezone_id=eff_tz, region_pool=eff_region)
+
+        rc_kw: dict[str, Any] = {
+            "proxy_url": raw_proxy,
+            "timezone_id": eff_tz,
+            "egress_risk": erisk,
+            "region_pool": eff_region,
+            "site": site,
+            "create_if_missing": True,
+        }
+        if payload.get("label") is not None:
+            rc_kw["handle"] = str(payload["label"]).strip()[:64]
+        if payload.get("warmup_tier") is not None:
+            rc_kw["warmup_tier"] = _normalize_warmup_tier(payload["warmup_tier"])
+        for lim_k in ("daily_post_limit", "daily_reply_limit", "daily_follow_limit", "daily_dm_limit"):
+            if payload.get(lim_k) is not None:
+                rc_kw[lim_k] = max(0, min(500, int(payload[lim_k])))
+        if payload.get("device_label") is not None:
+            rc_kw["device_label"] = str(payload["device_label"]).strip()[:64]
+        if payload.get("publisher_mode") is not None:
+            rc_kw["publisher_mode"] = str(payload["publisher_mode"]).strip()
+        self.store.update_roster_config(tenant_id, pname, **rc_kw)
+        accounts = self._friendly_account_list(tenant_id)
+        updated_acct = next((a for a in accounts if a["id"] == pname), None)
+        quota = (updated_acct or {}).get("daily_quota") or self._safe_daily_quota_snapshot(tenant_id, pname, site, tz_id=eff_tz)
+        return {
+            "ok": True,
+            "account": updated_acct,
+            "accounts": accounts,
+            "egress_risk": erisk,
+            "daily_quota": quota,
+        }
+
+    # 10) Checkin batch summary & issuance
+    def get_checkin_batch_summary(self, tenant_id: str) -> dict[str, Any]:
+        accts = self._friendly_account_list(tenant_id)
+        roster_map = {r["profile"]: r for r in self.store.list_roster(tenant_id=tenant_id)}
+        pending: list[dict[str, Any]] = []
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for a in accts:
+            rr = roster_map.get(a["id"]) or {}
+            raw_stage = str(rr.get("stage") or "provisioned")
+            ttl_h = a.get("cookie_ttl_hours")
+            needs = (
+                raw_stage in ("needs_checkin", "logged_out", "needs_rescue", "initializing")
+                or (isinstance(ttl_h, (int, float)) and ttl_h <= 36.0)
+            )
+            if needs:
+                dev = str(a.get("device_label") or "默认设备").strip() or "默认设备"
+                item = {
+                    "profile": a["id"],
+                    "id": a["id"],
+                    "label": a["label"],
+                    "site": a["site"],
+                    "device_label": dev,
+                    "cookie_ttl_hours": ttl_h,
+                    "cookie_remaining_h": ttl_h,
+                    "reason": raw_stage if raw_stage in ("needs_checkin", "logged_out", "needs_rescue") else "expiring_soon",
+                }
+                pending.append(item)
+                groups.setdefault(dev, []).append(item)
+        return {"ok": True, "groups": groups, "accounts": pending, "pending": pending}
+
+    def create_checkin_batch(
+        self,
+        tenant_id: str,
+        *,
+        device_label: str = "",
+        profiles: list[str] | None = None,
+    ) -> dict[str, Any]:
+        summary = self.get_checkin_batch_summary(tenant_id)
+        wanted = {str(p).strip() for p in (profiles or []) if str(p).strip()}
+        accts_all = self._friendly_account_list(tenant_id)
+        selected: list[dict[str, Any]] = []
+        if wanted:
+            for a in accts_all:
+                if a["id"] in wanted:
+                    selected.append({
+                        "profile_name": a["id"],
+                        "site": a["site"],
+                        "device_label": str(device_label or a.get("device_label") or "默认设备"),
+                        "reason": "manual_batch_checkin",
+                    })
+        else:
+            for p_item in summary["pending"]:
+                if device_label and p_item["device_label"] != device_label:
+                    continue
+                selected.append({
+                    "profile_name": p_item["profile"],
+                    "site": p_item["site"],
+                    "device_label": p_item["device_label"],
+                    "reason": p_item["reason"],
+                })
+        if not selected and accts_all:
+            first_a = accts_all[0]
+            selected.append({
+                "profile_name": first_a["id"],
+                "site": first_a["site"],
+                "device_label": str(device_label or first_a.get("device_label") or "默认设备"),
+                "reason": "routine_checkin",
+            })
+        if not selected:
+            raise ValueError("当前没有可用于签发扫码批次的账号")
+        if device_label:
+            batch = _strip_tenant_id(self.engine.checkin.create_batch(
+                tenant_id=tenant_id,
+                device_label=device_label,
+                accounts=selected,
+            ))
+            batches = [batch]
+        else:
+            batches = _strip_tenant_id(self.engine.checkin.create_batches_by_device(
+                tenant_id=tenant_id,
+                accounts=selected,
+            ))
+        primary = batches[0] if batches else {}
+        btok = str(primary.get("batch_token") or "")
+        return {
+            "ok": True,
+            "batch_token": btok,
+            "checkin_url": str(primary.get("checkin_url") or (f"/checkin/{btok}" if btok else "")),
+            "accounts_count": len(selected),
+            "expires_at": primary.get("expires_at"),
+            "batches": batches,
+        }
+
+    # 11) Stage attach & background Ops task keyframes
+    def attach_stage_to_task(self, tenant_id: str, task_id: int, *, context_label: str = "") -> dict[str, Any]:
+        tid = int(task_id)
+        task = self.store.get(tid, tenant_id=tenant_id)
+        if task is None:
+            raise KeyError(f"task not found: {tid}")
+        pname = str(task.get("profile") or WS_DEFAULT_PROFILE)
+        site = str(task.get("site") or "generic")
+        raw_status = str(task.get("status") or "")
+        mode = "observing" if raw_status in ("queued", "running", "waiting_rescue") else "completed"
+        if raw_status == "waiting_rescue":
+            mode = "rescue"
+        r_tok = None
+        if raw_status == "waiting_rescue":
+            r_url = self.engine.rescue.rescue_url_for_task(tid)
+            if r_url and "/rescue/" in r_url:
+                r_tok = r_url.rsplit("/rescue/", 1)[1].strip("/")
+        st = _StageSession(
+            tenant_id=tenant_id,
+            profile_name=pname,
+            site=site,
+            mode=mode,
+            thread_id=None,
+            task_id=tid,
+            rescue_token=r_tok,
+            window_title=str(context_label or f"任务 #{tid}"),
+            outcome="done" if raw_status == "done" else ("error" if raw_status in ("failed", "blocked") else ""),
+        )
+        with self._lock:
+            self._stages[tenant_id] = st
+        stage_state = self.get_stage_state(tenant_id)
+        if context_label:
+            stage_state["context_label"] = str(context_label)
+        return {
+            "ok": True,
+            "stage": stage_state,
+            "keyframes": self.list_task_keyframes(tenant_id, tid),
+        }
+
+    def list_task_keyframes(self, tenant_id: str, task_id: int) -> list[dict[str, Any]]:
+        tid = int(task_id)
+        task = self.store.get(tid, tenant_id=tenant_id)
+        if task is None:
+            return []
+        kf_dir = (self.profile_store.root / str(tenant_id) / "_ws_keyframes" / f"task_{tid}").resolve()
+        out: list[dict[str, Any]] = []
+        if kf_dir.is_dir():
+            for fp in sorted(kf_dir.glob("kf_*.jpg")):
+                m = re.match(r"kf_(\d+)\.jpg$", fp.name)
+                if m:
+                    idx = int(m.group(1))
+                    out.append({"index": idx, "label": f"步骤 {idx}", "url": f"/api/v1/workspace/tasks/{tid}/keyframes/{idx}"})
+        if out:
+            return out[-48:]
+        # Fallback: check linked workspace thread keyframes if any
+        with self.store._read_ctx() as rc:
+            row = rc.execute(
+                "SELECT id FROM workspace_threads WHERE tenant_id=? AND active_task_id=? LIMIT 1",
+                (str(tenant_id), tid),
+            ).fetchone()
+        if row:
+            return self.list_thread_keyframes(int(row["id"]), tenant_id)
+        return []
+
+    def read_task_keyframe(self, tenant_id: str, task_id: int, kf_index: int) -> bytes:
+        tid = int(task_id)
+        if kf_index < 0 or kf_index > 999:
+            return b""
+        if self.store.get(tid, tenant_id=tenant_id) is None:
+            return b""
+        base = (self.profile_store.root / str(tenant_id) / "_ws_keyframes").resolve()
+        p = (base / f"task_{tid}" / f"kf_{int(kf_index):03d}.jpg").resolve()
+        if base in p.parents and p.is_file():
+            try:
+                return p.read_bytes()
+            except OSError:
+                return b""
+        with self.store._read_ctx() as rc:
+            row = rc.execute(
+                "SELECT id FROM workspace_threads WHERE tenant_id=? AND active_task_id=? LIMIT 1",
+                (str(tenant_id), tid),
+            ).fetchone()
+        if row:
+            return self.get_thread_keyframe_jpeg(int(row["id"]), tenant_id, kf_index)
+        return b""
 
 
 WorkspaceService = WorkspaceCoordinator

@@ -1,0 +1,48 @@
+{
+  "site": "x.com",
+  "version": "2026.12.2",
+  "rules": [
+    "普通账号单条正文按 X Weighted Length v3 计量不超过 280（URL 固定计 23，中日韩/全角/Emoji 计 2）；Premium 长帖限 4000。",
+    "主帖正文默认禁止直接放外链（降权 50%–90%）；请将溯源链接拆入 +60s 延迟首评（delayed_self_reply）。",
+    "单节点最多上传 4 张图片或 1 个视频/GIF，严禁图片与视频混装；单图推荐比例 3:4–2:1，视频 <=140s。",
+    "控制话题标签 <=1 个、Cashtag <=1 个；发帖后通过剪贴板与 OCR 采集真实 x.com/<handle>/status/<id> 链接作为后续首评锚点。"
+  ],
+  "guardrails": {
+    "max_body_len": 280,
+    "premium_max_body_len": 4000,
+    "article_max_body_len": 100000,
+    "url_weight": 23,
+    "max_images": 4,
+    "max_video_duration_s": 140,
+    "max_video_mb": 512,
+    "no_mixed_media": true,
+    "no_external_link_in_main_post": true,
+    "self_reply_delay_s": 60,
+    "max_hashtags": 1,
+    "max_cashtags": 1,
+    "reply_anchor_default": "prev",
+    "native_topic_field": false,
+    "home_url": "https://x.com/home",
+    "creator_url": "https://x.com/home",
+    "capture_publish_link_patterns": ["/status/"]
+  },
+  "capabilities": {
+    "display_name": "X (Twitter)",
+    "region": "GLOBAL",
+    "unit": "x_weighted_v3",
+    "max_body_len": 280,
+    "premium_max_body_len": 4000,
+    "max_title_len": 0,
+    "max_images": 4,
+    "require_media": false,
+    "supports_thread": true,
+    "supports_delayed_self_reply": true,
+    "supports_direct_api": true,
+    "unaudited_api_locks_private": false,
+    "recommended_publisher_mode": "auto",
+    "no_external_link_in_main_post": true,
+    "image_aspect_range": [0.75, 2.0],
+    "video_aspect_range": [0.333, 3.0],
+    "home_url": "https://x.com/home"
+  }
+}

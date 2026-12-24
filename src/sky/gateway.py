@@ -22,8 +22,53 @@ from .rescue import normalize_public_base_url
 from .scheduler import SkyServiceEngine
 from .tasks import TaskStore
 from .ui import render_console_html, render_rescue_html
-from .workspace import WorkspaceCoordinator, _coerce_bool
+from .workspace import IdempotencyConflictError, WorkspaceCoordinator, _coerce_bool, _strip_tenant_id
 from .workspace_ui import render_workspace_html
+
+
+def _parse_multipart_upload(content_type: str, raw_body: bytes) -> tuple[str, str, bytes, str]:
+    """Pure-Python minimal `multipart/form-data` parser (no deprecated `cgi` module).
+
+    Returns `(filename, mime_type, file_bytes, profile)`.
+    """
+    m = re.search(r'boundary=(?:"([^"]+)"|([^\s;]+))', content_type, re.IGNORECASE)
+    if not m:
+        raise ValueError("Missing multipart boundary")
+    boundary = (m.group(1) or m.group(2) or "").encode("latin-1")
+    delim = b"--" + boundary
+    parts = raw_body.split(delim)
+    filename = "upload.bin"
+    mime_type = ""
+    file_bytes = b""
+    profile = ""
+    for part in parts:
+        if not part or part in (b"--", b"--\r\n", b"\r\n"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        if b"\r\n\r\n" not in part:
+            continue
+        hdr_blob, payload = part.split(b"\r\n\r\n", 1)
+        hdr_txt = hdr_blob.decode("utf-8", "ignore")
+        name_m = re.search(r'name="([^"]+)"', hdr_txt, re.IGNORECASE)
+        fname_m = re.search(r'filename="([^"]+)"', hdr_txt, re.IGNORECASE)
+        ct_m = re.search(r"^Content-Type:\s*([^\r\n;]+)", hdr_txt, re.IGNORECASE | re.MULTILINE)
+        field_name = (name_m.group(1) if name_m else "").strip()
+        if fname_m:
+            filename = fname_m.group(1).strip() or filename
+            mime_type = (ct_m.group(1).strip().lower() if ct_m else "")
+            file_bytes = payload
+        elif field_name == "profile":
+            profile = payload.decode("utf-8", "ignore").strip()
+        elif field_name == "filename" and payload:
+            filename = payload.decode("utf-8", "ignore").strip() or filename
+        elif field_name == "mime_type" and payload:
+            mime_type = payload.decode("utf-8", "ignore").strip().lower()
+    if not file_bytes:
+        raise ValueError("Multipart upload contains no file payload")
+    return filename, mime_type, file_bytes, profile
 
 
 class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
@@ -115,6 +160,17 @@ def create_gateway_server(
                 self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if code in (400, 401, 403, 404, 409, 413):
+                raw_cl_hdr = self.headers.get("Content-Length")
+                has_unread_or_bad_cl = False
+                if raw_cl_hdr is not None and str(raw_cl_hdr).strip() != "":
+                    try:
+                        has_unread_or_bad_cl = int(raw_cl_hdr) > 0
+                    except ValueError:
+                        has_unread_or_bad_cl = True
+                if has_unread_or_bad_cl:
+                    self.close_connection = True
+                    self.send_header("Connection", "close")
             if ctype.startswith("text/html"):
                 self.send_header("X-Frame-Options", "SAMEORIGIN")
                 self.send_header("Referrer-Policy", "no-referrer")
@@ -122,8 +178,8 @@ def create_gateway_server(
             if cors_orig:
                 self.send_header("Access-Control-Allow-Origin", cors_orig)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Sky-Api-Key, X-Sky-Token")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Sky-Api-Key, X-Sky-Token, X-Sky-Workspace, Idempotency-Key")
             if extra_headers:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
@@ -362,6 +418,177 @@ def create_gateway_server(
 
                 if u.path == "/api/v1/workspace/turbo":
                     return self._json(200, {"ok": True, "turbo_mode": ws.is_turbo_mode(ws_tid)})
+
+                # v1.6 Growth Operations OS — Global SSE Event Bus
+                if u.path == "/api/v1/workspace/events":
+                    last_eid_hdr = self.headers.get("Last-Event-ID") or (q.get("last_event_id") or ["0"])[0]
+                    try:
+                        last_eid = int(last_eid_hdr or 0)
+                    except ValueError:
+                        last_eid = 0
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"retry: 1200\n: connected\n\n")
+                        self.wfile.flush()
+                        deadline = __import__("time").time() + 3600.0
+                        while __import__("time").time() < deadline:
+                            evs = ws.subscribe_global_events(ws_tid, last_event_id=last_eid, timeout=10.0)
+                            if not evs:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                                continue
+                            for ev in evs:
+                                last_eid = int(ev["id"])
+                                clean_ev_data = _strip_tenant_id(ev["data"])
+                                chunk = (
+                                    f"id: {last_eid}\n"
+                                    f"event: {ev['event']}\n"
+                                    f"data: {json.dumps(clean_ev_data, ensure_ascii=False)}\n\n"
+                                ).encode("utf-8")
+                                self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
+                # v1.6 Canonical GET routes
+                if u.path == "/api/v1/workspace/platforms":
+                    return self._json(200, ws.get_platforms_capabilities())
+
+                if u.path == "/api/v1/workspace/media":
+                    return self._json(200, ws.list_media(ws_tid, profile=(q.get("profile") or [""])[0]))
+
+                if u.path.startswith("/api/v1/workspace/media/"):
+                    mid = unquote(u.path.split("/api/v1/workspace/media/", 1)[1].strip("/"))
+                    found = ws.read_media(ws_tid, mid)
+                    if found is None:
+                        return self._json(404, {"error": "媒体文件不存在"})
+                    mbytes, mmime, _mfname = found
+                    return self._send(
+                        200,
+                        mbytes,
+                        mmime,
+                        extra_headers={"Cache-Control": "private, max-age=3600"},
+                    )
+
+                if u.path == "/api/v1/workspace/publish/slots":
+                    try:
+                        cnt_i = int((q.get("count") or ["10"])[0])
+                    except ValueError:
+                        cnt_i = 10
+                    return self._json(200, ws.get_publish_slots(
+                        ws_tid,
+                        profile=(q.get("profile") or q.get("account") or [""])[0],
+                        site=(q.get("site") or [""])[0],
+                        count=cnt_i,
+                    ))
+
+                if u.path == "/api/v1/workspace/publish/groups":
+                    try:
+                        lim_i = int((q.get("limit") or ["100"])[0])
+                    except ValueError:
+                        lim_i = 100
+                    return self._json(200, ws.list_publish_groups(
+                        ws_tid,
+                        status=(q.get("status") or [""])[0],
+                        profile=(q.get("profile") or q.get("account") or [""])[0],
+                        site=(q.get("site") or [""])[0],
+                        limit=lim_i,
+                    ))
+
+                if u.path.startswith("/api/v1/workspace/publish/groups/"):
+                    gid = unquote(u.path.split("/api/v1/workspace/publish/groups/", 1)[1].strip("/"))
+                    grp = store.get_publish_group(gid, tenant_id=ws_tid)
+                    if grp is None:
+                        return self._json(404, {"error": "内容组不存在"})
+                    fmt_g = ws._format_publish_group(grp)
+                    return self._json(200, {"ok": True, "group": fmt_g})
+
+                if u.path == "/api/v1/workspace/leads":
+                    try:
+                        ms_i = int((q.get("min_score") or ["0"])[0])
+                        lim_i = int((q.get("limit") or ["100"])[0])
+                    except ValueError:
+                        return self._json(400, {"error": "无效数字参数"})
+                    return self._json(200, ws.list_leads_inbox(
+                        ws_tid,
+                        stage=(q.get("stage") or [""])[0],
+                        site=(q.get("site") or [""])[0],
+                        account=(q.get("account") or q.get("profile") or [""])[0],
+                        min_score=ms_i,
+                        limit=lim_i,
+                    ))
+
+                if u.path == "/api/v1/workspace/watchlists":
+                    return self._json(200, ws.list_watchlists(
+                        ws_tid,
+                        site=(q.get("site") or [""])[0],
+                        profile=(q.get("profile") or [None])[0],
+                        tier=(q.get("tier") or [""])[0],
+                        enabled_only=(q.get("enabled_only") or [""])[0] in ("1", "true", "yes"),
+                    ))
+
+                if u.path == "/api/v1/workspace/pulses/runs":
+                    mid_raw = (q.get("mission_id") or [""])[0]
+                    mid_val = int(mid_raw) if mid_raw.isdigit() else None
+                    try:
+                        lim_i = int((q.get("limit") or ["50"])[0])
+                    except ValueError:
+                        lim_i = 50
+                    return self._json(200, ws.list_pulse_runs(
+                        ws_tid,
+                        mission_id=mid_val,
+                        profile=(q.get("profile") or q.get("account") or [""])[0],
+                        status=(q.get("status") or [""])[0],
+                        limit=lim_i,
+                    ))
+
+                if u.path == "/api/v1/workspace/telemetry":
+                    try:
+                        days_i = int((q.get("days") or ["7"])[0])
+                        lim_i = int((q.get("limit") or ["100"])[0])
+                    except ValueError:
+                        return self._json(400, {"error": "无效数字参数"})
+                    return self._json(200, ws.get_telemetry(
+                        ws_tid,
+                        days=days_i,
+                        site=(q.get("site") or [""])[0],
+                        profile=(q.get("profile") or q.get("account") or [""])[0],
+                        winner_only=(q.get("winner_only") or [""])[0] in ("1", "true", "yes"),
+                        limit=lim_i,
+                    ))
+
+                if u.path == "/api/v1/workspace/checkin/batch":
+                    return self._json(200, ws.get_checkin_batch_summary(ws_tid))
+
+                if u.path.startswith("/api/v1/workspace/tasks/"):
+                    t_rest = u.path.split("/api/v1/workspace/tasks/", 1)[1].strip("/")
+                    if t_rest.endswith("/keyframes"):
+                        tid_s = t_rest.rsplit("/keyframes", 1)[0].strip("/")
+                        if not tid_s.isdigit():
+                            return self._json(400, {"error": "无效任务"})
+                        tid_i = int(tid_s)
+                        if store.get(tid_i, tenant_id=ws_tid) is None:
+                            return self._json(404, {"error": "任务不存在"})
+                        return self._json(200, {"ok": True, "keyframes": ws.list_task_keyframes(ws_tid, tid_i)})
+                    if "/keyframes/" in t_rest:
+                        tid_s, kf_part = t_rest.split("/keyframes/", 1)
+                        tid_s = tid_s.strip("/")
+                        kf_part = kf_part.strip("/").removesuffix(".jpg")
+                        if not tid_s.isdigit() or not kf_part.isdigit():
+                            return self._json(400, {"error": "无效帧序号"})
+                        tid_i = int(tid_s)
+                        if store.get(tid_i, tenant_id=ws_tid) is None:
+                            return self._json(404, {"error": "任务不存在"})
+                        jpg = ws.read_task_keyframe(ws_tid, tid_i, int(kf_part))
+                        if not jpg:
+                            return self._json(404, {"error": "帧不存在"})
+                        return self._send(200, jpg, "image/jpeg")
 
                 if u.path == "/api/v1/workspace/stage/frame":
                     raw_seq = (q.get("seq") or ["-1"])[0]
@@ -790,8 +1017,119 @@ def create_gateway_server(
                 if not self._require_ws_csrf_if_cookie(ws_sess):
                     return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
                 ws_tid = str(ws_sess["tenant_id"])
+                idem_key_hdr = (self.headers.get("Idempotency-Key") or "").strip()
                 try:
+                    # Handle binary/multipart media upload BEFORE `_read_json()`
+                    if u.path == "/api/v1/workspace/media":
+                        ctype_m = (self.headers.get("Content-Type") or "").lower()
+                        if "multipart/form-data" in ctype_m:
+                            clen = int(self.headers.get("Content-Length") or 0)
+                            if clen <= 0 or clen > 25 * 1024 * 1024:
+                                raise ValueError("媒体上传大小须在 1B..25MB 之间")
+                            raw_mp = self.rfile.read(clen)
+                            fname, mmime, fbytes, mprof = _parse_multipart_upload(self.headers.get("Content-Type") or "", raw_mp)
+                            return self._json(200, ws.upload_media(ws_tid, fname, fbytes, mmime, profile=mprof))
+                        body_m = self._read_json()
+                        import base64 as _b64
+                        raw_b64 = str(body_m.get("data_b64") or body_m.get("content_base64") or "").strip()
+                        if "," in raw_b64 and raw_b64.startswith("data:"):
+                            raw_b64 = raw_b64.split(",", 1)[1]
+                        if not raw_b64:
+                            raise ValueError("缺少媒体数据 data_b64")
+                        fbytes = _b64.b64decode(raw_b64)
+                        return self._json(200, ws.upload_media(
+                            ws_tid,
+                            str(body_m.get("filename") or "upload.png"),
+                            fbytes,
+                            str(body_m.get("mime_type") or ""),
+                            profile=str(body_m.get("profile") or ""),
+                            width=int(body_m.get("width") or 0),
+                            height=int(body_m.get("height") or 0),
+                            duration_s=float(body_m.get("duration_s") or 0.0),
+                        ))
+
                     body = self._read_json()
+                    if u.path == "/api/v1/workspace/publish/preflight":
+                        return self._json(200, ws.preflight_publish(ws_tid, body))
+
+                    if u.path == "/api/v1/workspace/publish/slots":
+                        return self._json(200, ws.save_publish_slots(
+                            ws_tid,
+                            str(body.get("profile") or body.get("account") or ""),
+                            site=str(body.get("site") or ""),
+                            timezone_id=str(body.get("timezone_id") or ""),
+                            rules=list(body.get("rules") or body.get("slots") or []),
+                        ))
+
+                    if u.path == "/api/v1/workspace/publish/groups":
+                        return self._json(200, ws.create_publish_group(ws_tid, body, idempotency_key=idem_key_hdr))
+
+                    if u.path.startswith("/api/v1/workspace/publish/groups/") and u.path.endswith("/run"):
+                        gid = unquote(u.path.split("/api/v1/workspace/publish/groups/", 1)[1].rsplit("/run", 1)[0].strip("/"))
+                        return self._json(200, ws.run_publish_group(
+                            ws_tid,
+                            gid,
+                            str(body.get("action") or ""),
+                            body,
+                            idempotency_key=idem_key_hdr,
+                        ))
+
+                    if u.path.startswith("/api/v1/workspace/leads/") and u.path.endswith("/action"):
+                        lid_s = u.path.split("/api/v1/workspace/leads/", 1)[1].rsplit("/action", 1)[0].strip("/")
+                        if not lid_s.isdigit():
+                            return self._json(400, {"error": "无效线索编号"})
+                        return self._json(200, ws.act_on_lead(
+                            ws_tid,
+                            int(lid_s),
+                            str(body.get("action") or ""),
+                            body,
+                        ))
+
+                    if u.path == "/api/v1/workspace/watchlists":
+                        return self._json(200, ws.manage_watchlist(ws_tid, body))
+
+                    if u.path.startswith("/api/v1/workspace/pulses/") and u.path.endswith("/run"):
+                        pid_s = u.path.split("/api/v1/workspace/pulses/", 1)[1].rsplit("/run", 1)[0].strip("/")
+                        if not pid_s.isdigit():
+                            return self._json(400, {"error": "无效巡航编号"})
+                        return self._json(200, ws.run_pulse_now(ws_tid, int(pid_s)))
+
+                    if u.path.startswith("/api/v1/workspace/telemetry/") and u.path.endswith("/verify"):
+                        iid_s = u.path.split("/api/v1/workspace/telemetry/", 1)[1].rsplit("/verify", 1)[0].strip("/")
+                        if not iid_s.isdigit():
+                            return self._json(400, {"error": "无效记录编号"})
+                        return self._json(200, ws.verify_telemetry_post(ws_tid, int(iid_s)))
+
+                    if u.path.startswith("/api/v1/workspace/telemetry/") and u.path.endswith("/remake"):
+                        iid_s = u.path.split("/api/v1/workspace/telemetry/", 1)[1].rsplit("/remake", 1)[0].strip("/")
+                        if not iid_s.isdigit():
+                            return self._json(400, {"error": "无效记录编号"})
+                        return self._json(200, ws.remake_from_winner(
+                            ws_tid,
+                            int(iid_s),
+                            profile=str(body.get("profile") or body.get("account") or ""),
+                        ))
+
+                    if u.path.startswith("/api/v1/workspace/accounts/") and u.path.endswith("/config"):
+                        prof_s = unquote(u.path.split("/api/v1/workspace/accounts/", 1)[1].rsplit("/config", 1)[0].strip("/"))
+                        return self._json(200, ws.update_account_config(ws_tid, prof_s, body))
+
+                    if u.path == "/api/v1/workspace/checkin/batch":
+                        return self._json(200, ws.create_checkin_batch(
+                            ws_tid,
+                            device_label=str(body.get("device_label") or ""),
+                            profiles=list(body["profiles"]) if isinstance(body.get("profiles"), list) else None,
+                        ))
+
+                    if u.path == "/api/v1/workspace/stage/attach":
+                        if body.get("task_id") is None:
+                            raise ValueError("缺少 task_id")
+                        return self._json(200, ws.attach_stage_to_task(
+                            ws_tid,
+                            int(body["task_id"]),
+                            context_label=str(body.get("context_label") or ""),
+                        ))
+
                     if u.path == "/api/v1/workspace/gate":
                         if ws_sess.get("role") != "owner":
                             return self._json(403, {"error": "仅工作台主人可修改访问门禁"})
@@ -909,6 +1247,10 @@ def create_gateway_server(
                         return self._json(200, ws.handback_to_ai(ws_tid))
                     if u.path == "/api/v1/workspace/stage/close":
                         return self._json(200, ws.close_stage(ws_tid))
+                except IdempotencyConflictError as exc:
+                    return self._json(409, {"error": str(exc)})
+                except KeyError as exc:
+                    return self._json(404, {"error": str(exc)})
                 except PermissionError as exc:
                     return self._json(403, {"error": str(exc)})
                 except Exception as exc:  # noqa: BLE001
@@ -1002,9 +1344,78 @@ def create_gateway_server(
 
             return self._json(404, {"error": "not found"})
 
-        # -- PUT routes (streaming O(1)-RAM large media upload) -------------
+        # -- PATCH routes ---------------------------------------------------
+        def do_PATCH(self) -> None:  # noqa: N802
+            u = urlparse(self.path)
+            if u.path.startswith("/api/v1/workspace/"):
+                ws_sess = self._resolve_ws_session()
+                if ws_sess is None:
+                    return self._json(401, {"error": "请先登录工作台"})
+                if not self._require_ws_csrf_if_cookie(ws_sess):
+                    return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
+                ws_tid = str(ws_sess["tenant_id"])
+                try:
+                    body = self._read_json()
+                    if u.path.startswith("/api/v1/workspace/publish/groups/"):
+                        gid = unquote(u.path.split("/api/v1/workspace/publish/groups/", 1)[1].strip("/"))
+                        return self._json(200, ws.update_publish_group(ws_tid, gid, body))
+                except IdempotencyConflictError as exc:
+                    return self._json(409, {"error": str(exc)})
+                except KeyError as exc:
+                    return self._json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": str(exc)})
+                return self._json(404, {"error": "not found"})
+            return self._json(404, {"error": "not found"})
+
+        # -- DELETE routes --------------------------------------------------
+        def do_DELETE(self) -> None:  # noqa: N802
+            u = urlparse(self.path)
+            if u.path.startswith("/api/v1/workspace/"):
+                ws_sess = self._resolve_ws_session()
+                if ws_sess is None:
+                    return self._json(401, {"error": "请先登录工作台"})
+                if not self._require_ws_csrf_if_cookie(ws_sess):
+                    return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
+                ws_tid = str(ws_sess["tenant_id"])
+                try:
+                    if u.path.startswith("/api/v1/workspace/publish/groups/"):
+                        gid = unquote(u.path.split("/api/v1/workspace/publish/groups/", 1)[1].strip("/"))
+                        return self._json(200, ws.delete_publish_group(ws_tid, gid))
+                except KeyError as exc:
+                    return self._json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": str(exc)})
+                return self._json(404, {"error": "not found"})
+            return self._json(404, {"error": "not found"})
+
+        # -- PUT routes (workspace slots + streaming large media upload) ----
         def do_PUT(self) -> None:
             u = urlparse(self.path)
+            if u.path == "/api/v1/workspace/publish/slots":
+                ws_sess = self._resolve_ws_session()
+                if ws_sess is None:
+                    return self._json(401, {"error": "请先登录工作台"})
+                if not self._require_ws_csrf_if_cookie(ws_sess):
+                    return self._json(403, {"error": "Missing X-Sky-Workspace CSRF header"})
+                ws_tid = str(ws_sess["tenant_id"])
+                try:
+                    body = self._read_json()
+                    return self._json(200, ws.save_publish_slots(
+                        ws_tid,
+                        str(body.get("profile") or body.get("account") or ""),
+                        site=str(body.get("site") or ""),
+                        timezone_id=str(body.get("timezone_id") or ""),
+                        rules=list(body.get("rules") or body.get("slots") or []),
+                    ))
+                except PermissionError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"error": str(exc)})
             tid = self._resolve_tenant()
             if tid is None and u.path.startswith("/api/v1/"):
                 ws_sess_put = self.workspace.gate.verify_cookie(self.headers.get("Cookie") or "")
@@ -1090,7 +1501,7 @@ def main() -> int:
         access_passcode=args.passcode,
     )
     actual_port = srv.server_address[1]
-    print(f"skydive-open v1.5 listening on http://{args.host}:{actual_port} (Workspace: /app, Canvas: /canvas, Console: /console, MCP: POST /mcp)", flush=True)
+    print(f"skydive-open v1.6 listening on http://{args.host}:{actual_port} (Workspace: /app, Canvas: /canvas, Console: /console, MCP: POST /mcp)", flush=True)
     ws_obj = getattr(srv, "workspace", None)
     if ws_obj is not None and ws_obj.gate.generated_passcode:
         print(f"  [Access Gate] Initial owner passcode: {ws_obj.gate.generated_passcode}", flush=True)

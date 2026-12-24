@@ -1,14 +1,39 @@
 {
   "site": "kuaishou.com",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "rules": [
-    "等待视频上传完成与封面抽帧就绪后再填写作品描述与话题标签。",
+    "先清理可能出现的 react-joyride 新手引导遮罩（传完视频后也可能复现，须再次检查）。",
+    "等待视频上传完成与封面抽帧就绪后再填写作品描述与话题标签（最多 3 个话题，禁外链水印与违禁词）。",
     "点击主「发布」按钮后，必须识别并点击二次确认弹窗中的「确认发布」，否则作品仅停留在未发布态。",
-    "控制话题数量并避免违禁词或外链水印，发布后在「作品管理」核验审核中或已发布状态。"
+    "以跳转 article/manage/video?status=2 作为成功线索并在「作品管理」核验审核中或已发布状态。"
   ],
   "guardrails": {
+    "max_body_len": 500,
+    "max_hashtags": 3,
+    "require_media": true,
+    "no_external_link_in_main_post": true,
+    "dismiss_joyride_overlay": true,
     "require_confirm_publish_modal": true,
     "confirm_button_text": "确认发布",
-    "require_cover_ready": true
+    "require_cover_ready": true,
+    "success_url_hint": "article/manage/video?status=2",
+    "reply_anchor_default": "root",
+    "home_url": "https://cp.kuaishou.com/article/publish/video",
+    "creator_url": "https://cp.kuaishou.com/article/manage/video"
+  },
+  "capabilities": {
+    "display_name": "快手",
+    "region": "CN",
+    "unit": "chars",
+    "max_title_len": 0,
+    "max_body_len": 500,
+    "max_hashtags": 3,
+    "require_media": true,
+    "supports_thread": false,
+    "supports_delayed_self_reply": true,
+    "supports_direct_api": false,
+    "recommended_publisher_mode": "browser",
+    "no_external_link_in_main_post": true,
+    "home_url": "https://cp.kuaishou.com/article/publish/video"
   }
 }

@@ -130,19 +130,192 @@ def summarize_egress(info: dict, *, expected_timezone: str | None = None) -> dic
     return out
 
 
+from datetime import datetime, timezone
+
+HIGH_RISK_GLOBAL_SITES: frozenset[str] = frozenset({
+    "x.com",
+    "reddit.com",
+    "tiktok.com",
+    "linkedin.com",
+    "instagram.com",
+})
+
+_CN_REGION_SITES: frozenset[str] = frozenset({
+    "xiaohongshu.com",
+    "douyin.com",
+    "channels.weixin.qq.com",
+    "bilibili.com",
+    "kuaishou.com",
+    "weibo.com",
+    "zhihu.com",
+})
+
+_TZ_OFFSET_FALLBACK: dict[str, float] = {
+    "UTC": 0.0,
+    "GMT": 0.0,
+    "America/New_York": -5.0,
+    "America/Chicago": -6.0,
+    "America/Denver": -7.0,
+    "America/Los_Angeles": -8.0,
+    "Europe/London": 0.0,
+    "Europe/Amsterdam": 1.0,
+    "Europe/Berlin": 1.0,
+    "Europe/Paris": 1.0,
+    "Asia/Shanghai": 8.0,
+    "Asia/Hong_Kong": 8.0,
+    "Asia/Singapore": 8.0,
+    "Asia/Taipei": 8.0,
+    "Asia/Tokyo": 9.0,
+}
+
+
+def _tz_utc_offset_hours(tz_id: str) -> float | None:
+    raw = str(tz_id or "").strip()
+    if not raw:
+        return None
+    if raw.upper() in ("UTC", "ETC/UTC", "GMT"):
+        return 0.0
+    try:
+        from zoneinfo import ZoneInfo
+        off = datetime.now(ZoneInfo(raw)).utcoffset()
+        if off is not None:
+            return off.total_seconds() / 3600.0
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .publish_engine import _resolve_tz
+        tz_obj, _ = _resolve_tz(raw)
+        if tz_obj is not timezone.utc:
+            off = datetime.now(tz_obj).utcoffset()
+            if off is not None:
+                return off.total_seconds() / 3600.0
+    except Exception:  # noqa: BLE001
+        pass
+    return _TZ_OFFSET_FALLBACK.get(raw)
+
+
+def _normalize_egress_site(site: str) -> str:
+    raw = str(site or "").strip().lower()
+    if not raw:
+        return ""
+    if "://" in raw:
+        from urllib.parse import urlparse
+        raw = (urlparse(raw).hostname or "").strip().lower()
+    if raw.startswith("www."):
+        raw = raw[4:]
+    if raw == "twitter.com" or raw.endswith(".twitter.com"):
+        return "x.com"
+    for known in (*HIGH_RISK_GLOBAL_SITES, *_CN_REGION_SITES):
+        if raw == known or raw.endswith("." + known):
+            return known
+    return raw
+
+
+def assess_account_egress_risk(
+    site: str,
+    proxy_url: str = "",
+    timezone_id: str = "",
+    region_pool: str = "GLOBAL",
+    egress_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assess direct-IP, timezone offset mismatch (>=2h), and CN/GLOBAL region-pool mismatch risks."""
+    norm_site = _normalize_egress_site(site)
+    proxy_clean = str(proxy_url or "").strip()
+    tz_clean = str(timezone_id or "").strip()
+    pool = str(region_pool or "GLOBAL").strip().upper()
+    meta = dict(egress_meta) if isinstance(egress_meta, dict) else {}
+
+    codes: list[str] = []
+    messages: list[str] = []
+    level = "ok"
+
+    def _bump(new_level: str) -> None:
+        nonlocal level
+        order = {"ok": 0, "warn": 1, "high": 2}
+        if order.get(new_level, 0) > order.get(level, 0):
+            level = new_level
+
+    # 1. Direct datacenter IP on high-risk global social sites
+    if not proxy_clean and norm_site in HIGH_RISK_GLOBAL_SITES:
+        codes.append("direct_datacenter_on_high_risk_global")
+        messages.append(f"直连机房 IP 访问高风控站点 ({norm_site})，强烈建议绑定静态住宅代理")
+        _bump("high")
+    elif not proxy_clean and norm_site:
+        codes.append("direct_no_proxy")
+        messages.append("未配置代理（直连模式）")
+        _bump("warn")
+
+    # 2. Timezone offset mismatch (>= 2h) between configured timezone and observed egress timezone
+    egress_tz = str(meta.get("timezone") or meta.get("egress_timezone") or "").strip()
+    if egress_tz and tz_clean:
+        off_a = _tz_utc_offset_hours(tz_clean)
+        off_b = _tz_utc_offset_hours(egress_tz)
+        if off_a is not None and off_b is not None:
+            diff_h = abs(off_a - off_b)
+            if diff_h >= 2.0:
+                codes.append("timezone_egress_mismatch")
+                messages.append(f"出口时区 ({egress_tz}) 与账号时区 ({tz_clean}) 相差 {diff_h:.0f} 小时")
+                _bump("high")
+        elif egress_tz != tz_clean:
+            codes.append("timezone_egress_mismatch")
+            messages.append(f"出口时区 ({egress_tz}) 与账号时区 ({tz_clean}) 不一致")
+            _bump("warn")
+
+    # 3. CN vs GLOBAL region pool mismatch
+    is_cn_site = norm_site in _CN_REGION_SITES
+    is_cn_tz = tz_clean in ("Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi")
+    if is_cn_site and pool == "GLOBAL" and tz_clean and not is_cn_tz:
+        codes.append("region_pool_mismatch")
+        messages.append(f"国内站点 ({norm_site}) 使用海外区域池/时区 ({tz_clean})")
+        _bump("high")
+    elif (norm_site in HIGH_RISK_GLOBAL_SITES) and (pool == "CN" or is_cn_tz):
+        codes.append("region_pool_mismatch")
+        messages.append(f"海外站点 ({norm_site}) 与国内区域池/时区 ({pool}/{tz_clean}) 错配")
+        _bump("high")
+
+    summary = "；".join(messages) if messages else "出口与时区配置对齐"
+    aligned = bool(level == "ok" and bool(proxy_clean or norm_site not in HIGH_RISK_GLOBAL_SITES))
+    return {
+        "level": level,
+        "codes": codes,
+        "summary": summary,
+        "aligned": aligned,
+        "site": norm_site,
+        "has_proxy": bool(proxy_clean),
+        "timezone_id": tz_clean,
+        "egress_timezone": egress_tz,
+    }
+
+
 def preflight_egress_gate(
     profile: Any,
     *,
     auto_align_timezone: bool = True,
     checker=check_egress,
+    site: str = "",
 ) -> dict[str, Any]:
     """Mandatory pre-launch gate: verifies proxy BEFORE browser starts and aligns timezone/locale.
 
     Raises `EgressMeltdownError` if `profile.proxy` is configured and unreachable (or mismatched when
     `auto_align_timezone=False` and `profile.strict_egress=True`).
     """
+    eff_site = str(site or getattr(profile, "start_url", "") or "").strip()
     if not getattr(profile, "proxy", None):
-        return {"mode": "direct", "aligned": True, "timezone": profile.timezone_id, "locale": profile.locale}
+        risk = assess_account_egress_risk(
+            eff_site,
+            proxy_url="",
+            timezone_id=str(getattr(profile, "timezone_id", "") or ""),
+            region_pool="CN" if _normalize_egress_site(eff_site) in _CN_REGION_SITES else "GLOBAL",
+        )
+        return {
+            "mode": "direct",
+            "aligned": risk["aligned"],
+            "risk_level": risk["level"],
+            "risk_codes": risk["codes"],
+            "warnings": [risk["summary"]] if risk["level"] != "ok" else [],
+            "timezone": profile.timezone_id,
+            "locale": profile.locale,
+        }
 
     info = checker(profile.proxy)
     summary = summarize_egress(info, expected_timezone=profile.timezone_id)
@@ -162,4 +335,14 @@ def preflight_egress_gate(
             raise EgressMeltdownError(
                 f"Proxy timezone {detected_tz!r} mismatches profile timezone {profile.timezone_id!r}"
             )
+    risk = assess_account_egress_risk(
+        eff_site,
+        proxy_url=str(profile.proxy),
+        timezone_id=str(getattr(profile, "timezone_id", "") or ""),
+        region_pool="CN" if _normalize_egress_site(eff_site) in _CN_REGION_SITES else "GLOBAL",
+        egress_meta=summary,
+    )
+    summary["risk_level"] = risk["level"]
+    summary["risk_codes"] = risk["codes"]
+    summary["aligned"] = risk["aligned"]
     return summary

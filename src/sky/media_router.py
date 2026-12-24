@@ -68,6 +68,8 @@ CREATOR_MANAGE_SITES: frozenset[str] = frozenset({
     "bilibili.com",
     "kuaishou.com",
     "instagram.com",
+    "x.com",
+    "linkedin.com",
 })
 
 DEFAULT_MAX_MEDIA_BYTES = 150 * 1024 * 1024  # 150 MiB
@@ -1071,7 +1073,7 @@ def plan_verification_schedule(
     }
 
 
-_NUM_TOKEN_PAT = r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|w|W|k|K|千)?"
+_NUM_TOKEN_PAT = r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|w|W|m|M|k|K|千)?"
 
 
 def _parse_metric_number(num_str: str, unit: str | None) -> int:
@@ -1079,28 +1081,71 @@ def _parse_metric_number(num_str: str, unit: str | None) -> int:
     u = (unit or "").lower()
     if u in ("万", "w"):
         val *= 10000.0
+    elif u == "m":
+        val *= 1000000.0
     elif u in ("k", "千"):
         val *= 1000.0
     return int(round(val))
 
 
+_METRIC_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("views", ("播放量", "播放", "浏览量", "浏览", "阅读量", "阅读", "观看", "impressions", "impression", "views", "view")),
+    ("likes", ("点赞", "获赞", "赞", "likes", "like")),
+    ("bookmarks", ("收藏", "加藏", "bookmarks", "bookmark", "saves", "favorites")),
+    ("replies_explicit", ("回复", "replies", "reply")),
+    ("comments", ("评论", "留言", "comments", "comment")),
+    ("reposts", ("转发", "转推", "分享", "reposts", "repost", "retweets", "retweet", "shares", "share")),
+)
+
+_LABEL_TO_METRIC_KEY: dict[str, str] = {}
+_ALL_LABELS_SORTED: list[str] = []
+for _mkey, _lbs in _METRIC_GROUPS:
+    for _lb in _lbs:
+        _LABEL_TO_METRIC_KEY[_lb.lower()] = _mkey
+        _ALL_LABELS_SORTED.append(_lb)
+_ALL_LABELS_SORTED.sort(key=len, reverse=True)
+_ALL_LABELS_ALT = "|".join(re.escape(lb) for lb in _ALL_LABELS_SORTED)
+
+# Single-pass non-overlapping tokenizer: consumes `(label [:：=]? num)` OR `(num [次个]? label)`
+# left-to-right so adjacent metrics never cross-steal values!
+_METRIC_PAIR_RE = re.compile(
+    rf"(?P<l_first>{_ALL_LABELS_ALT})\s*[:：=]?\s*(?P<n_after>\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(?P<u_after>万|w|W|m|M|k|K|千)?"
+    rf"|(?P<n_before>\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(?P<u_before>万|w|W|m|M|k|K|千)?\s*(?:次|个)?\s*(?P<l_second>{_ALL_LABELS_ALT})",
+    re.IGNORECASE,
+)
+
+
+def _extract_all_metrics(text: str) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for m in _METRIC_PAIR_RE.finditer(text):
+        l_first = m.group("l_first")
+        if l_first is not None:
+            key = _LABEL_TO_METRIC_KEY.get(l_first.lower())
+            num_s = m.group("n_after")
+            unit_s = m.group("u_after")
+        else:
+            key = _LABEL_TO_METRIC_KEY.get((m.group("l_second") or "").lower())
+            num_s = m.group("n_before")
+            unit_s = m.group("u_before")
+        if key and num_s and key not in found:
+            found[key] = _parse_metric_number(num_s, unit_s)
+    return found
+
+
 def _extract_metric_value(text: str, labels: tuple[str, ...]) -> int | None:
-    label_alt = "|".join(re.escape(lb) for lb in labels)
-    # Match "label [:：]? 1.2万" OR "1.2万 label"
-    p_after = re.compile(rf"(?:{label_alt})\s*[:：]?\s*{_NUM_TOKEN_PAT}", re.IGNORECASE)
-    m = p_after.search(text)
-    if m:
-        return _parse_metric_number(m.group(1), m.group(2))
-    p_before = re.compile(rf"{_NUM_TOKEN_PAT}\s*(?:次|个)?\s*(?:{label_alt})", re.IGNORECASE)
-    m2 = p_before.search(text)
-    if m2:
-        return _parse_metric_number(m2.group(1), m2.group(2))
+    parsed = _extract_all_metrics(text)
+    for lb in labels:
+        mk = _LABEL_TO_METRIC_KEY.get(lb.lower())
+        if mk and mk in parsed:
+            return parsed[mk]
     return None
 
 
 _SHADOW_REJECTED_RE = re.compile(
     r"(未通过|审核不通过|不通过|被驳回|已驳回|违规|仅自己可见|仅作者可见|限流|不适宜公开|已下架|下架处理|"
-    r"not\s+approved|rejected|violation|shadow\s*ban|private\s*only|taken\s*down)",
+    r"not\s+approved|rejected|violation|shadow\s*ban|private\s*only|taken\s*down|"
+    r"this\s+post\s+(?:is\s+unavailable|was\s+deleted)|post\s+is\s+unavailable|violated\s+the\s+x\s+rules|"
+    r"account\s+(?:is\s+)?suspended|rate\s+limit\s+exceeded|show\s+probable\s+spam)",
     re.IGNORECASE,
 )
 _DRAFT_FAILED_RE = re.compile(
@@ -1121,14 +1166,26 @@ _LIVE_CONFIRMED_RE = re.compile(
 
 
 def classify_creator_manage_ocr(ocr_text: str) -> dict[str, Any]:
-    """Parse creator-center `作品管理` OCR text into liveness status and engagement metrics."""
+    """Parse creator-center `作品管理` or X status-page OCR text into liveness status & metrics."""
     raw = (ocr_text or "").strip()
-    metrics = {
-        "views": _extract_metric_value(raw, ("播放量", "播放", "浏览量", "浏览", "阅读量", "阅读", "观看", "views", "view")),
-        "likes": _extract_metric_value(raw, ("点赞", "获赞", "赞", "likes", "like")),
-        "bookmarks": _extract_metric_value(raw, ("收藏", "加藏", "bookmarks", "bookmark", "saves", "favorites")),
-        "comments": _extract_metric_value(raw, ("评论", "留言", "comments", "comment")),
+    parsed = _extract_all_metrics(raw) if raw else {}
+    views_val = parsed.get("views")
+    likes_val = parsed.get("likes")
+    bookmarks_val = parsed.get("bookmarks")
+    explicit_replies = parsed.get("replies_explicit")
+    comments_only = parsed.get("comments")
+    comments_val = explicit_replies if explicit_replies is not None else comments_only
+    reposts_val = parsed.get("reposts")
+    metrics: dict[str, int | None] = {
+        "views": views_val,
+        "likes": likes_val,
+        "bookmarks": bookmarks_val,
+        "comments": comments_val,
     }
+    if explicit_replies is not None:
+        metrics["replies"] = explicit_replies
+    if reposts_val is not None:
+        metrics["reposts"] = reposts_val
 
     if not raw:
         return {"status": "unknown", "metrics": metrics}

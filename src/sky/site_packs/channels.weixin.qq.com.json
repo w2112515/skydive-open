@@ -1,19 +1,53 @@
 {
   "site": "channels.weixin.qq.com",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "rules": [
-    "严禁直开 /platform/post/create（必白屏），必须从 /platform 首页点击「发表视频」进入发布页。",
-    "视频未传完 100% 且「发表」按钮未从灰变亮前，严禁提前选择合集或标签，否则会被表单重水合清空。",
-    "「短标题」严限 7~15 个字，且禁止包含 Emoji、特殊符号或外链。",
-    "等待视频转码与封面抽取就绪且主按钮高亮可点后，再点击「发表」。"
+    "严禁直开 /platform/post/create（必白屏），必须从 /platform 首页点击「发表视频」进入发布页；如遇「切换视频号」遮挡弹窗先点「取消」或 Escape 关闭。",
+    "视频未传完 100% 且「发表」按钮未从灰变亮前，严禁提前选择合集或标签，否则会被表单重水合清空；上传失败最多重试 3 次（先点删除再重传）。",
+    "「短标题」限 6~16 字（黄金 7~15 字），禁止 Emoji、外链及白名单外标点，仅允许字母数字汉字与 《》“”:+?%°。",
+    "双封面按横 4:3 与竖 3:4 规范校验；「视频标注」（含AI生成内容）与「声明原创」独立设置。",
+    "若弹出管理员扫码「实名验证」窗口立即触发救急短链等待人工扫码；等待封面就绪且主按钮高亮可点后再点「发表」。"
   ],
   "guardrails": {
     "entry_path": "/platform",
     "avoid_direct_path": "/platform/post/create",
-    "short_title_min_len": 7,
-    "short_title_max_len": 15,
+    "short_title_min_len": 6,
+    "short_title_max_len": 16,
+    "short_title_golden_min_len": 7,
+    "short_title_golden_max_len": 15,
+    "short_title_allowed_punct": "《》“”:+?%°",
+    "max_body_len": 1000,
     "forbid_emoji_in_short_title": true,
+    "require_media": true,
+    "require_video": true,
+    "no_external_link_in_main_post": true,
     "require_upload_100_before_meta": true,
-    "require_publish_button_enabled": true
+    "require_publish_button_enabled": true,
+    "dismiss_switch_account_dialog": true,
+    "realname_qr_triggers_rescue": true,
+    "dual_cover_ratios": ["4:3", "3:4"],
+    "ai_label_separate_from_original": true,
+    "max_upload_retries": 3,
+    "reply_anchor_default": "root",
+    "home_url": "https://channels.weixin.qq.com/platform",
+    "creator_url": "https://channels.weixin.qq.com/platform/post/list"
+  },
+  "capabilities": {
+    "display_name": "微信视频号",
+    "region": "CN",
+    "unit": "chars",
+    "max_title_len": 16,
+    "min_title_len": 6,
+    "max_body_len": 1000,
+    "max_images": 0,
+    "require_media": true,
+    "require_video": true,
+    "supports_thread": false,
+    "supports_delayed_self_reply": true,
+    "supports_direct_api": false,
+    "recommended_publisher_mode": "browser",
+    "no_external_link_in_main_post": true,
+    "dual_cover_ratios": ["4:3", "3:4"],
+    "home_url": "https://channels.weixin.qq.com/platform"
   }
 }

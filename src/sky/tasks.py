@@ -120,6 +120,15 @@ CREATE TABLE IF NOT EXISTS account_roster (
   region_pool TEXT NOT NULL DEFAULT 'GLOBAL',
   voice_card_json TEXT NOT NULL DEFAULT '{}',
   publisher_mode TEXT NOT NULL DEFAULT 'auto',
+  timezone_id TEXT NOT NULL DEFAULT '',
+  proxy_url TEXT NOT NULL DEFAULT '',
+  egress_risk_json TEXT NOT NULL DEFAULT '{}',
+  warmup_tier TEXT NOT NULL DEFAULT 'cold_start',
+  daily_post_limit INTEGER NOT NULL DEFAULT 1,
+  daily_reply_limit INTEGER NOT NULL DEFAULT 5,
+  daily_follow_limit INTEGER NOT NULL DEFAULT 8,
+  daily_dm_limit INTEGER NOT NULL DEFAULT 0,
+  group_id INTEGER,
   updated_at TEXT NOT NULL,
   PRIMARY KEY(tenant_id, profile)
 );
@@ -223,7 +232,13 @@ CREATE TABLE IF NOT EXISTS missions (
   active_hour_start INTEGER NOT NULL DEFAULT 8,
   active_hour_end INTEGER NOT NULL DEFAULT 23,
   timezone_id TEXT NOT NULL DEFAULT 'UTC',
-  max_steps_per_pulse INTEGER NOT NULL DEFAULT 15,
+  max_steps_per_pulse INTEGER NOT NULL DEFAULT 28,
+  mission_mode TEXT NOT NULL DEFAULT 'radar_scout',
+  watchlist_id INTEGER,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_status TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  last_run_at TEXT NOT NULL DEFAULT '',
   watch_signals_json TEXT,
   signal_threshold REAL NOT NULL DEFAULT 0.65,
   cursor_dhash TEXT,
@@ -319,11 +334,24 @@ CREATE TABLE IF NOT EXISTS interaction_ledger (
   target_url TEXT NOT NULL DEFAULT '',
   reply_text TEXT NOT NULL DEFAULT '',
   post_group_id TEXT NOT NULL DEFAULT '',
+  publish_group_id TEXT NOT NULL DEFAULT '',
+  publish_node_id TEXT NOT NULL DEFAULT '',
+  author_handle TEXT NOT NULL DEFAULT '',
+  lead_id INTEGER,
   parent_id INTEGER,
   delay_s INTEGER NOT NULL DEFAULT 0,
   live_status TEXT NOT NULL DEFAULT 'submitted',
   metrics_json TEXT NOT NULL DEFAULT '{}',
   media_sha256 TEXT NOT NULL DEFAULT '',
+  next_verify_at REAL,
+  verify_stage TEXT NOT NULL DEFAULT '',
+  views_count INTEGER NOT NULL DEFAULT 0,
+  likes_count INTEGER NOT NULL DEFAULT 0,
+  bookmarks_count INTEGER NOT NULL DEFAULT 0,
+  replies_count INTEGER NOT NULL DEFAULT 0,
+  reposts_count INTEGER NOT NULL DEFAULT 0,
+  winner_flag INTEGER NOT NULL DEFAULT 0,
+  verified_at TEXT NOT NULL DEFAULT '',
   created_ts REAL NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
@@ -342,6 +370,12 @@ CREATE TABLE IF NOT EXISTS leads (
   stage TEXT NOT NULL DEFAULT 'new',
   actor_origin TEXT NOT NULL DEFAULT 'AGENT',
   assigned_profile TEXT NOT NULL DEFAULT '',
+  reply_draft TEXT NOT NULL DEFAULT '',
+  sniper_task_id INTEGER,
+  source_mission_id INTEGER,
+  score_reasons_json TEXT NOT NULL DEFAULT '[]',
+  replied_at TEXT,
+  snoozed_until REAL,
   custom_fields_json TEXT NOT NULL DEFAULT '{}',
   created_ts REAL NOT NULL,
   created_at TEXT NOT NULL,
@@ -453,6 +487,241 @@ CREATE INDEX IF NOT EXISTS idx_interactions_profile ON interaction_ledger(tenant
 CREATE INDEX IF NOT EXISTS idx_interactions_media ON interaction_ledger(tenant_id, site, media_sha256);
 CREATE INDEX IF NOT EXISTS idx_leads_score ON leads(tenant_id, intent_score DESC, created_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_site_stage ON leads(tenant_id, site, stage, created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_author ON leads(tenant_id, site, author_handle);
+
+-- v1.6 Growth Operations OS tables
+CREATE TABLE IF NOT EXISTS publish_slot_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  profile TEXT NOT NULL,
+  site TEXT NOT NULL DEFAULT '',
+  timezone_id TEXT NOT NULL DEFAULT 'UTC',
+  weekday INTEGER NOT NULL,
+  hour INTEGER NOT NULL,
+  minute INTEGER NOT NULL,
+  jitter_minutes INTEGER NOT NULL DEFAULT 12,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tenant_id, profile, weekday, hour, minute)
+);
+
+CREATE TABLE IF NOT EXISTS publish_groups (
+  group_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  flow_id TEXT NOT NULL DEFAULT '',
+  profile TEXT NOT NULL,
+  site TEXT NOT NULL,
+  publisher_route TEXT NOT NULL DEFAULT 'auto',
+  status TEXT NOT NULL DEFAULT 'draft',
+  title TEXT NOT NULL DEFAULT '',
+  topics_json TEXT NOT NULL DEFAULT '[]',
+  platform_settings_json TEXT NOT NULL DEFAULT '{}',
+  scheduled_at_ts REAL,
+  slot_key TEXT NOT NULL DEFAULT '',
+  timezone_id TEXT NOT NULL DEFAULT 'UTC',
+  repeat_interval_days INTEGER,
+  repeat_anchor_ts REAL,
+  evergreen_pool INTEGER NOT NULL DEFAULT 0,
+  auto_split_outlinks INTEGER NOT NULL DEFAULT 1,
+  preflight_json TEXT NOT NULL DEFAULT '{}',
+  source TEXT NOT NULL DEFAULT 'workspace',
+  thread_id INTEGER,
+  use_count INTEGER NOT NULL DEFAULT 0,
+  max_use_count INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  published_at_ts REAL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pub_groups_due ON publish_groups(status, scheduled_at_ts);
+CREATE INDEX IF NOT EXISTS idx_pub_groups_tenant_cal ON publish_groups(tenant_id, deleted_at, scheduled_at_ts);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pub_groups_flow_target
+  ON publish_groups(tenant_id, flow_id, profile, site) WHERE flow_id != '' AND deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pub_groups_slot_active
+  ON publish_groups(tenant_id, slot_key)
+  WHERE slot_key != '' AND deleted_at IS NULL AND status IN ('scheduled','queued','publishing','waiting_child');
+
+CREATE TABLE IF NOT EXISTS publish_nodes (
+  node_id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  seq_index INTEGER NOT NULL,
+  node_kind TEXT NOT NULL DEFAULT 'root',
+  reply_anchor TEXT NOT NULL DEFAULT 'none',
+  parent_node_id TEXT,
+  delay_s INTEGER NOT NULL DEFAULT 0,
+  delay_jitter_s INTEGER NOT NULL DEFAULT 15,
+  content_text TEXT NOT NULL DEFAULT '',
+  media_paths_json TEXT NOT NULL DEFAULT '[]',
+  content_fingerprint TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  not_before_ts REAL NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  armed_at_ts REAL,
+  task_id INTEGER,
+  interaction_id INTEGER,
+  provider_pending_json TEXT NOT NULL DEFAULT '{}',
+  release_id TEXT NOT NULL DEFAULT '',
+  release_url TEXT NOT NULL DEFAULT '',
+  error_kind TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  published_at_ts REAL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(group_id, seq_index)
+);
+CREATE INDEX IF NOT EXISTS idx_pub_nodes_ready ON publish_nodes(status, not_before_ts);
+CREATE INDEX IF NOT EXISTS idx_pub_nodes_task ON publish_nodes(task_id);
+
+CREATE TABLE IF NOT EXISTS publish_idempotency_keys (
+  scope TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'in_flight',
+  response_status INTEGER,
+  response_json TEXT,
+  lease_expires_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  PRIMARY KEY(scope, idem_key)
+);
+
+CREATE TABLE IF NOT EXISTS publish_attempts_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  group_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  attempt_no INTEGER NOT NULL,
+  route TEXT NOT NULL DEFAULT 'browser',
+  task_id INTEGER,
+  outcome TEXT NOT NULL DEFAULT '',
+  error_kind TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pub_attempts_node ON publish_attempts_log(node_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS media_assets (
+  media_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  profile TEXT NOT NULL DEFAULT '',
+  filename TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  duration_s REAL NOT NULL DEFAULT 0.0,
+  sha256 TEXT NOT NULL DEFAULT '',
+  use_count INTEGER NOT NULL DEFAULT 0,
+  max_use_count INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_assets_tenant ON media_assets(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_assets_sha ON media_assets(tenant_id, sha256);
+
+CREATE TABLE IF NOT EXISTS pulse_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  mission_id INTEGER NOT NULL,
+  task_id INTEGER,
+  profile TEXT NOT NULL DEFAULT '',
+  site TEXT NOT NULL DEFAULT '',
+  run_mode TEXT NOT NULL DEFAULT 'radar_scout',
+  status TEXT NOT NULL DEFAULT 'running',
+  steps INTEGER NOT NULL DEFAULT 0,
+  reflex_steps INTEGER NOT NULL DEFAULT 0,
+  posts_scanned INTEGER NOT NULL DEFAULT 0,
+  leads_captured INTEGER NOT NULL DEFAULT 0,
+  replies_drafted INTEGER NOT NULL DEFAULT 0,
+  replies_sent INTEGER NOT NULL DEFAULT 0,
+  metrics_updated INTEGER NOT NULL DEFAULT 0,
+  failure_reason TEXT NOT NULL DEFAULT '',
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  desktop_seconds REAL NOT NULL DEFAULT 0.0,
+  billed_tokens INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pulse_runs_mission ON pulse_runs(tenant_id, mission_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pulse_runs_profile ON pulse_runs(tenant_id, profile, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS watchlists (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  profile TEXT NOT NULL DEFAULT '',
+  site TEXT NOT NULL,
+  tier TEXT NOT NULL DEFAULT 'tier2_peer',
+  label TEXT NOT NULL DEFAULT '',
+  target_url TEXT NOT NULL DEFAULT '',
+  handles_json TEXT NOT NULL DEFAULT '[]',
+  keywords_json TEXT NOT NULL DEFAULT '[]',
+  negative_terms_json TEXT NOT NULL DEFAULT '[]',
+  max_age_min INTEGER NOT NULL DEFAULT 30,
+  author_cooldown_hours INTEGER NOT NULL DEFAULT 48,
+  auto_pilot_min_score INTEGER NOT NULL DEFAULT 88,
+  baseline_done INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_scanned_at REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watchlists_scope ON watchlists(tenant_id, site, enabled, tier);
+
+CREATE TABLE IF NOT EXISTS account_rate_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  profile TEXT NOT NULL,
+  site TEXT NOT NULL DEFAULT '',
+  action_kind TEXT NOT NULL,
+  target_key TEXT NOT NULL DEFAULT '',
+  author_handle TEXT NOT NULL DEFAULT '',
+  task_id INTEGER,
+  created_ts REAL NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_events_win ON account_rate_events(tenant_id, profile, action_kind, created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_rate_events_author ON account_rate_events(tenant_id, profile, author_handle, created_ts DESC);
+
+CREATE TABLE IF NOT EXISTS verification_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  interaction_id INTEGER NOT NULL,
+  publish_group_id TEXT NOT NULL DEFAULT '',
+  publish_node_id TEXT NOT NULL DEFAULT '',
+  profile TEXT NOT NULL,
+  site TEXT NOT NULL,
+  target_url TEXT NOT NULL DEFAULT '',
+  stage TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'creator_manage_ocr',
+  due_ts REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  result_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(interaction_id, stage)
+);
+CREATE INDEX IF NOT EXISTS idx_verif_due ON verification_jobs(status, due_ts, tenant_id, profile);
+
+CREATE TABLE IF NOT EXISTS account_groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  name TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  default_proxy_id TEXT NOT NULL DEFAULT '',
+  timezone_id TEXT NOT NULL DEFAULT 'UTC',
+  region_pool TEXT NOT NULL DEFAULT 'GLOBAL',
+  rank INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_account_groups_default
+  ON account_groups(tenant_id) WHERE is_default = 1;
 """
 
 CREDIT_RATES: dict[str, int] = {
@@ -619,10 +888,10 @@ class TaskStore:
             needs_migration = sig not in _INITIALIZED_DBS
             if not needs_migration:
                 try:
-                    has_ws = self.conn.execute(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='workspace_threads'"
+                    has_v16 = self.conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('workspace_threads','publish_groups','verification_jobs')"
                     ).fetchone()[0]
-                    if not has_ws:
+                    if int(has_v16 or 0) < 3:
                         needs_migration = True
                 except sqlite3.Error:
                     needs_migration = True
@@ -712,6 +981,15 @@ class TaskStore:
                         ("region_pool", "TEXT NOT NULL DEFAULT 'GLOBAL'"),
                         ("voice_card_json", "TEXT NOT NULL DEFAULT '{}'"),
                         ("publisher_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+                        ("timezone_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("proxy_url", "TEXT NOT NULL DEFAULT ''"),
+                        ("egress_risk_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("warmup_tier", "TEXT NOT NULL DEFAULT 'cold_start'"),
+                        ("daily_post_limit", "INTEGER NOT NULL DEFAULT 1"),
+                        ("daily_reply_limit", "INTEGER NOT NULL DEFAULT 5"),
+                        ("daily_follow_limit", "INTEGER NOT NULL DEFAULT 8"),
+                        ("daily_dm_limit", "INTEGER NOT NULL DEFAULT 0"),
+                        ("group_id", "INTEGER"),
                     ],
                 )
             if "events" in existing_tables:
@@ -726,6 +1004,12 @@ class TaskStore:
                         ("watch_signals_json", "TEXT"),
                         ("signal_threshold", "REAL NOT NULL DEFAULT 0.65"),
                         ("idle_streak", "INTEGER NOT NULL DEFAULT 0"),
+                        ("mission_mode", "TEXT NOT NULL DEFAULT 'radar_scout'"),
+                        ("watchlist_id", "INTEGER"),
+                        ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+                        ("last_status", "TEXT NOT NULL DEFAULT ''"),
+                        ("last_error", "TEXT NOT NULL DEFAULT ''"),
+                        ("last_run_at", "TEXT NOT NULL DEFAULT ''"),
                     ],
                 )
             if "usage_ledger" in existing_tables:
@@ -750,6 +1034,40 @@ class TaskStore:
                         ("live_status", "TEXT NOT NULL DEFAULT 'submitted'"),
                         ("metrics_json", "TEXT NOT NULL DEFAULT '{}'"),
                         ("media_sha256", "TEXT NOT NULL DEFAULT ''"),
+                        ("publish_group_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("publish_node_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("author_handle", "TEXT NOT NULL DEFAULT ''"),
+                        ("lead_id", "INTEGER"),
+                        ("next_verify_at", "REAL"),
+                        ("verify_stage", "TEXT NOT NULL DEFAULT ''"),
+                        ("views_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("likes_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("bookmarks_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("replies_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("reposts_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("winner_flag", "INTEGER NOT NULL DEFAULT 0"),
+                        ("verified_at", "TEXT NOT NULL DEFAULT ''"),
+                    ],
+                )
+                self.conn.execute(
+                    "UPDATE interaction_ledger SET publish_group_id=post_group_id "
+                    "WHERE publish_group_id='' AND post_group_id!=''"
+                )
+                self.conn.execute(
+                    "UPDATE interaction_ledger SET post_group_id=publish_group_id "
+                    "WHERE post_group_id='' AND publish_group_id!=''"
+                )
+            if "leads" in existing_tables:
+                self._add_missing_columns(
+                    self.conn,
+                    "leads",
+                    [
+                        ("reply_draft", "TEXT NOT NULL DEFAULT ''"),
+                        ("sniper_task_id", "INTEGER"),
+                        ("source_mission_id", "INTEGER"),
+                        ("score_reasons_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("replied_at", "TEXT"),
+                        ("snoozed_until", "REAL"),
                     ],
                 )
             if "visual_playbooks" in existing_tables:
@@ -1392,7 +1710,9 @@ class TaskStore:
         active_hour_start: int = 8,
         active_hour_end: int = 23,
         timezone_id: str = "UTC",
-        max_steps_per_pulse: int = 15,
+        max_steps_per_pulse: int = 28,
+        mission_mode: str = "radar_scout",
+        watchlist_id: int | None = None,
         watch_signals: list[str] | None = None,
         signal_threshold: float = 0.65,
         wake_immediately: bool = True,
@@ -1409,6 +1729,7 @@ class TaskStore:
                 raise ValueError("watch_signals supports at most 2000 signal questions per mission")
         thresh = max(0.05, min(0.99, float(0.65 if signal_threshold is None else signal_threshold)))
         signals_json = json.dumps(clean_signals, ensure_ascii=False) if clean_signals else None
+        eff_mode = (mission_mode or "radar_scout").strip() or "radar_scout"
 
         now = _now()
         now_ts = time.time()
@@ -1418,20 +1739,159 @@ class TaskStore:
         with self._lock:
             cur = self.conn.execute(
                 "INSERT INTO missions(tenant_id, profile, site, goal, status, interval_min_s, interval_max_s, "
-                "active_hour_start, active_hour_end, timezone_id, max_steps_per_pulse, watch_signals_json, "
-                "signal_threshold, next_wake_at, created_at, updated_at) "
-                "VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?)",
+                "active_hour_start, active_hour_end, timezone_id, max_steps_per_pulse, mission_mode, watchlist_id, "
+                "watch_signals_json, signal_threshold, next_wake_at, created_at, updated_at) "
+                "VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     tenant_id, profile, site, goal,
                     int(interval_min_s), int(interval_max_s),
                     int(active_hour_start), int(active_hour_end),
                     timezone_id or "UTC", int(max_steps_per_pulse),
+                    eff_mode, int(watchlist_id) if watchlist_id is not None else None,
                     signals_json, round(thresh, 4),
                     next_wake, now, now,
                 ),
             )
             self.conn.commit()
             return int(cur.lastrowid)
+
+    def update_mission_status_meta(
+        self,
+        mission_id: int,
+        *,
+        tenant_id: str | None = None,
+        last_status: str | None = None,
+        last_error: str | None = None,
+        last_run_at: str | None = None,
+        consecutive_failures: int | None = None,
+        status: str | None = None,
+        next_wake_at: float | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        vals: list[Any] = []
+        if last_status is not None:
+            sets.append("last_status=?")
+            vals.append(str(last_status)[:64])
+        if last_error is not None:
+            sets.append("last_error=?")
+            vals.append(str(last_error)[:500])
+        if last_run_at is not None:
+            sets.append("last_run_at=?")
+            vals.append(str(last_run_at)[:64])
+        if consecutive_failures is not None:
+            sets.append("consecutive_failures=?")
+            vals.append(max(0, int(consecutive_failures)))
+        if status is not None and status in ("active", "paused", "stopped"):
+            sets.append("status=?")
+            vals.append(str(status))
+        if next_wake_at is not None:
+            sets.append("next_wake_at=?")
+            vals.append(float(next_wake_at))
+        if not sets:
+            return self.get_mission(mission_id, tenant_id=tenant_id)
+        sets.append("updated_at=?")
+        vals.append(_now())
+        where = "id=?"
+        vals.append(int(mission_id))
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            vals.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(f"UPDATE missions SET {', '.join(sets)} WHERE {where}", vals)
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
+            return self._hydrate_mission_row(row)
+
+    def update_mission_config(
+        self,
+        mission_id: int,
+        *,
+        tenant_id: str | None = None,
+        profile: str | None = None,
+        site: str | None = None,
+        goal: str | None = None,
+        interval_min_s: int | None = None,
+        interval_max_s: int | None = None,
+        active_hour_start: int | None = None,
+        active_hour_end: int | None = None,
+        timezone_id: str | None = None,
+        max_steps_per_pulse: int | None = None,
+        mission_mode: str | None = None,
+        watchlist_id: int | None = None,
+        clear_watchlist_id: bool = False,
+        watch_signals: list[str] | None = None,
+        signal_threshold: float | None = None,
+        status: str | None = None,
+        next_wake_at: float | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        vals: list[Any] = []
+        if profile is not None:
+            sets.append("profile=?")
+            vals.append(str(profile).strip())
+        if site is not None:
+            sets.append("site=?")
+            vals.append(str(site).strip().lower())
+        if goal is not None:
+            sets.append("goal=?")
+            vals.append(str(goal))
+        if interval_min_s is not None:
+            sets.append("interval_min_s=?")
+            vals.append(max(5, int(interval_min_s)))
+        if interval_max_s is not None:
+            sets.append("interval_max_s=?")
+            vals.append(max(5, int(interval_max_s)))
+        if active_hour_start is not None:
+            sets.append("active_hour_start=?")
+            vals.append(max(0, min(23, int(active_hour_start))))
+        if active_hour_end is not None:
+            sets.append("active_hour_end=?")
+            vals.append(max(0, min(24, int(active_hour_end))))
+        if timezone_id is not None:
+            sets.append("timezone_id=?")
+            vals.append(str(timezone_id).strip() or "UTC")
+        if max_steps_per_pulse is not None:
+            sets.append("max_steps_per_pulse=?")
+            vals.append(max(1, min(120, int(max_steps_per_pulse))))
+        if mission_mode is not None:
+            sets.append("mission_mode=?")
+            vals.append(str(mission_mode).strip() or "radar_scout")
+        if clear_watchlist_id:
+            sets.append("watchlist_id=NULL")
+        elif watchlist_id is not None:
+            sets.append("watchlist_id=?")
+            vals.append(int(watchlist_id))
+        if watch_signals is not None:
+            clean_sigs = [str(s).strip()[:500] for s in watch_signals if str(s or "").strip()][:2000]
+            sets.append("watch_signals_json=?")
+            vals.append(json.dumps(clean_sigs, ensure_ascii=False) if clean_sigs else None)
+        if signal_threshold is not None:
+            sets.append("signal_threshold=?")
+            vals.append(round(max(0.05, min(0.99, float(signal_threshold))), 4))
+        if status is not None and status in ("active", "paused", "stopped"):
+            sets.append("status=?")
+            vals.append(str(status))
+        if next_wake_at is not None:
+            sets.append("next_wake_at=?")
+            vals.append(float(next_wake_at))
+        if not sets:
+            return self.get_mission(mission_id, tenant_id=tenant_id)
+        sets.append("updated_at=?")
+        vals.append(_now())
+        where = "id=?"
+        vals.append(int(mission_id))
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            vals.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(f"UPDATE missions SET {', '.join(sets)} WHERE {where}", vals)
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM missions WHERE id=?", (int(mission_id),)).fetchone()
+            return self._hydrate_mission_row(row)
 
     def control_mission(self, mission_id: int, action: str, *, tenant_id: str | None = None) -> dict | None:
         status_map = {"pause": "paused", "resume": "active", "stop": "stopped"}
@@ -2634,21 +3094,241 @@ class TaskStore:
             )
             self.conn.commit()
 
+    @staticmethod
+    def _hydrate_roster_row(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["voice_card"] = json.loads(d.get("voice_card_json") or "{}")
+        except (TypeError, ValueError):
+            d["voice_card"] = {}
+        try:
+            d["egress_risk"] = json.loads(d.get("egress_risk_json") or "{}")
+        except (TypeError, ValueError):
+            d["egress_risk"] = {}
+        return d
+
+    def get_roster_account(self, tenant_id: str, profile: str) -> dict[str, Any] | None:
+        with self._read_ctx() as rc:
+            row = rc.execute(
+                "SELECT * FROM account_roster WHERE tenant_id=? AND profile=?",
+                ((tenant_id or "default").strip(), str(profile)),
+            ).fetchone()
+            return self._hydrate_roster_row(row) if row else None
+
+    def update_roster_config(
+        self,
+        tenant_id: str,
+        profile: str,
+        *,
+        proxy_url: str | None = None,
+        timezone_id: str | None = None,
+        egress_risk: dict[str, Any] | None = None,
+        egress_risk_json: str | None = None,
+        warmup_tier: str | None = None,
+        daily_post_limit: int | None = None,
+        daily_reply_limit: int | None = None,
+        daily_follow_limit: int | None = None,
+        daily_dm_limit: int | None = None,
+        device_label: str | None = None,
+        publisher_mode: str | None = None,
+        handle: str | None = None,
+        stage: str | None = None,
+        site: str | None = None,
+        notes: str | None = None,
+        proxy_group: str | None = None,
+        assigned_proxy_id: str | None = None,
+        region_pool: str | None = None,
+        group_id: int | None = None,
+        trust_score: float | None = None,
+        cookie_expires_at: float | None = None,
+        last_login_verified_at: float | None = None,
+        create_if_missing: bool = False,
+    ) -> dict[str, Any] | None:
+        tid = (tenant_id or "default").strip()
+        prof = str(profile or "").strip()
+        if not prof:
+            raise ValueError("profile must not be empty")
+        if warmup_tier is not None and warmup_tier not in ("cold_start", "warming", "trusted"):
+            raise ValueError(f"invalid warmup_tier: {warmup_tier!r}")
+        if publisher_mode is not None and publisher_mode not in ("auto", "direct_api", "browser"):
+            raise ValueError(f"invalid publisher_mode: {publisher_mode!r}")
+
+        sets: list[str] = []
+        vals: list[Any] = []
+        if proxy_url is not None:
+            sets.append("proxy_url=?")
+            vals.append(str(proxy_url).strip())
+        if timezone_id is not None:
+            sets.append("timezone_id=?")
+            vals.append(str(timezone_id).strip())
+        if egress_risk is not None:
+            sets.append("egress_risk_json=?")
+            vals.append(json.dumps(egress_risk, ensure_ascii=False))
+        elif egress_risk_json is not None:
+            sets.append("egress_risk_json=?")
+            vals.append(str(egress_risk_json))
+        if warmup_tier is not None:
+            sets.append("warmup_tier=?")
+            vals.append(str(warmup_tier))
+        if daily_post_limit is not None:
+            sets.append("daily_post_limit=?")
+            vals.append(max(0, int(daily_post_limit)))
+        if daily_reply_limit is not None:
+            sets.append("daily_reply_limit=?")
+            vals.append(max(0, int(daily_reply_limit)))
+        if daily_follow_limit is not None:
+            sets.append("daily_follow_limit=?")
+            vals.append(max(0, int(daily_follow_limit)))
+        if daily_dm_limit is not None:
+            sets.append("daily_dm_limit=?")
+            vals.append(max(0, int(daily_dm_limit)))
+        if device_label is not None:
+            sets.append("device_label=?")
+            vals.append(str(device_label).strip()[:120])
+        if publisher_mode is not None:
+            sets.append("publisher_mode=?")
+            vals.append(str(publisher_mode))
+        if handle is not None:
+            sets.append("handle=?")
+            vals.append(str(handle).strip()[:120])
+        if stage is not None:
+            sets.append("stage=?")
+            vals.append(str(stage).strip())
+        if site is not None:
+            sets.append("site=?")
+            vals.append(str(site).strip().lower())
+        if notes is not None:
+            sets.append("notes=?")
+            vals.append(str(notes))
+        if proxy_group is not None:
+            sets.append("proxy_group=?")
+            vals.append(str(proxy_group).strip())
+        if assigned_proxy_id is not None:
+            sets.append("assigned_proxy_id=?")
+            vals.append(str(assigned_proxy_id).strip())
+        if region_pool is not None:
+            sets.append("region_pool=?")
+            vals.append(str(region_pool).strip().upper())
+        if group_id is not None:
+            sets.append("group_id=?")
+            vals.append(int(group_id))
+        if trust_score is not None:
+            sets.append("trust_score=?")
+            vals.append(float(trust_score))
+        if cookie_expires_at is not None:
+            sets.append("cookie_expires_at=?")
+            vals.append(float(cookie_expires_at))
+        if last_login_verified_at is not None:
+            sets.append("last_login_verified_at=?")
+            vals.append(float(last_login_verified_at))
+
+        with self._lock:
+            exists = self.conn.execute(
+                "SELECT 1 FROM account_roster WHERE tenant_id=? AND profile=?", (tid, prof)
+            ).fetchone()
+            if not exists:
+                if not create_if_missing:
+                    return None
+                norm_s = (site or "").strip().lower()
+                self.conn.execute(
+                    "INSERT INTO account_roster(tenant_id, profile, site, region_pool, voice_card_json, updated_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (
+                        tid,
+                        prof,
+                        norm_s,
+                        (region_pool or infer_region_pool(norm_s)).strip().upper(),
+                        json.dumps(generate_orthogonal_voice_card(tid, prof), ensure_ascii=False),
+                        _now(),
+                    ),
+                )
+            if sets:
+                sets.append("updated_at=?")
+                vals.append(_now())
+                vals.extend([tid, prof])
+                self.conn.execute(
+                    f"UPDATE account_roster SET {', '.join(sets)} WHERE tenant_id=? AND profile=?",
+                    vals,
+                )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM account_roster WHERE tenant_id=? AND profile=?", (tid, prof)
+            ).fetchone()
+            return self._hydrate_roster_row(row) if row else None
+
+    def list_account_groups(self, tenant_id: str = "default") -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                "SELECT * FROM account_groups WHERE tenant_id=? ORDER BY is_default DESC, rank ASC, id ASC",
+                (tid,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_default"] = bool(d.get("is_default"))
+                out.append(d)
+            return out
+
+    def upsert_account_group(
+        self,
+        tenant_id: str,
+        name: str,
+        *,
+        group_id: int | None = None,
+        is_default: bool = False,
+        default_proxy_id: str = "",
+        timezone_id: str = "UTC",
+        region_pool: str = "GLOBAL",
+        rank: int = 0,
+    ) -> dict[str, Any]:
+        tid = (tenant_id or "default").strip()
+        gname = str(name or "").strip()[:80]
+        if not gname:
+            raise ValueError("account group name must not be empty")
+        pool = (region_pool or "GLOBAL").strip().upper()
+        if pool not in ("CN", "GLOBAL"):
+            raise ValueError(f"invalid region_pool: {region_pool!r}")
+        now = _now()
+        with self._lock:
+            if is_default:
+                self.conn.execute(
+                    "UPDATE account_groups SET is_default=0, updated_at=? WHERE tenant_id=? AND is_default=1",
+                    (now, tid),
+                )
+            if group_id is not None:
+                self.conn.execute(
+                    "UPDATE account_groups SET name=?, is_default=?, default_proxy_id=?, timezone_id=?, "
+                    "region_pool=?, rank=?, updated_at=? WHERE id=? AND tenant_id=?",
+                    (gname, 1 if is_default else 0, str(default_proxy_id or "").strip(),
+                     str(timezone_id or "UTC").strip(), pool, int(rank), now, int(group_id), tid),
+                )
+                target_id = int(group_id)
+            else:
+                cur = self.conn.execute(
+                    "INSERT INTO account_groups(tenant_id, name, is_default, default_proxy_id, timezone_id, "
+                    "region_pool, rank, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (tid, gname, 1 if is_default else 0, str(default_proxy_id or "").strip(),
+                     str(timezone_id or "UTC").strip(), pool, int(rank), now, now),
+                )
+                target_id = int(cur.lastrowid)
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM account_groups WHERE id=? AND tenant_id=?", (target_id, tid)
+            ).fetchone()
+        if not row:
+            raise ValueError(f"account group {target_id} not found")
+        d = dict(row)
+        d["is_default"] = bool(d.get("is_default"))
+        return d
+
     def list_roster(self, *, tenant_id: str = "default") -> list[dict[str, Any]]:
         with self._read_ctx() as rc:
             rows = rc.execute(
                 "SELECT * FROM account_roster WHERE tenant_id=? ORDER BY profile ASC",
                 (tenant_id,),
             ).fetchall()
-            out: list[dict[str, Any]] = []
-            for r in rows:
-                d = dict(r)
-                try:
-                    d["voice_card"] = json.loads(d.get("voice_card_json") or "{}")
-                except (TypeError, ValueError):
-                    d["voice_card"] = {}
-                out.append(d)
-            return out
+            return [self._hydrate_roster_row(r) for r in rows]
 
     # -- policy events / attention / sources (indexed range queries) --------
     def add_event(self, type_: str, detail: str | None = None, *, tenant_id: str = "default") -> int:
@@ -2980,11 +3660,24 @@ class TaskStore:
         reply_text: str = "",
         task_id: int | None = None,
         post_group_id: str = "",
+        publish_group_id: str = "",
+        publish_node_id: str = "",
+        author_handle: str = "",
+        lead_id: int | None = None,
         parent_id: int | None = None,
         delay_s: int = 0,
         live_status: str = "submitted",
         metrics: dict[str, Any] | None = None,
         media_sha256: str = "",
+        next_verify_at: float | None = None,
+        verify_stage: str = "",
+        views_count: int = 0,
+        likes_count: int = 0,
+        bookmarks_count: int = 0,
+        replies_count: int = 0,
+        reposts_count: int = 0,
+        winner_flag: int = 0,
+        verified_at: str = "",
     ) -> int:
         norm_site = normalize_site_domain(site) or (site or "generic").strip().lower()
         t_url = (target_url or "").strip()[:500]
@@ -2996,14 +3689,23 @@ class TaskStore:
         r_txt = (reply_text or "").strip()[:1000]
         now_s = _now()
         now_ts = time.time()
-        m_json = json.dumps(metrics or {}, ensure_ascii=False)
+        m_dict = dict(metrics or {})
+        m_json = json.dumps(m_dict, ensure_ascii=False)
         sha = (media_sha256 or "").strip().lower()
+        eff_group_id = (publish_group_id or post_group_id or "").strip()
+        v_cnt = int(views_count or m_dict.get("views") or 0)
+        l_cnt = int(likes_count or m_dict.get("likes") or 0)
+        b_cnt = int(bookmarks_count or m_dict.get("bookmarks") or m_dict.get("saves") or 0)
+        rp_cnt = int(replies_count or m_dict.get("replies") or m_dict.get("comments") or 0)
+        rs_cnt = int(reposts_count or m_dict.get("reposts") or m_dict.get("shares") or 0)
         with self._lock:
             cur = self.conn.execute(
                 "INSERT INTO interaction_ledger(tenant_id, profile, site, task_id, action_kind, "
-                "target_key, target_url, reply_text, post_group_id, parent_id, delay_s, "
-                "live_status, metrics_json, media_sha256, created_ts, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "target_key, target_url, reply_text, post_group_id, publish_group_id, publish_node_id, "
+                "author_handle, lead_id, parent_id, delay_s, live_status, metrics_json, media_sha256, "
+                "next_verify_at, verify_stage, views_count, likes_count, bookmarks_count, "
+                "replies_count, reposts_count, winner_flag, verified_at, created_ts, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     tenant_id or "default",
                     profile,
@@ -3013,18 +3715,46 @@ class TaskStore:
                     eff_key,
                     t_url,
                     r_txt,
-                    str(post_group_id or "").strip(),
+                    eff_group_id,
+                    eff_group_id,
+                    str(publish_node_id or "").strip(),
+                    str(author_handle or "").strip()[:120],
+                    int(lead_id) if lead_id is not None else None,
                     int(parent_id) if parent_id is not None else None,
                     max(0, int(delay_s or 0)),
                     str(live_status or "submitted").strip(),
                     m_json,
                     sha,
+                    float(next_verify_at) if next_verify_at is not None else None,
+                    str(verify_stage or "").strip(),
+                    v_cnt,
+                    l_cnt,
+                    b_cnt,
+                    rp_cnt,
+                    rs_cnt,
+                    1 if winner_flag else 0,
+                    str(verified_at or "").strip(),
                     now_ts,
                     now_s,
                 ),
             )
             self.conn.commit()
             return int(cur.lastrowid)
+
+    @staticmethod
+    def _hydrate_interaction_row(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["metrics"] = json.loads(d.get("metrics_json") or "{}")
+            if not isinstance(d["metrics"], dict):
+                d["metrics"] = {}
+        except (TypeError, ValueError):
+            d["metrics"] = {}
+        eff_gid = d.get("publish_group_id") or d.get("post_group_id") or ""
+        d["publish_group_id"] = eff_gid
+        d["post_group_id"] = eff_gid
+        d["winner_flag"] = bool(d.get("winner_flag"))
+        return d
 
     def update_interaction_verification(
         self,
@@ -3034,10 +3764,23 @@ class TaskStore:
         metrics: dict[str, Any] | None = None,
         target_url: str | None = None,
         tenant_id: str | None = None,
+        verify_stage: str | None = None,
+        verified_at: str | None = None,
+        next_verify_at: float | None = None,
+        winner_flag: bool | int | None = None,
+        views_count: int | None = None,
+        likes_count: int | None = None,
+        bookmarks_count: int | None = None,
+        replies_count: int | None = None,
+        reposts_count: int | None = None,
     ) -> bool:
-        """Update post/comment live verification status (`submitted | published | under_review | removed | verified_live`)."""
+        """Update post/comment live verification status and sync 5-dim telemetry columns."""
         with self._lock:
-            q = "SELECT id, metrics_json, target_url FROM interaction_ledger WHERE id=?"
+            q = (
+                "SELECT id, metrics_json, target_url, verify_stage, verified_at, next_verify_at, "
+                "winner_flag, views_count, likes_count, bookmarks_count, replies_count, reposts_count "
+                "FROM interaction_ledger WHERE id=?"
+            )
             args: list[Any] = [int(interaction_id)]
             if tenant_id is not None:
                 q += " AND tenant_id=?"
@@ -3055,12 +3798,114 @@ class TaskStore:
             if metrics:
                 merged_metrics.update(metrics)
             new_url = (target_url or "").strip()[:500] if target_url is not None else row["target_url"]
+            new_stage = str(verify_stage).strip() if verify_stage is not None else str(row["verify_stage"] or "")
+            new_vat = (
+                str(verified_at).strip()
+                if verified_at is not None
+                else (_now() if (verify_stage is not None or metrics) else str(row["verified_at"] or ""))
+            )
+            new_nva = float(next_verify_at) if next_verify_at is not None else row["next_verify_at"]
+            new_win = int(bool(winner_flag)) if winner_flag is not None else int(row["winner_flag"] or 0)
+
+            def _pick_metric(explicit: int | None, keys: tuple[str, ...], fallback: Any) -> int:
+                if explicit is not None:
+                    return max(0, int(explicit))
+                for k in keys:
+                    if metrics and metrics.get(k) is not None:
+                        try:
+                            return max(0, int(metrics[k]))
+                        except (TypeError, ValueError):
+                            pass
+                return max(0, int(fallback or 0))
+
+            v_cnt = _pick_metric(views_count, ("views", "impressions", "views_count"), row["views_count"])
+            l_cnt = _pick_metric(likes_count, ("likes", "likes_count"), row["likes_count"])
+            b_cnt = _pick_metric(bookmarks_count, ("bookmarks", "saves", "bookmarks_count"), row["bookmarks_count"])
+            rp_cnt = _pick_metric(replies_count, ("replies", "comments", "replies_count"), row["replies_count"])
+            rs_cnt = _pick_metric(reposts_count, ("reposts", "shares", "reposts_count"), row["reposts_count"])
+
             self.conn.execute(
-                "UPDATE interaction_ledger SET live_status=?, metrics_json=?, target_url=? WHERE id=?",
-                (str(live_status).strip(), json.dumps(merged_metrics, ensure_ascii=False), new_url, int(interaction_id)),
+                "UPDATE interaction_ledger SET live_status=?, metrics_json=?, target_url=?, "
+                "verify_stage=?, verified_at=?, next_verify_at=?, winner_flag=?, "
+                "views_count=?, likes_count=?, bookmarks_count=?, replies_count=?, reposts_count=? "
+                "WHERE id=?",
+                (
+                    str(live_status).strip(),
+                    json.dumps(merged_metrics, ensure_ascii=False),
+                    new_url,
+                    new_stage,
+                    new_vat,
+                    new_nva,
+                    new_win,
+                    v_cnt,
+                    l_cnt,
+                    b_cnt,
+                    rp_cnt,
+                    rs_cnt,
+                    int(interaction_id),
+                ),
             )
             self.conn.commit()
             return True
+
+    def list_interactions_telemetry(
+        self,
+        tenant_id: str = "default",
+        *,
+        site: str = "",
+        profile: str = "",
+        days: int = 30,
+        action_kind: str = "",
+        winner_only: bool = False,
+        include_internal: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tid]
+        if not include_internal:
+            clauses.append("profile != 'ws-default'")
+            clauses.append("LOWER(site) NOT IN ('httpbin.org', 'example.com', 'localhost', '127.0.0.1')")
+            clauses.append("LOWER(COALESCE(target_url, '')) NOT LIKE '%://httpbin.org%'")
+        if days and int(days) > 0:
+            clauses.append("created_ts >= ?")
+            args.append(time.time() - float(days) * 86400.0)
+        if site:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or site.strip().lower())
+        if profile:
+            clauses.append("profile=?")
+            args.append(profile.strip())
+        if action_kind:
+            clauses.append("action_kind=?")
+            args.append(action_kind.strip())
+        if winner_only:
+            clauses.append("winner_flag=1")
+        args.append(max(1, min(500, int(limit))))
+        sql = f"SELECT * FROM interaction_ledger WHERE {' AND '.join(clauses)} ORDER BY created_ts DESC, id DESC LIMIT ?"
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
+            return [self._hydrate_interaction_row(r) for r in rows]
+
+    def mark_interaction_winner(
+        self,
+        interaction_id: int,
+        winner_flag: bool = True,
+        *,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            where = "id=?"
+            args: list[Any] = [1 if winner_flag else 0, int(interaction_id)]
+            if tenant_id is not None:
+                where += " AND tenant_id=?"
+                args.append(str(tenant_id))
+            cur = self.conn.execute(f"UPDATE interaction_ledger SET winner_flag=? WHERE {where}", args)
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM interaction_ledger WHERE id=?", (int(interaction_id),)).fetchone()
+            return self._hydrate_interaction_row(row) if row else None
 
     def check_same_platform_video_used(
         self,
@@ -3614,9 +4459,17 @@ class TaskStore:
         d = dict(row)
         d["promo_allowed"] = bool(d.get("promo_allowed"))
         try:
-            d["custom_fields"] = json.loads(d.get("custom_fields_json") or "{}")
+            cf = json.loads(d.get("custom_fields_json") or "{}")
+            d["custom_fields"] = cf if isinstance(cf, dict) else {}
         except (TypeError, ValueError):
             d["custom_fields"] = {}
+        try:
+            sr = json.loads(d.get("score_reasons_json") or "[]")
+            d["score_reasons"] = sr if isinstance(sr, list) else []
+        except (TypeError, ValueError):
+            d["score_reasons"] = []
+        sh = d["custom_fields"].get("stage_history")
+        d["stage_history"] = sh if isinstance(sh, list) else []
         return d
 
     def upsert_lead(
@@ -3634,6 +4487,12 @@ class TaskStore:
         stage: str = "new",
         actor_origin: str = "AGENT",
         assigned_profile: str = "",
+        reply_draft: str | None = None,
+        sniper_task_id: int | None = None,
+        source_mission_id: int | None = None,
+        score_reasons: list[Any] | None = None,
+        replied_at: str | None = None,
+        snoozed_until: float | None = None,
         custom_fields: dict[str, Any] | None = None,
         webhook_url: str | None = None,
     ) -> dict[str, Any]:
@@ -3659,14 +4518,17 @@ class TaskStore:
         score = max(0, min(100, int(intent_score)))
         promo_int = 1 if promo_allowed else 0
         cf_json = json.dumps(custom_fields or {}, ensure_ascii=False)
+        sr_json = json.dumps(score_reasons if score_reasons is not None else [], ensure_ascii=False)
+        has_sr = 1 if score_reasons is not None else 0
         now = _now()
         now_ts = time.time()
         with self._lock:
             self.conn.execute(
                 "INSERT INTO leads(tenant_id, site, source_url, target_key, author_handle, title, snippet, "
-                "intent_score, promo_allowed, stage, actor_origin, assigned_profile, custom_fields_json, "
-                "created_ts, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "intent_score, promo_allowed, stage, actor_origin, assigned_profile, reply_draft, "
+                "sniper_task_id, source_mission_id, score_reasons_json, replied_at, snoozed_until, "
+                "custom_fields_json, created_ts, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(tenant_id, site, target_key) DO UPDATE SET "
                 "source_url=CASE WHEN excluded.source_url!='' THEN excluded.source_url ELSE leads.source_url END, "
                 "author_handle=CASE WHEN excluded.author_handle!='' THEN excluded.author_handle ELSE leads.author_handle END, "
@@ -3677,14 +4539,27 @@ class TaskStore:
                 "stage=excluded.stage, "
                 "actor_origin=excluded.actor_origin, "
                 "assigned_profile=CASE WHEN excluded.assigned_profile!='' THEN excluded.assigned_profile ELSE leads.assigned_profile END, "
-                "custom_fields_json=excluded.custom_fields_json, "
+                "reply_draft=CASE WHEN ? IS NOT NULL THEN excluded.reply_draft ELSE leads.reply_draft END, "
+                "sniper_task_id=CASE WHEN ? IS NOT NULL THEN excluded.sniper_task_id ELSE leads.sniper_task_id END, "
+                "source_mission_id=CASE WHEN ? IS NOT NULL THEN excluded.source_mission_id ELSE leads.source_mission_id END, "
+                "score_reasons_json=CASE WHEN ?=1 THEN excluded.score_reasons_json ELSE leads.score_reasons_json END, "
+                "replied_at=CASE WHEN ? IS NOT NULL THEN excluded.replied_at ELSE leads.replied_at END, "
+                "snoozed_until=CASE WHEN ? IS NOT NULL THEN excluded.snoozed_until ELSE leads.snoozed_until END, "
+                "custom_fields_json=CASE WHEN excluded.custom_fields_json!='{}' THEN excluded.custom_fields_json ELSE leads.custom_fields_json END, "
                 "updated_at=excluded.updated_at",
                 (
                     tid, norm_site, s_url, eff_key, (author_handle or "").strip()[:120],
                     (title or "").strip()[:300], (snippet or "").strip()[:1000],
                     score, promo_int, (stage or "new").strip(),
                     (actor_origin or "AGENT").strip(), (assigned_profile or "").strip(),
+                    str(reply_draft) if reply_draft is not None else "",
+                    int(sniper_task_id) if sniper_task_id is not None else None,
+                    int(source_mission_id) if source_mission_id is not None else None,
+                    sr_json,
+                    str(replied_at) if replied_at is not None else None,
+                    float(snoozed_until) if snoozed_until is not None else None,
                     cf_json, now_ts, now, now,
+                    reply_draft, sniper_task_id, source_mission_id, has_sr, replied_at, snoozed_until,
                 ),
             )
             self.conn.commit()
@@ -3714,6 +4589,132 @@ class TaskStore:
             hook_sent = True
         lead["webhook_triggered"] = hook_sent
         return lead
+
+    def get_lead(self, lead_id: int, *, tenant_id: str | None = None) -> dict[str, Any] | None:
+        with self._read_ctx() as rc:
+            if tenant_id is not None:
+                row = rc.execute(
+                    "SELECT * FROM leads WHERE id=? AND tenant_id=?", (int(lead_id), str(tenant_id))
+                ).fetchone()
+            else:
+                row = rc.execute("SELECT * FROM leads WHERE id=?", (int(lead_id),)).fetchone()
+            return self._hydrate_lead_row(row) if row else None
+
+    def list_leads(
+        self,
+        tenant_id: str = "default",
+        *,
+        stage: str = "",
+        site: str = "",
+        account: str = "",
+        assigned_profile: str = "",
+        min_score: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?", "intent_score>=?"]
+        args: list[Any] = [tid, int(min_score or 0)]
+        st = (stage or "").strip()
+        if st == "pending":
+            clauses.append("stage IN ('new', 'captured', 'reply_drafted', 'drafted')")
+        elif st == "captured":
+            clauses.append("stage IN ('captured', 'new')")
+        elif st == "reply_drafted":
+            clauses.append("stage IN ('reply_drafted', 'drafted')")
+        elif st:
+            clauses.append("stage=?")
+            args.append(st)
+        if site:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or site.strip().lower())
+        prof = (assigned_profile or account or "").strip()
+        if prof:
+            clauses.append("assigned_profile=?")
+            args.append(prof)
+        args.append(max(1, min(500, int(limit))))
+        sql = f"SELECT * FROM leads WHERE {' AND '.join(clauses)} ORDER BY intent_score DESC, created_ts DESC LIMIT ?"
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
+            return [self._hydrate_lead_row(r) for r in rows]
+
+    def count_leads_by_stage(self, tenant_id: str = "default") -> dict[str, int]:
+        tid = (tenant_id or "default").strip()
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                "SELECT stage, COUNT(*) AS cnt FROM leads WHERE tenant_id=? GROUP BY stage", (tid,)
+            ).fetchall()
+        raw_counts = {str(r["stage"]): int(r["cnt"]) for r in rows}
+        counts = dict(raw_counts)
+        counts["captured"] = raw_counts.get("captured", 0) + raw_counts.get("new", 0)
+        counts["reply_drafted"] = raw_counts.get("reply_drafted", 0) + raw_counts.get("drafted", 0)
+        counts["pending"] = sum(
+            raw_counts.get(s, 0) for s in ("new", "captured", "reply_drafted", "drafted")
+        )
+        return counts
+
+    def update_lead_stage(
+        self,
+        lead_id: int,
+        stage: str,
+        *,
+        tenant_id: str | None = None,
+        reply_draft: str | None = None,
+        sniper_task_id: int | None = None,
+        replied_at: str | None = None,
+        snoozed_until: float | None = None,
+        clear_snooze: bool = False,
+        note: str = "",
+        actor: str = "user",
+    ) -> dict[str, Any] | None:
+        now = _now()
+        new_stage = str(stage or "").strip()
+        if not new_stage:
+            raise ValueError("stage must not be empty")
+        with self._lock:
+            q = "SELECT * FROM leads WHERE id=?"
+            args: list[Any] = [int(lead_id)]
+            if tenant_id is not None:
+                q += " AND tenant_id=?"
+                args.append(str(tenant_id))
+            row = self.conn.execute(q, args).fetchone()
+            if not row:
+                return None
+            prev_stage = str(row["stage"] or "")
+            try:
+                cf = json.loads(row["custom_fields_json"] or "{}")
+                if not isinstance(cf, dict):
+                    cf = {}
+            except (TypeError, ValueError):
+                cf = {}
+            hist = list(cf.get("stage_history") or [])
+            hist.append({
+                "from": prev_stage,
+                "to": new_stage,
+                "actor": str(actor or "user")[:40],
+                "note": str(note or "")[:200],
+                "at": now,
+            })
+            cf["stage_history"] = hist[-10:]
+            eff_draft = str(reply_draft) if reply_draft is not None else str(row["reply_draft"] or "")
+            eff_task = int(sniper_task_id) if sniper_task_id is not None else row["sniper_task_id"]
+            eff_replied = str(replied_at) if replied_at is not None else row["replied_at"]
+            if clear_snooze:
+                eff_snooze = None
+            elif snoozed_until is not None:
+                eff_snooze = float(snoozed_until)
+            else:
+                eff_snooze = row["snoozed_until"]
+            self.conn.execute(
+                "UPDATE leads SET stage=?, reply_draft=?, sniper_task_id=?, replied_at=?, snoozed_until=?, "
+                "custom_fields_json=?, updated_at=? WHERE id=?",
+                (
+                    new_stage, eff_draft, eff_task, eff_replied, eff_snooze,
+                    json.dumps(cf, ensure_ascii=False), now, int(lead_id),
+                ),
+            )
+            self.conn.commit()
+            updated = self.conn.execute("SELECT * FROM leads WHERE id=?", (int(lead_id),)).fetchone()
+            return self._hydrate_lead_row(updated) if updated else None
 
     def search_leads(
         self,
@@ -4152,6 +5153,1767 @@ class TaskStore:
             )
             self.conn.commit()
             return cur.rowcount > 0
+
+    # -- v1.6 Publish Slot Rules, Groups, Nodes, Idempotency & Attempts -----
+    _ALLOWED_MEDIA_KEYS: tuple[str, ...] = (
+        "media_id", "url", "rel_path", "filename", "mime", "mime_type",
+        "width", "height", "duration_s", "sha256", "size_bytes",
+    )
+
+    @classmethod
+    def _sanitize_media_items(cls, media_list: Any) -> list[Any]:
+        """Allowlist clean media metadata and strip `local_preview`, `data:` URIs, and >4096-char blobs."""
+        if not isinstance(media_list, list):
+            return []
+        out: list[Any] = []
+        allowed = set(cls._ALLOWED_MEDIA_KEYS)
+        for item in media_list:
+            if isinstance(item, dict):
+                clean: dict[str, Any] = {}
+                for k, v in item.items():
+                    if k not in allowed or v is None:
+                        continue
+                    if isinstance(v, str):
+                        sv = v.strip()
+                        if not sv or sv.lower().startswith("data:") or len(sv) > 4096:
+                            continue
+                        clean[k] = sv
+                    elif isinstance(v, (int, float, bool)):
+                        clean[k] = v
+                if clean:
+                    out.append(clean)
+            elif isinstance(item, str):
+                sv = item.strip()
+                if sv and not sv.lower().startswith("data:") and len(sv) <= 4096:
+                    out.append(sv)
+        return out
+
+    @staticmethod
+    def _compute_node_fingerprint(content_text: str, media_paths: list[Any] | None = None) -> str:
+        norm_txt = re.sub(r"\s+", " ", str(content_text or "").strip()).lower()
+        m_parts: list[str] = []
+        for item in (media_paths or []):
+            if isinstance(item, dict):
+                m_parts.append(str(item.get("sha256") or item.get("media_id") or item.get("url") or item.get("rel_path") or ""))
+            else:
+                m_parts.append(str(item))
+        raw = f"{norm_txt}|{'|'.join(sorted(p for p in m_parts if p))}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _hydrate_publish_node(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            mp = json.loads(d.get("media_paths_json") or "[]")
+            d["media_paths"] = mp if isinstance(mp, list) else []
+        except (TypeError, ValueError):
+            d["media_paths"] = []
+        try:
+            pp = json.loads(d.get("provider_pending_json") or "{}")
+            d["provider_pending"] = pp if isinstance(pp, dict) else {}
+        except (TypeError, ValueError):
+            d["provider_pending"] = {}
+        return d
+
+    @staticmethod
+    def _hydrate_publish_group(row: Any, nodes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        d = dict(row)
+        for jcol, out_key, default_val in (
+            ("topics_json", "topics", []),
+            ("platform_settings_json", "platform_settings", {}),
+            ("preflight_json", "preflight", {}),
+        ):
+            try:
+                parsed = json.loads(d.get(jcol) or ("[]" if isinstance(default_val, list) else "{}"))
+                d[out_key] = parsed if isinstance(parsed, type(default_val)) else default_val
+            except (TypeError, ValueError):
+                d[out_key] = default_val
+        d["evergreen_pool"] = bool(d.get("evergreen_pool"))
+        d["auto_split_outlinks"] = bool(d.get("auto_split_outlinks"))
+        if nodes is not None:
+            d["nodes"] = nodes
+        return d
+
+    @staticmethod
+    def _derive_group_status_from_nodes(nodes: list[dict[str, Any]], current_status: str = "draft") -> str:
+        if not nodes:
+            return current_status
+        sts = [str(n.get("status") or "pending") for n in nodes]
+        if all(s == "published" for s in sts):
+            return "published"
+        if any(s == "unconfirmed" for s in sts):
+            return "unconfirmed"
+        if any(s == "awaiting_rescue" for s in sts):
+            return "awaiting_rescue"
+        if any(s in ("armed", "publishing", "processing_async", "queued", "retry_wait") for s in sts):
+            return "publishing"
+        if any(s == "waiting_delay" for s in sts):
+            return "waiting_child"
+        if any(s == "published" for s in sts):
+            if any(s in ("failed", "skipped") for s in sts):
+                return "partial"
+            return "waiting_child"
+        if all(s in ("failed", "skipped") for s in sts):
+            return "failed"
+        return current_status
+
+    def list_publish_slot_rules(
+        self,
+        tenant_id: str = "default",
+        *,
+        profile: str | None = None,
+        site: str | None = None,
+        enabled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tid]
+        if profile is not None:
+            clauses.append("profile=?")
+            args.append(str(profile).strip())
+        if site is not None:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or str(site).strip().lower())
+        if enabled_only:
+            clauses.append("enabled=1")
+        sql = (
+            f"SELECT * FROM publish_slot_rules WHERE {' AND '.join(clauses)} "
+            "ORDER BY weekday ASC, hour ASC, minute ASC, id ASC"
+        )
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["enabled"] = bool(d.get("enabled"))
+                out.append(d)
+            return out
+
+    def replace_publish_slot_rules(
+        self,
+        tenant_id: str,
+        profile: str,
+        rules: list[dict[str, Any]],
+        *,
+        site: str = "",
+        timezone_id: str = "UTC",
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        prof = str(profile or "").strip()
+        if not prof:
+            raise ValueError("profile must not be empty")
+        norm_site = normalize_site_domain(site) or str(site or "").strip().lower()
+        default_tz = str(timezone_id or "UTC").strip() or "UTC"
+        now = _now()
+        dedup: dict[tuple[int, int, int], dict[str, Any]] = {}
+        for item in (rules or []):
+            wd = int(item.get("weekday", 0))
+            hr = int(item.get("hour", 9))
+            mn = int(item.get("minute", 0))
+            if not (0 <= wd <= 6 and 0 <= hr <= 23 and 0 <= mn <= 59):
+                raise ValueError(f"invalid slot rule wall clock: wd={wd} hr={hr} mn={mn}")
+            dedup[(wd, hr, mn)] = {
+                "weekday": wd,
+                "hour": hr,
+                "minute": mn,
+                "jitter_minutes": max(0, min(60, int(item.get("jitter_minutes", 12)))),
+                "enabled": 1 if item.get("enabled", True) else 0,
+                "timezone_id": str(item.get("timezone_id") or default_tz).strip() or default_tz,
+                "site": normalize_site_domain(str(item.get("site") or norm_site)) or norm_site,
+            }
+        with self._lock:
+            self.conn.execute(
+                "DELETE FROM publish_slot_rules WHERE tenant_id=? AND profile=?",
+                (tid, prof),
+            )
+            for rule in dedup.values():
+                self.conn.execute(
+                    "INSERT INTO publish_slot_rules("
+                    "tenant_id, profile, site, timezone_id, weekday, hour, minute, "
+                    "jitter_minutes, enabled, created_at, updated_at"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        tid, prof, rule["site"], rule["timezone_id"],
+                        rule["weekday"], rule["hour"], rule["minute"],
+                        rule["jitter_minutes"], rule["enabled"], now, now,
+                    ),
+                )
+            self.conn.commit()
+        return self.list_publish_slot_rules(tid, profile=prof)
+
+    def create_publish_group(
+        self,
+        *,
+        tenant_id: str = "default",
+        profile: str,
+        site: str,
+        nodes: list[dict[str, Any]],
+        group_id: str | None = None,
+        flow_id: str = "",
+        publisher_route: str = "auto",
+        status: str = "draft",
+        title: str = "",
+        topics: list[str] | None = None,
+        platform_settings: dict[str, Any] | None = None,
+        scheduled_at_ts: float | None = None,
+        slot_key: str = "",
+        timezone_id: str = "UTC",
+        repeat_interval_days: int | None = None,
+        repeat_anchor_ts: float | None = None,
+        evergreen_pool: bool = False,
+        auto_split_outlinks: bool = True,
+        preflight: dict[str, Any] | None = None,
+        source: str = "workspace",
+        thread_id: int | None = None,
+        max_use_count: int | None = None,
+    ) -> dict[str, Any]:
+        tid = (tenant_id or "default").strip()
+        prof = str(profile or "").strip()
+        norm_site = normalize_site_domain(site) or str(site or "").strip().lower()
+        if not prof or not norm_site:
+            raise ValueError("profile and site are required")
+        if not nodes:
+            raise ValueError("publish_group requires at least one node")
+        route = publisher_route if publisher_route in ("auto", "direct_api", "browser") else "auto"
+        eff_flow = str(flow_id or "").strip()
+        eff_slot = str(slot_key or "").strip()
+        eff_gid = (group_id or f"pg_{secrets.token_hex(8)}").strip()
+        now = _now()
+
+        with self._lock:
+            if eff_flow:
+                existing = self.conn.execute(
+                    "SELECT * FROM publish_groups WHERE tenant_id=? AND flow_id=? AND profile=? AND site=? AND deleted_at IS NULL",
+                    (tid, eff_flow, prof, norm_site),
+                ).fetchone()
+                if existing:
+                    n_rows = self.conn.execute(
+                        "SELECT * FROM publish_nodes WHERE group_id=? ORDER BY seq_index ASC",
+                        (existing["group_id"],),
+                    ).fetchall()
+                    res = self._hydrate_publish_group(existing, [self._hydrate_publish_node(r) for r in n_rows])
+                    res["idempotent_replay"] = True
+                    return res
+            try:
+                self.conn.execute(
+                    "INSERT INTO publish_groups("
+                    "group_id, tenant_id, flow_id, profile, site, publisher_route, status, title, "
+                    "topics_json, platform_settings_json, scheduled_at_ts, slot_key, timezone_id, "
+                    "repeat_interval_days, repeat_anchor_ts, evergreen_pool, auto_split_outlinks, "
+                    "preflight_json, source, thread_id, use_count, max_use_count, last_error, "
+                    "published_at_ts, created_at, updated_at"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,'',NULL,?,?)",
+                    (
+                        eff_gid, tid, eff_flow, prof, norm_site, route, str(status or "draft"),
+                        str(title or ""),
+                        json.dumps(list(topics or []), ensure_ascii=False),
+                        json.dumps(dict(platform_settings or {}), ensure_ascii=False),
+                        float(scheduled_at_ts) if scheduled_at_ts is not None else None,
+                        eff_slot,
+                        str(timezone_id or "UTC").strip() or "UTC",
+                        int(repeat_interval_days) if repeat_interval_days else None,
+                        float(repeat_anchor_ts) if repeat_anchor_ts is not None else (
+                            float(scheduled_at_ts) if (repeat_interval_days and scheduled_at_ts is not None) else None
+                        ),
+                        1 if evergreen_pool else 0,
+                        1 if auto_split_outlinks else 0,
+                        json.dumps(dict(preflight or {}), ensure_ascii=False),
+                        str(source or "workspace").strip(),
+                        int(thread_id) if thread_id is not None else None,
+                        int(max_use_count) if max_use_count is not None else None,
+                        now, now,
+                    ),
+                )
+                prev_nid: str | None = None
+                for idx, n in enumerate(nodes):
+                    nid = str(n.get("node_id") or f"pn_{secrets.token_hex(8)}").strip()
+                    n_kind = str(n.get("node_kind") or ("root" if idx == 0 else "thread_part")).strip()
+                    if n_kind == "self_reply":
+                        n_kind = "delayed_self_reply"
+                    r_anchor = str(n.get("reply_anchor") or ("none" if idx == 0 else "root")).strip()
+                    delay_s = max(0, int(n.get("delay_s", 0 if idx == 0 else 60) or 0))
+                    delay_j = max(0, int(n.get("delay_jitter_s", 15 if delay_s > 0 else 0) or 0))
+                    c_text = str(n.get("content_text") or "")
+                    media_list = n.get("media_paths")
+                    if media_list is None:
+                        media_list = n.get("media") or []
+                    media_list = self._sanitize_media_items(media_list)
+                    fp = str(n.get("content_fingerprint") or self._compute_node_fingerprint(c_text, media_list))
+                    if n.get("status"):
+                        n_status = str(n["status"])
+                    elif idx == 0:
+                        n_status = "queued" if status == "queued" else "pending"
+                    else:
+                        n_status = "waiting_parent" if status in ("scheduled", "queued", "publishing") else "pending"
+                    max_att = max(1, int(n.get("max_attempts", 3) or 3))
+                    nb_ts = float(n.get("not_before_ts", 0.0) or 0.0)
+                    parent_nid = n.get("parent_node_id") if n.get("parent_node_id") is not None else (prev_nid if idx > 0 else None)
+                    self.conn.execute(
+                        "INSERT INTO publish_nodes("
+                        "node_id, group_id, tenant_id, seq_index, node_kind, reply_anchor, parent_node_id, "
+                        "delay_s, delay_jitter_s, content_text, media_paths_json, content_fingerprint, "
+                        "status, not_before_ts, attempts, max_attempts, armed_at_ts, task_id, interaction_id, "
+                        "provider_pending_json, release_id, release_url, error_kind, error_message, "
+                        "published_at_ts, created_at, updated_at"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,NULL,NULL,NULL,'{}','','','','',NULL,?,?)",
+                        (
+                            nid, eff_gid, tid, idx, n_kind, r_anchor, parent_nid,
+                            delay_s, delay_j, c_text,
+                            json.dumps(media_list, ensure_ascii=False),
+                            fp, n_status, nb_ts, max_att, now, now,
+                        ),
+                    )
+                    prev_nid = nid
+                self.conn.commit()
+            except sqlite3.IntegrityError as exc:
+                self.conn.rollback()
+                msg = str(exc)
+                if "slot_key" in msg or "idx_pub_groups_slot_active" in msg:
+                    raise ValueError(f"slot_key_already_occupied: {eff_slot}") from exc
+                if eff_flow and ("flow_id" in msg or "idx_pub_groups_flow_target" in msg):
+                    existing = self.conn.execute(
+                        "SELECT * FROM publish_groups WHERE tenant_id=? AND flow_id=? AND profile=? AND site=? AND deleted_at IS NULL",
+                        (tid, eff_flow, prof, norm_site),
+                    ).fetchone()
+                    if existing:
+                        n_rows = self.conn.execute(
+                            "SELECT * FROM publish_nodes WHERE group_id=? ORDER BY seq_index ASC",
+                            (existing["group_id"],),
+                        ).fetchall()
+                        res = self._hydrate_publish_group(existing, [self._hydrate_publish_node(r) for r in n_rows])
+                        res["idempotent_replay"] = True
+                        return res
+                raise
+        got = self.get_publish_group(eff_gid, tenant_id=tid)
+        assert got is not None
+        return got
+
+    def get_publish_group(
+        self,
+        group_id: str,
+        *,
+        tenant_id: str | None = None,
+        include_deleted: bool = False,
+    ) -> dict[str, Any] | None:
+        clauses = ["group_id=?"]
+        args: list[Any] = [str(group_id)]
+        if tenant_id is not None:
+            clauses.append("tenant_id=?")
+            args.append(str(tenant_id))
+        if not include_deleted:
+            clauses.append("deleted_at IS NULL")
+        with self._read_ctx() as rc:
+            row = rc.execute(
+                f"SELECT * FROM publish_groups WHERE {' AND '.join(clauses)}", args
+            ).fetchone()
+            if not row:
+                return None
+            n_rows = rc.execute(
+                "SELECT * FROM publish_nodes WHERE group_id=? ORDER BY seq_index ASC",
+                (row["group_id"],),
+            ).fetchall()
+            return self._hydrate_publish_group(row, [self._hydrate_publish_node(r) for r in n_rows])
+
+    def list_publish_groups(
+        self,
+        tenant_id: str = "default",
+        *,
+        view: str | None = None,
+        profile: str = "",
+        site: str = "",
+        status: str = "",
+        statuses: list[str] | tuple[str, ...] | None = None,
+        from_ts: float | None = None,
+        to_ts: float | None = None,
+        flow_id: str = "",
+        include_deleted: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tid]
+        if not include_deleted:
+            clauses.append("deleted_at IS NULL")
+        if view == "drafts":
+            clauses.append("status='draft'")
+        elif view == "queue":
+            clauses.append(
+                "status IN ('scheduled','queued','publishing','waiting_child','awaiting_rescue',"
+                "'platform_scheduled','partial','unconfirmed','missed','failed')"
+            )
+        elif view == "calendar":
+            clauses.append("scheduled_at_ts IS NOT NULL")
+        if profile:
+            clauses.append("profile=?")
+            args.append(str(profile).strip())
+        if site:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or str(site).strip().lower())
+        if status:
+            clauses.append("status=?")
+            args.append(str(status).strip())
+        elif statuses:
+            st_list = [str(s).strip() for s in statuses if str(s).strip()]
+            if st_list:
+                ph = ",".join("?" for _ in st_list)
+                clauses.append(f"status IN ({ph})")
+                args.extend(st_list)
+        if from_ts is not None:
+            clauses.append("COALESCE(scheduled_at_ts, 0) >= ?")
+            args.append(float(from_ts))
+        if to_ts is not None:
+            clauses.append("COALESCE(scheduled_at_ts, 0) <= ?")
+            args.append(float(to_ts))
+        if flow_id:
+            clauses.append("flow_id=?")
+            args.append(str(flow_id).strip())
+        order_sql = (
+            "ORDER BY COALESCE(scheduled_at_ts, 9e18) ASC, created_at DESC"
+            if view in ("queue", "calendar")
+            else "ORDER BY updated_at DESC, created_at DESC"
+        )
+        args.append(max(1, min(500, int(limit))))
+        sql = f"SELECT * FROM publish_groups WHERE {' AND '.join(clauses)} {order_sql} LIMIT ?"
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
+            if not rows:
+                return []
+            gids = [str(r["group_id"]) for r in rows]
+            ph = ",".join("?" for _ in gids)
+            n_rows = rc.execute(
+                f"SELECT * FROM publish_nodes WHERE group_id IN ({ph}) ORDER BY group_id ASC, seq_index ASC",
+                gids,
+            ).fetchall()
+            by_gid: dict[str, list[dict[str, Any]]] = {}
+            for nr in n_rows:
+                by_gid.setdefault(str(nr["group_id"]), []).append(self._hydrate_publish_node(nr))
+            return [self._hydrate_publish_group(r, by_gid.get(str(r["group_id"]), [])) for r in rows]
+
+    def update_publish_group(
+        self,
+        group_id: str,
+        *,
+        tenant_id: str | None = None,
+        title: str | None = None,
+        topics: list[str] | None = None,
+        platform_settings: dict[str, Any] | None = None,
+        publisher_route: str | None = None,
+        status: str | None = None,
+        scheduled_at_ts: float | None = None,
+        clear_schedule: bool = False,
+        slot_key: str | None = None,
+        timezone_id: str | None = None,
+        repeat_interval_days: int | None = None,
+        repeat_anchor_ts: float | None = None,
+        evergreen_pool: bool | None = None,
+        auto_split_outlinks: bool | None = None,
+        preflight: dict[str, Any] | None = None,
+        last_error: str | None = None,
+        published_at_ts: float | None = None,
+        use_count: int | None = None,
+        max_use_count: int | None = None,
+        nodes: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        now = _now()
+        with self._lock:
+            q = "SELECT * FROM publish_groups WHERE group_id=? AND deleted_at IS NULL"
+            args: list[Any] = [str(group_id)]
+            if tenant_id is not None:
+                q += " AND tenant_id=?"
+                args.append(str(tenant_id))
+            grp = self.conn.execute(q, args).fetchone()
+            if not grp:
+                return None
+            tid = str(grp["tenant_id"])
+
+            if nodes is not None:
+                existing_rows = self.conn.execute(
+                    "SELECT * FROM publish_nodes WHERE group_id=? ORDER BY seq_index ASC",
+                    (str(group_id),),
+                ).fetchall()
+                existing_by_id = {str(r["node_id"]): r for r in existing_rows}
+                existing_by_seq = {int(r["seq_index"]): r for r in existing_rows}
+                pub_ids = {str(r["node_id"]) for r in existing_rows if str(r["status"]) == "published"}
+                kept_ids: set[str] = set()
+                prev_nid: str | None = None
+
+                # First pass: validate already-published nodes are strictly preserved and unmodified
+                resolved_items: list[tuple[int, dict[str, Any], Any]] = []
+                for idx, item in enumerate(nodes):
+                    nid = str(item.get("node_id") or "").strip()
+                    matched = existing_by_id.get(nid) if nid else existing_by_seq.get(idx)
+                    if matched is not None and str(matched["status"]) == "published":
+                        m_nid = str(matched["node_id"])
+                        if "content_text" in item and str(item["content_text"]) != str(matched["content_text"]):
+                            raise PermissionError(f"cannot_modify_published_node: {m_nid}")
+                        if "media_paths" in item or "media" in item:
+                            new_m = self._sanitize_media_items(item.get("media_paths") if "media_paths" in item else item.get("media"))
+                            try:
+                                old_m = self._sanitize_media_items(json.loads(matched["media_paths_json"] or "[]"))
+                            except (TypeError, ValueError):
+                                old_m = []
+                            if new_m != old_m:
+                                raise PermissionError(f"cannot_modify_published_node: {m_nid}")
+                        kept_ids.add(m_nid)
+                    resolved_items.append((idx, item, matched))
+
+                if not pub_ids.issubset(kept_ids):
+                    missing = sorted(pub_ids - kept_ids)
+                    raise PermissionError(f"cannot_delete_published_node: {missing[0]}")
+
+                # Shift seq_index temporarily to avoid UNIQUE(group_id, seq_index) collisions during edits
+                self.conn.execute(
+                    "UPDATE publish_nodes SET seq_index = seq_index + 10000 WHERE group_id=?",
+                    (str(group_id),),
+                )
+                retained_ids: set[str] = set()
+                for idx, item, matched in resolved_items:
+                    if matched is not None and str(matched["status"]) == "published":
+                        m_nid = str(matched["node_id"])
+                        self.conn.execute(
+                            "UPDATE publish_nodes SET seq_index=?, parent_node_id=?, updated_at=? WHERE node_id=?",
+                            (idx, prev_nid if idx > 0 else None, now, m_nid),
+                        )
+                        retained_ids.add(m_nid)
+                        prev_nid = m_nid
+                        continue
+
+                    c_text = str(item.get("content_text") or "")
+                    media_list = item.get("media_paths") if "media_paths" in item else item.get("media")
+                    media_list = self._sanitize_media_items(media_list)
+                    fp = self._compute_node_fingerprint(c_text, media_list)
+                    n_kind = str(item.get("node_kind") or ("root" if idx == 0 else "thread_part")).strip()
+                    if n_kind == "self_reply":
+                        n_kind = "delayed_self_reply"
+                    r_anchor = str(item.get("reply_anchor") or ("none" if idx == 0 else "root")).strip()
+                    delay_s = max(0, int(item.get("delay_s", 0 if idx == 0 else 60) or 0))
+                    delay_j = max(0, int(item.get("delay_jitter_s", 15 if delay_s > 0 else 0) or 0))
+                    if matched is not None:
+                        m_nid = str(matched["node_id"])
+                        new_n_st = str(item.get("status") or matched["status"] or "pending")
+                        self.conn.execute(
+                            "UPDATE publish_nodes SET seq_index=?, node_kind=?, reply_anchor=?, parent_node_id=?, "
+                            "delay_s=?, delay_jitter_s=?, content_text=?, media_paths_json=?, content_fingerprint=?, "
+                            "status=?, updated_at=? WHERE node_id=?",
+                            (
+                                idx, n_kind, r_anchor, prev_nid if idx > 0 else None,
+                                delay_s, delay_j, c_text,
+                                json.dumps(media_list, ensure_ascii=False),
+                                fp, new_n_st, now, m_nid,
+                            ),
+                        )
+                        retained_ids.add(m_nid)
+                        prev_nid = m_nid
+                    else:
+                        new_nid = str(item.get("node_id") or f"pn_{secrets.token_hex(8)}").strip()
+                        new_n_st = str(item.get("status") or ("pending" if idx == 0 else "waiting_parent"))
+                        max_att = max(1, int(item.get("max_attempts", 3) or 3))
+                        self.conn.execute(
+                            "INSERT INTO publish_nodes("
+                            "node_id, group_id, tenant_id, seq_index, node_kind, reply_anchor, parent_node_id, "
+                            "delay_s, delay_jitter_s, content_text, media_paths_json, content_fingerprint, "
+                            "status, not_before_ts, attempts, max_attempts, provider_pending_json, release_id, "
+                            "release_url, error_kind, error_message, created_at, updated_at"
+                            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,'{}','','','','',?,?)",
+                            (
+                                new_nid, str(group_id), tid, idx, n_kind, r_anchor, prev_nid if idx > 0 else None,
+                                delay_s, delay_j, c_text,
+                                json.dumps(media_list, ensure_ascii=False),
+                                fp, new_n_st, max_att, now, now,
+                            ),
+                        )
+                        retained_ids.add(new_nid)
+                        prev_nid = new_nid
+
+                for r in existing_rows:
+                    r_nid = str(r["node_id"])
+                    if r_nid not in retained_ids and str(r["status"]) != "published":
+                        self.conn.execute("DELETE FROM publish_nodes WHERE node_id=?", (r_nid,))
+
+            sets: list[str] = []
+            vals: list[Any] = []
+            if title is not None:
+                sets.append("title=?")
+                vals.append(str(title))
+            if topics is not None:
+                sets.append("topics_json=?")
+                vals.append(json.dumps(list(topics), ensure_ascii=False))
+            if platform_settings is not None:
+                sets.append("platform_settings_json=?")
+                vals.append(json.dumps(dict(platform_settings), ensure_ascii=False))
+            if publisher_route is not None and publisher_route in ("auto", "direct_api", "browser"):
+                sets.append("publisher_route=?")
+                vals.append(publisher_route)
+            if status is not None:
+                sets.append("status=?")
+                vals.append(str(status))
+            if clear_schedule:
+                sets.append("scheduled_at_ts=NULL")
+                sets.append("slot_key=''")
+            elif scheduled_at_ts is not None:
+                sets.append("scheduled_at_ts=?")
+                vals.append(float(scheduled_at_ts))
+            if slot_key is not None and not clear_schedule:
+                sets.append("slot_key=?")
+                vals.append(str(slot_key).strip())
+            if timezone_id is not None:
+                sets.append("timezone_id=?")
+                vals.append(str(timezone_id).strip() or "UTC")
+            if repeat_interval_days is not None:
+                sets.append("repeat_interval_days=?")
+                vals.append(int(repeat_interval_days) if repeat_interval_days else None)
+            if repeat_anchor_ts is not None:
+                sets.append("repeat_anchor_ts=?")
+                vals.append(float(repeat_anchor_ts))
+            if evergreen_pool is not None:
+                sets.append("evergreen_pool=?")
+                vals.append(1 if evergreen_pool else 0)
+            if auto_split_outlinks is not None:
+                sets.append("auto_split_outlinks=?")
+                vals.append(1 if auto_split_outlinks else 0)
+            if preflight is not None:
+                sets.append("preflight_json=?")
+                vals.append(json.dumps(dict(preflight), ensure_ascii=False))
+            if last_error is not None:
+                sets.append("last_error=?")
+                vals.append(str(last_error)[:500])
+            if published_at_ts is not None:
+                sets.append("published_at_ts=?")
+                vals.append(float(published_at_ts))
+            if use_count is not None:
+                sets.append("use_count=?")
+                vals.append(max(0, int(use_count)))
+            if max_use_count is not None:
+                sets.append("max_use_count=?")
+                vals.append(int(max_use_count))
+            sets.append("updated_at=?")
+            vals.append(now)
+            vals.append(str(group_id))
+            try:
+                self.conn.execute(
+                    f"UPDATE publish_groups SET {', '.join(sets)} WHERE group_id=?",
+                    vals,
+                )
+                self.conn.commit()
+            except sqlite3.IntegrityError as exc:
+                self.conn.rollback()
+                if "slot_key" in str(exc) or "idx_pub_groups_slot_active" in str(exc):
+                    raise ValueError(f"slot_key_already_occupied: {slot_key}") from exc
+                raise
+        return self.get_publish_group(str(group_id), tenant_id=tenant_id)
+
+    def soft_delete_publish_group(
+        self,
+        group_id: str,
+        *,
+        tenant_id: str | None = None,
+        reason: str = "cancelled",
+    ) -> dict[str, Any] | None:
+        now = _now()
+        with self._lock:
+            q = "SELECT * FROM publish_groups WHERE group_id=? AND deleted_at IS NULL"
+            args: list[Any] = [str(group_id)]
+            if tenant_id is not None:
+                q += " AND tenant_id=?"
+                args.append(str(tenant_id))
+            row = self.conn.execute(q, args).fetchone()
+            if not row:
+                return None
+            n_rows = self.conn.execute(
+                "SELECT node_id, status, task_id FROM publish_nodes WHERE group_id=?",
+                (str(group_id),),
+            ).fetchall()
+            for nr in n_rows:
+                if str(nr["status"]) != "published":
+                    self.conn.execute(
+                        "UPDATE publish_nodes SET status='skipped', error_kind='cancelled', error_message=?, updated_at=? "
+                        "WHERE node_id=?",
+                        (str(reason)[:200], now, nr["node_id"]),
+                    )
+                    if nr["task_id"] is not None:
+                        self.conn.execute(
+                            "UPDATE tasks SET status='cancelled', report=?, updated_at=? "
+                            "WHERE id=? AND status='queued'",
+                            (str(reason)[:200], now, int(nr["task_id"])),
+                        )
+            self.conn.execute(
+                "UPDATE publish_groups SET status='cancelled', last_error=?, deleted_at=?, updated_at=? "
+                "WHERE group_id=?",
+                (str(reason)[:200], now, now, str(group_id)),
+            )
+            self.conn.commit()
+        return self.get_publish_group(str(group_id), tenant_id=tenant_id, include_deleted=True)
+
+    def claim_publish_node_cas(
+        self,
+        node_id: str,
+        *,
+        expected_statuses: tuple[str, ...] = ("queued", "waiting_delay", "retry_wait"),
+        expected_attempts: int | None = None,
+        new_status: str = "armed",
+        armed_at_ts: float | None = None,
+        tenant_id: str | None = None,
+        task_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        if not expected_statuses:
+            return None
+        ph = ",".join("?" for _ in expected_statuses)
+        clauses = ["node_id=?", f"status IN ({ph})"]
+        where_args: list[Any] = [str(node_id), *expected_statuses]
+        if expected_attempts is not None:
+            clauses.append("attempts=?")
+            where_args.append(int(expected_attempts))
+        if tenant_id is not None:
+            clauses.append("tenant_id=?")
+            where_args.append(str(tenant_id))
+        now = _now()
+        arm_ts = time.time() if armed_at_ts is None else float(armed_at_ts)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE publish_nodes SET status=?, attempts=attempts+1, "
+                f"armed_at_ts=COALESCE(?, armed_at_ts), task_id=COALESCE(?, task_id), updated_at=? "
+                f"WHERE {' AND '.join(clauses)}",
+                [str(new_status), arm_ts, int(task_id) if task_id is not None else None, now, *where_args],
+            )
+            self.conn.commit()
+            if cur.rowcount != 1:
+                return None
+            row = self.conn.execute("SELECT * FROM publish_nodes WHERE node_id=?", (str(node_id),)).fetchone()
+            return self._hydrate_publish_node(row) if row else None
+
+    def mark_publish_node_armed(
+        self,
+        node_id: str,
+        *,
+        tenant_id: str | None = None,
+        armed_at_ts: float | None = None,
+        content_fingerprint: str | None = None,
+        task_id: int | None = None,
+        status: str | None = None,
+        provider_pending: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        now = _now()
+        arm_ts = time.time() if armed_at_ts is None else float(armed_at_ts)
+        sets = ["armed_at_ts=?", "updated_at=?"]
+        vals: list[Any] = [arm_ts, now]
+        if content_fingerprint is not None:
+            sets.append("content_fingerprint=?")
+            vals.append(str(content_fingerprint))
+        if task_id is not None:
+            sets.append("task_id=?")
+            vals.append(int(task_id))
+        if status is not None:
+            sets.append("status=?")
+            vals.append(str(status))
+        if provider_pending is not None:
+            sets.append("provider_pending_json=?")
+            vals.append(json.dumps(provider_pending, ensure_ascii=False))
+        where = "node_id=?"
+        vals.append(str(node_id))
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            vals.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(f"UPDATE publish_nodes SET {', '.join(sets)} WHERE {where}", vals)
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM publish_nodes WHERE node_id=?", (str(node_id),)).fetchone()
+            return self._hydrate_publish_node(row) if row else None
+
+    def complete_publish_node(
+        self,
+        node_id: str,
+        *,
+        tenant_id: str | None = None,
+        release_id: str = "",
+        release_url: str = "",
+        interaction_id: int | None = None,
+        published_at_ts: float | None = None,
+        next_delay_jitter_s: float = 0.0,
+        provider_pending: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        now = _now()
+        pub_ts = time.time() if published_at_ts is None else float(published_at_ts)
+        with self._lock:
+            q = "SELECT * FROM publish_nodes WHERE node_id=?"
+            args: list[Any] = [str(node_id)]
+            if tenant_id is not None:
+                q += " AND tenant_id=?"
+                args.append(str(tenant_id))
+            row = self.conn.execute(q, args).fetchone()
+            if not row:
+                return None
+            gid = str(row["group_id"])
+            seq_idx = int(row["seq_index"])
+            pp_sql = ", provider_pending_json=?" if provider_pending is not None else ""
+            params: list[Any] = [
+                str(release_id or row["release_id"] or ""),
+                str(release_url or row["release_url"] or ""),
+                int(interaction_id) if interaction_id is not None else row["interaction_id"],
+                pub_ts,
+                now,
+            ]
+            if provider_pending is not None:
+                params.append(json.dumps(provider_pending, ensure_ascii=False))
+            params.append(str(node_id))
+            self.conn.execute(
+                "UPDATE publish_nodes SET status='published', release_id=?, release_url=?, "
+                "interaction_id=?, error_kind='', error_message='', published_at_ts=?, updated_at=?"
+                f"{pp_sql} WHERE node_id=?",
+                params,
+            )
+
+            # Unlock immediate next child node (if still pending/waiting_parent)
+            nxt = self.conn.execute(
+                "SELECT * FROM publish_nodes WHERE group_id=? AND seq_index>? ORDER BY seq_index ASC LIMIT 1",
+                (gid, seq_idx),
+            ).fetchone()
+            if nxt is not None and str(nxt["status"]) in ("pending", "waiting_parent"):
+                delay_s = max(0, int(nxt["delay_s"] or 0))
+                unlock_ts = pub_ts + max(0.0, float(delay_s) + float(next_delay_jitter_s))
+                nxt_status = "waiting_delay" if delay_s > 0 else "queued"
+                self.conn.execute(
+                    "UPDATE publish_nodes SET status=?, not_before_ts=?, updated_at=? WHERE node_id=?",
+                    (nxt_status, unlock_ts, now, nxt["node_id"]),
+                )
+
+            all_nodes = [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT status FROM publish_nodes WHERE group_id=? ORDER BY seq_index ASC", (gid,)
+                ).fetchall()
+            ]
+            grp_row = self.conn.execute("SELECT status FROM publish_groups WHERE group_id=?", (gid,)).fetchone()
+            new_grp_status = self._derive_group_status_from_nodes(all_nodes, str(grp_row["status"] if grp_row else "publishing"))
+            if new_grp_status == "published":
+                self.conn.execute(
+                    "UPDATE publish_groups SET status=?, published_at_ts=COALESCE(published_at_ts, ?), "
+                    "last_error='', updated_at=? WHERE group_id=?",
+                    (new_grp_status, pub_ts, now, gid),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE publish_groups SET status=?, updated_at=? WHERE group_id=?",
+                    (new_grp_status, now, gid),
+                )
+            self.conn.commit()
+            updated = self.conn.execute("SELECT * FROM publish_nodes WHERE node_id=?", (str(node_id),)).fetchone()
+            return self._hydrate_publish_node(updated) if updated else None
+
+    def fail_publish_node(
+        self,
+        node_id: str,
+        *,
+        tenant_id: str | None = None,
+        status: str = "failed",
+        error_kind: str = "server_error",
+        error_message: str = "",
+        not_before_ts: float | None = None,
+        task_id: int | None = None,
+        provider_pending: dict[str, Any] | None = None,
+        skip_descendants: bool = False,
+    ) -> dict[str, Any] | None:
+        now = _now()
+        with self._lock:
+            q = "SELECT * FROM publish_nodes WHERE node_id=?"
+            args: list[Any] = [str(node_id)]
+            if tenant_id is not None:
+                q += " AND tenant_id=?"
+                args.append(str(tenant_id))
+            row = self.conn.execute(q, args).fetchone()
+            if not row:
+                return None
+            # Protect already-published immutable nodes from accidental failure overwrite
+            if str(row["status"]) == "published":
+                return self._hydrate_publish_node(row)
+            gid = str(row["group_id"])
+            seq_idx = int(row["seq_index"])
+            sets = ["status=?", "error_kind=?", "error_message=?", "updated_at=?"]
+            vals: list[Any] = [str(status), str(error_kind or "")[:64], str(error_message or "")[:500], now]
+            if not_before_ts is not None:
+                sets.append("not_before_ts=?")
+                vals.append(float(not_before_ts))
+            if task_id is not None:
+                sets.append("task_id=?")
+                vals.append(int(task_id))
+            if provider_pending is not None:
+                sets.append("provider_pending_json=?")
+                vals.append(json.dumps(provider_pending, ensure_ascii=False))
+            vals.append(str(node_id))
+            self.conn.execute(f"UPDATE publish_nodes SET {', '.join(sets)} WHERE node_id=?", vals)
+
+            if skip_descendants and status in ("failed", "unconfirmed", "skipped"):
+                self.conn.execute(
+                    "UPDATE publish_nodes SET status='skipped', error_kind='parent_not_published', "
+                    "error_message=?, updated_at=? "
+                    "WHERE group_id=? AND seq_index>? AND status IN ('pending','waiting_parent','waiting_delay','queued')",
+                    (f"parent node {node_id} ended in {status}", now, gid, seq_idx),
+                )
+
+            all_nodes = [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT status FROM publish_nodes WHERE group_id=? ORDER BY seq_index ASC", (gid,)
+                ).fetchall()
+            ]
+            grp_row = self.conn.execute("SELECT status FROM publish_groups WHERE group_id=?", (gid,)).fetchone()
+            new_grp_status = self._derive_group_status_from_nodes(all_nodes, str(grp_row["status"] if grp_row else "publishing"))
+            self.conn.execute(
+                "UPDATE publish_groups SET status=?, last_error=?, updated_at=? WHERE group_id=?",
+                (new_grp_status, str(error_message or error_kind)[:500], now, gid),
+            )
+            self.conn.commit()
+            updated = self.conn.execute("SELECT * FROM publish_nodes WHERE node_id=?", (str(node_id),)).fetchone()
+            return self._hydrate_publish_node(updated) if updated else None
+
+    def list_due_publish_groups(
+        self,
+        now_ts: float | None = None,
+        *,
+        tenant_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        ts = time.time() if now_ts is None else float(now_ts)
+        clauses = ["deleted_at IS NULL", "status='scheduled'", "scheduled_at_ts IS NOT NULL", "scheduled_at_ts <= ?"]
+        args: list[Any] = [ts]
+        if tenant_id is not None:
+            clauses.append("tenant_id=?")
+            args.append(str(tenant_id))
+        args.append(max(1, min(200, int(limit))))
+        sql = f"SELECT * FROM publish_groups WHERE {' AND '.join(clauses)} ORDER BY scheduled_at_ts ASC LIMIT ?"
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                n_rows = rc.execute(
+                    "SELECT * FROM publish_nodes WHERE group_id=? ORDER BY seq_index ASC",
+                    (r["group_id"],),
+                ).fetchall()
+                out.append(self._hydrate_publish_group(r, [self._hydrate_publish_node(nr) for nr in n_rows]))
+            return out
+
+    def list_ready_publish_nodes(
+        self,
+        now_ts: float | None = None,
+        *,
+        tenant_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        ts = time.time() if now_ts is None else float(now_ts)
+        clauses = [
+            "n.status IN ('queued','waiting_delay','retry_wait')",
+            "n.not_before_ts <= ?",
+            "g.deleted_at IS NULL",
+            "g.status NOT IN ('cancelled','draft','missed')",
+        ]
+        args: list[Any] = [ts]
+        if tenant_id is not None:
+            clauses.append("n.tenant_id=?")
+            args.append(str(tenant_id))
+        args.append(max(1, min(200, int(limit))))
+        sql = (
+            "SELECT n.* FROM publish_nodes n JOIN publish_groups g ON g.group_id = n.group_id "
+            f"WHERE {' AND '.join(clauses)} ORDER BY n.not_before_ts ASC, n.seq_index ASC LIMIT ?"
+        )
+        with self._read_ctx() as rc:
+            rows = rc.execute(sql, args).fetchall()
+            return [self._hydrate_publish_node(r) for r in rows]
+
+    def append_publish_attempt(
+        self,
+        *,
+        tenant_id: str = "default",
+        group_id: str,
+        node_id: str,
+        attempt_no: int,
+        route: str = "browser",
+        task_id: int | None = None,
+        outcome: str = "",
+        error_kind: str = "",
+        error_message: str = "",
+        started_at: str | None = None,
+        finished_at: str | None = None,
+    ) -> int:
+        now = _now()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO publish_attempts_log("
+                "tenant_id, group_id, node_id, attempt_no, route, task_id, outcome, "
+                "error_kind, error_message, started_at, finished_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(tenant_id or "default"),
+                    str(group_id),
+                    str(node_id),
+                    int(attempt_no),
+                    str(route or "browser"),
+                    int(task_id) if task_id is not None else None,
+                    str(outcome or "")[:64],
+                    str(error_kind or "")[:64],
+                    str(error_message or "")[:500],
+                    str(started_at or now),
+                    str(finished_at or now),
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def list_publish_attempts(
+        self,
+        node_id: str | None = None,
+        *,
+        group_id: str | None = None,
+        tenant_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        args: list[Any] = []
+        if node_id:
+            clauses.append("node_id=?")
+            args.append(str(node_id))
+        if group_id:
+            clauses.append("group_id=?")
+            args.append(str(group_id))
+        if tenant_id is not None:
+            clauses.append("tenant_id=?")
+            args.append(str(tenant_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.append(max(1, min(500, int(limit))))
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                f"SELECT * FROM publish_attempts_log {where} ORDER BY id DESC LIMIT ?", args
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def check_or_reserve_idempotency_key(
+        self,
+        scope: str,
+        idem_key: str,
+        request_hash: str,
+        *,
+        lease_seconds: float = 600.0,
+        ttl_seconds: float = 86400.0,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        sc = str(scope or "").strip()
+        ik = str(idem_key or "").strip()
+        rh = str(request_hash or "").strip()
+        if not sc or not ik or not rh:
+            raise ValueError("scope, idem_key, and request_hash are required")
+        ts = time.time() if now_ts is None else float(now_ts)
+        lease_exp = ts + max(5.0, float(lease_seconds))
+        exp = ts + max(60.0, float(ttl_seconds))
+        with self._lock:
+            if self.conn.in_transaction:
+                self.conn.commit()
+            prev_iso = self.conn.isolation_level
+            self.conn.isolation_level = None
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                self.conn.execute(
+                    "DELETE FROM publish_idempotency_keys WHERE expires_at <= ?", (ts,)
+                )
+                row = self.conn.execute(
+                    "SELECT * FROM publish_idempotency_keys WHERE scope=? AND idem_key=?",
+                    (sc, ik),
+                ).fetchone()
+                if row is None:
+                    self.conn.execute(
+                        "INSERT INTO publish_idempotency_keys("
+                        "scope, idem_key, request_hash, state, response_status, response_json, lease_expires_at, expires_at"
+                        ") VALUES (?,?,?,'in_flight',NULL,NULL,?,?)",
+                        (sc, ik, rh, lease_exp, exp),
+                    )
+                    self.conn.execute("COMMIT")
+                    return {"state": "reserved", "scope": sc, "idem_key": ik}
+                if str(row["request_hash"]) != rh:
+                    self.conn.execute("COMMIT")
+                    return {
+                        "state": "conflict",
+                        "reason": "request_hash_mismatch",
+                        "scope": sc,
+                        "idem_key": ik,
+                    }
+                if str(row["state"]) == "completed":
+                    raw_resp = row["response_json"]
+                    try:
+                        parsed = json.loads(raw_resp) if raw_resp else None
+                    except (TypeError, ValueError):
+                        parsed = raw_resp
+                    self.conn.execute("COMMIT")
+                    return {
+                        "state": "replay",
+                        "scope": sc,
+                        "idem_key": ik,
+                        "response_status": int(row["response_status"] or 200),
+                        "response_json": raw_resp,
+                        "response": parsed,
+                    }
+                # in_flight: reclaim stale lease after crash
+                if float(row["lease_expires_at"] or 0.0) <= ts:
+                    self.conn.execute(
+                        "UPDATE publish_idempotency_keys SET lease_expires_at=?, expires_at=? "
+                        "WHERE scope=? AND idem_key=?",
+                        (lease_exp, exp, sc, ik),
+                    )
+                    self.conn.execute("COMMIT")
+                    return {"state": "reserved", "reclaimed": True, "scope": sc, "idem_key": ik}
+                self.conn.execute("COMMIT")
+                return {
+                    "state": "in_flight",
+                    "scope": sc,
+                    "idem_key": ik,
+                    "lease_expires_at": float(row["lease_expires_at"]),
+                }
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                self.conn.isolation_level = prev_iso
+
+    def finalize_idempotency_key(
+        self,
+        scope: str,
+        idem_key: str,
+        *,
+        response_status: int,
+        response_body: Any,
+        ttl_seconds: float = 86400.0,
+        now_ts: float | None = None,
+    ) -> None:
+        ts = time.time() if now_ts is None else float(now_ts)
+        exp = ts + max(60.0, float(ttl_seconds))
+        body_str = response_body if isinstance(response_body, str) else json.dumps(response_body, ensure_ascii=False)
+        with self._lock:
+            self.conn.execute(
+                "UPDATE publish_idempotency_keys SET state='completed', response_status=?, response_json=?, expires_at=? "
+                "WHERE scope=? AND idem_key=?",
+                (int(response_status), body_str, exp, str(scope).strip(), str(idem_key).strip()),
+            )
+            self.conn.commit()
+
+    # -- v1.6 Media Assets --------------------------------------------------
+    def create_media_asset(
+        self,
+        *,
+        tenant_id: str = "default",
+        filename: str,
+        rel_path: str,
+        mime_type: str = "application/octet-stream",
+        size_bytes: int = 0,
+        width: int = 0,
+        height: int = 0,
+        duration_s: float = 0.0,
+        sha256: str = "",
+        profile: str = "",
+        max_use_count: int | None = None,
+        media_id: str | None = None,
+    ) -> dict[str, Any]:
+        rp = str(rel_path or "").replace("\\", "/").strip()
+        if not rp or rp.startswith("/") or re.match(r"^[A-Za-z]:", rp) or ".." in rp.split("/"):
+            raise PermissionError(f"invalid media rel_path: {rel_path!r}")
+        mid = (media_id or f"ma_{secrets.token_hex(8)}").strip()
+        tid = (tenant_id or "default").strip()
+        now = _now()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO media_assets("
+                "media_id, tenant_id, profile, filename, rel_path, mime_type, size_bytes, "
+                "width, height, duration_s, sha256, use_count, max_use_count, created_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
+                (
+                    mid, tid, str(profile or "").strip(), str(filename or Path(rp).name)[:180],
+                    rp, str(mime_type or "application/octet-stream")[:100],
+                    max(0, int(size_bytes or 0)), max(0, int(width or 0)), max(0, int(height or 0)),
+                    max(0.0, float(duration_s or 0.0)), str(sha256 or "").strip().lower(),
+                    int(max_use_count) if max_use_count is not None else None, now,
+                ),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM media_assets WHERE media_id=?", (mid,)).fetchone()
+        return dict(row)
+
+    def get_media_asset(self, media_id: str, *, tenant_id: str | None = None) -> dict[str, Any] | None:
+        with self._read_ctx() as rc:
+            if tenant_id is not None:
+                row = rc.execute(
+                    "SELECT * FROM media_assets WHERE media_id=? AND tenant_id=?",
+                    (str(media_id), str(tenant_id)),
+                ).fetchone()
+            else:
+                row = rc.execute("SELECT * FROM media_assets WHERE media_id=?", (str(media_id),)).fetchone()
+            return dict(row) if row else None
+
+    def list_media_assets(
+        self,
+        tenant_id: str = "default",
+        *,
+        profile: str | None = None,
+        sha256: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tid]
+        if profile is not None:
+            clauses.append("profile=?")
+            args.append(str(profile).strip())
+        if sha256:
+            clauses.append("sha256=?")
+            args.append(str(sha256).strip().lower())
+        args.append(max(1, min(500, int(limit))))
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                f"SELECT * FROM media_assets WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                args,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def increment_media_use_count(
+        self,
+        media_id: str,
+        *,
+        tenant_id: str | None = None,
+        delta: int = 1,
+    ) -> dict[str, Any] | None:
+        where = "media_id=?"
+        args: list[Any] = [int(delta), str(media_id)]
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            args.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE media_assets SET use_count=MAX(0, use_count+?) WHERE {where}", args
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM media_assets WHERE media_id=?", (str(media_id),)).fetchone()
+            return dict(row) if row else None
+
+    # -- v1.6 Pulse Runs (SitRep) -------------------------------------------
+    @staticmethod
+    def _hydrate_pulse_run(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            sm = json.loads(d.get("summary_json") or "{}")
+            d["summary"] = sm if isinstance(sm, dict) else {}
+        except (TypeError, ValueError):
+            d["summary"] = {}
+        return d
+
+    def create_pulse_run(
+        self,
+        *,
+        tenant_id: str = "default",
+        mission_id: int,
+        task_id: int | None = None,
+        profile: str = "",
+        site: str = "",
+        run_mode: str = "radar_scout",
+    ) -> dict[str, Any]:
+        now = _now()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO pulse_runs("
+                "tenant_id, mission_id, task_id, profile, site, run_mode, status, started_at"
+                ") VALUES (?,?,?,?,?,?,'running',?)",
+                (
+                    str(tenant_id or "default"),
+                    int(mission_id),
+                    int(task_id) if task_id is not None else None,
+                    str(profile or "").strip(),
+                    normalize_site_domain(site) or str(site or "").strip().lower(),
+                    str(run_mode or "radar_scout").strip(),
+                    now,
+                ),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM pulse_runs WHERE id=?", (int(cur.lastrowid),)).fetchone()
+        return self._hydrate_pulse_run(row)
+
+    def finish_pulse_run(
+        self,
+        run_id: int,
+        *,
+        tenant_id: str | None = None,
+        status: str = "done",
+        steps: int = 0,
+        reflex_steps: int = 0,
+        posts_scanned: int = 0,
+        leads_captured: int = 0,
+        replies_drafted: int = 0,
+        replies_sent: int = 0,
+        metrics_updated: int = 0,
+        failure_reason: str = "",
+        summary: dict[str, Any] | None = None,
+        desktop_seconds: float = 0.0,
+        billed_tokens: int = 0,
+    ) -> dict[str, Any] | None:
+        now = _now()
+        where = "id=?"
+        args: list[Any] = [
+            str(status or "done")[:32],
+            max(0, int(steps or 0)),
+            max(0, int(reflex_steps or 0)),
+            max(0, int(posts_scanned or 0)),
+            max(0, int(leads_captured or 0)),
+            max(0, int(replies_drafted or 0)),
+            max(0, int(replies_sent or 0)),
+            max(0, int(metrics_updated or 0)),
+            str(failure_reason or "")[:500],
+            json.dumps(summary or {}, ensure_ascii=False),
+            round(max(0.0, float(desktop_seconds or 0.0)), 2),
+            max(0, int(billed_tokens or 0)),
+            now,
+            int(run_id),
+        ]
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            args.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE pulse_runs SET status=?, steps=?, reflex_steps=?, posts_scanned=?, "
+                "leads_captured=?, replies_drafted=?, replies_sent=?, metrics_updated=?, "
+                "failure_reason=?, summary_json=?, desktop_seconds=?, billed_tokens=?, finished_at=? "
+                f"WHERE {where}",
+                args,
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM pulse_runs WHERE id=?", (int(run_id),)).fetchone()
+            return self._hydrate_pulse_run(row) if row else None
+
+    def list_pulse_runs(
+        self,
+        tenant_id: str = "default",
+        *,
+        mission_id: int | None = None,
+        profile: str = "",
+        status: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tid]
+        if mission_id is not None:
+            clauses.append("mission_id=?")
+            args.append(int(mission_id))
+        if profile:
+            clauses.append("profile=?")
+            args.append(str(profile).strip())
+        if status:
+            clauses.append("status=?")
+            args.append(str(status).strip())
+        args.append(max(1, min(500, int(limit))))
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                f"SELECT * FROM pulse_runs WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+                args,
+            ).fetchall()
+            return [self._hydrate_pulse_run(r) for r in rows]
+
+    # -- v1.6 Watchlists ----------------------------------------------------
+    @staticmethod
+    def _hydrate_watchlist(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        for jcol, out_key in (
+            ("handles_json", "handles"),
+            ("keywords_json", "keywords"),
+            ("negative_terms_json", "negative_terms"),
+        ):
+            try:
+                val = json.loads(d.get(jcol) or "[]")
+                d[out_key] = [str(x) for x in val if str(x).strip()] if isinstance(val, list) else []
+            except (TypeError, ValueError):
+                d[out_key] = []
+        d["baseline_done"] = bool(d.get("baseline_done"))
+        d["enabled"] = bool(d.get("enabled"))
+        return d
+
+    def create_watchlist(
+        self,
+        *,
+        tenant_id: str = "default",
+        site: str,
+        tier: str = "tier2_peer",
+        label: str = "",
+        target_url: str = "",
+        profile: str = "",
+        handles: list[str] | None = None,
+        keywords: list[str] | None = None,
+        negative_terms: list[str] | None = None,
+        max_age_min: int | None = None,
+        author_cooldown_hours: int | None = None,
+        auto_pilot_min_score: int = 88,
+        baseline_done: bool = False,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        eff_tier = str(tier or "tier2_peer").strip()
+        if eff_tier not in ("tier1_sniper", "tier2_peer", "tier3_keyword"):
+            raise ValueError(f"invalid watchlist tier: {tier!r}")
+        tier_defaults = {
+            "tier1_sniper": (20, 24),
+            "tier2_peer": (120, 48),
+            "tier3_keyword": (1440, 336),
+        }
+        def_age, def_cd = tier_defaults[eff_tier]
+        norm_site = normalize_site_domain(site) or str(site or "").strip().lower()
+        if not norm_site:
+            raise ValueError("site must not be empty")
+        now = _now()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO watchlists("
+                "tenant_id, profile, site, tier, label, target_url, handles_json, keywords_json, "
+                "negative_terms_json, max_age_min, author_cooldown_hours, auto_pilot_min_score, "
+                "baseline_done, enabled, last_scanned_at, created_at, updated_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
+                (
+                    str(tenant_id or "default"),
+                    str(profile or "").strip(),
+                    norm_site,
+                    eff_tier,
+                    str(label or "").strip()[:120],
+                    str(target_url or "").strip()[:500],
+                    json.dumps([str(x).strip() for x in (handles or []) if str(x).strip()], ensure_ascii=False),
+                    json.dumps([str(x).strip() for x in (keywords or []) if str(x).strip()], ensure_ascii=False),
+                    json.dumps([str(x).strip() for x in (negative_terms or []) if str(x).strip()], ensure_ascii=False),
+                    max(1, int(def_age if max_age_min is None else max_age_min)),
+                    max(1, int(def_cd if author_cooldown_hours is None else author_cooldown_hours)),
+                    max(0, min(100, int(auto_pilot_min_score))),
+                    1 if baseline_done else 0,
+                    1 if enabled else 0,
+                    now, now,
+                ),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM watchlists WHERE id=?", (int(cur.lastrowid),)).fetchone()
+        return self._hydrate_watchlist(row)
+
+    def get_watchlist(self, watchlist_id: int, *, tenant_id: str | None = None) -> dict[str, Any] | None:
+        with self._read_ctx() as rc:
+            if tenant_id is not None:
+                row = rc.execute(
+                    "SELECT * FROM watchlists WHERE id=? AND tenant_id=?",
+                    (int(watchlist_id), str(tenant_id)),
+                ).fetchone()
+            else:
+                row = rc.execute("SELECT * FROM watchlists WHERE id=?", (int(watchlist_id),)).fetchone()
+            return self._hydrate_watchlist(row) if row else None
+
+    def list_watchlists(
+        self,
+        tenant_id: str = "default",
+        *,
+        site: str = "",
+        profile: str | None = None,
+        tier: str = "",
+        enabled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        tid = (tenant_id or "default").strip()
+        clauses = ["tenant_id=?"]
+        args: list[Any] = [tid]
+        if site:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or str(site).strip().lower())
+        if profile is not None:
+            clauses.append("(profile=? OR profile='')")
+            args.append(str(profile).strip())
+        if tier:
+            clauses.append("tier=?")
+            args.append(str(tier).strip())
+        if enabled_only:
+            clauses.append("enabled=1")
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                f"SELECT * FROM watchlists WHERE {' AND '.join(clauses)} ORDER BY tier ASC, id ASC",
+                args,
+            ).fetchall()
+            return [self._hydrate_watchlist(r) for r in rows]
+
+    def update_watchlist(
+        self,
+        watchlist_id: int,
+        *,
+        tenant_id: str | None = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        vals: list[Any] = []
+        simple_map = {
+            "profile": lambda v: str(v or "").strip(),
+            "site": lambda v: normalize_site_domain(str(v)) or str(v or "").strip().lower(),
+            "tier": lambda v: str(v).strip(),
+            "label": lambda v: str(v or "").strip()[:120],
+            "target_url": lambda v: str(v or "").strip()[:500],
+            "max_age_min": lambda v: max(1, int(v)),
+            "author_cooldown_hours": lambda v: max(1, int(v)),
+            "auto_pilot_min_score": lambda v: max(0, min(100, int(v))),
+            "baseline_done": lambda v: 1 if v else 0,
+            "enabled": lambda v: 1 if v else 0,
+            "last_scanned_at": lambda v: float(v),
+        }
+        for key, fn in simple_map.items():
+            if key in fields and fields[key] is not None:
+                sets.append(f"{key}=?")
+                vals.append(fn(fields[key]))
+        for jfield in ("handles", "keywords", "negative_terms"):
+            if jfield in fields and fields[jfield] is not None:
+                sets.append(f"{jfield}_json=?")
+                vals.append(json.dumps([str(x).strip() for x in fields[jfield] if str(x).strip()], ensure_ascii=False))
+        if not sets:
+            return self.get_watchlist(watchlist_id, tenant_id=tenant_id)
+        sets.append("updated_at=?")
+        vals.append(_now())
+        where = "id=?"
+        vals.append(int(watchlist_id))
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            vals.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(f"UPDATE watchlists SET {', '.join(sets)} WHERE {where}", vals)
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM watchlists WHERE id=?", (int(watchlist_id),)).fetchone()
+            return self._hydrate_watchlist(row) if row else None
+
+    def delete_watchlist(self, watchlist_id: int, *, tenant_id: str | None = None) -> bool:
+        where = "id=?"
+        args: list[Any] = [int(watchlist_id)]
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            args.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(f"DELETE FROM watchlists WHERE {where}", args)
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    # -- v1.6 Rolling Rate Events -------------------------------------------
+    def record_rate_event(
+        self,
+        *,
+        tenant_id: str = "default",
+        profile: str,
+        site: str = "",
+        action_kind: str,
+        target_key: str = "",
+        author_handle: str = "",
+        task_id: int | None = None,
+        created_ts: float | None = None,
+    ) -> int:
+        ts = time.time() if created_ts is None else float(created_ts)
+        now = _now()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO account_rate_events("
+                "tenant_id, profile, site, action_kind, target_key, author_handle, task_id, created_ts, created_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    str(tenant_id or "default"),
+                    str(profile or "").strip(),
+                    normalize_site_domain(site) or str(site or "").strip().lower(),
+                    str(action_kind or "").strip().lower(),
+                    str(target_key or "").strip()[:200],
+                    str(author_handle or "").strip().lstrip("@").lower()[:120],
+                    int(task_id) if task_id is not None else None,
+                    ts, now,
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def count_rate_events_since(
+        self,
+        tenant_id: str,
+        profile: str,
+        action_kind: str,
+        since_ts: float,
+        *,
+        site: str = "",
+    ) -> int:
+        clauses = ["tenant_id=?", "profile=?", "action_kind=?", "created_ts >= ?"]
+        args: list[Any] = [
+            str(tenant_id or "default"),
+            str(profile or "").strip(),
+            str(action_kind or "").strip().lower(),
+            float(since_ts),
+        ]
+        if site:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or str(site).strip().lower())
+        with self._read_ctx() as rc:
+            return int(
+                rc.execute(
+                    f"SELECT COUNT(*) FROM account_rate_events WHERE {' AND '.join(clauses)}", args
+                ).fetchone()[0]
+            )
+
+    def last_author_interaction_ts(
+        self,
+        tenant_id: str,
+        profile: str,
+        author_handle: str,
+        *,
+        site: str = "",
+        action_kind: str = "",
+    ) -> float | None:
+        handle = str(author_handle or "").strip().lstrip("@").lower()
+        if not handle:
+            return None
+        clauses = ["tenant_id=?", "profile=?", "LOWER(LTRIM(author_handle, '@'))=?"]
+        args: list[Any] = [str(tenant_id or "default"), str(profile or "").strip(), handle]
+        if site:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or str(site).strip().lower())
+        if action_kind:
+            clauses.append("action_kind=?")
+            args.append(str(action_kind).strip().lower())
+        with self._read_ctx() as rc:
+            row = rc.execute(
+                f"SELECT MAX(created_ts) FROM account_rate_events WHERE {' AND '.join(clauses)}", args
+            ).fetchone()
+            return float(row[0]) if (row and row[0] is not None) else None
+
+    # -- v1.6 Verification Jobs ---------------------------------------------
+    @staticmethod
+    def _hydrate_verification_job(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            res = json.loads(d.get("result_json") or "{}")
+            d["result"] = res if isinstance(res, dict) else {}
+        except (TypeError, ValueError):
+            d["result"] = {}
+        return d
+
+    def enqueue_verification_job(
+        self,
+        *,
+        tenant_id: str = "default",
+        interaction_id: int,
+        profile: str,
+        site: str,
+        stage: str,
+        due_ts: float,
+        mode: str = "creator_manage_ocr",
+        target_url: str = "",
+        publish_group_id: str = "",
+        publish_node_id: str = "",
+    ) -> dict[str, Any]:
+        tid = str(tenant_id or "default")
+        norm_site = normalize_site_domain(site) or str(site or "").strip().lower()
+        now = _now()
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO verification_jobs("
+                "tenant_id, interaction_id, publish_group_id, publish_node_id, profile, site, "
+                "target_url, stage, mode, due_ts, status, attempts, last_error, result_json, "
+                "created_at, updated_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,'pending',0,'','{}',?,?)",
+                (
+                    tid, int(interaction_id), str(publish_group_id or "").strip(),
+                    str(publish_node_id or "").strip(), str(profile or "").strip(),
+                    norm_site, str(target_url or "").strip()[:500],
+                    str(stage).strip(), str(mode or "creator_manage_ocr").strip(),
+                    float(due_ts), now, now,
+                ),
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM verification_jobs WHERE interaction_id=? AND stage=?",
+                (int(interaction_id), str(stage).strip()),
+            ).fetchone()
+        return self._hydrate_verification_job(row)
+
+    def list_due_verification_jobs(
+        self,
+        now_ts: float | None = None,
+        *,
+        tenant_id: str | None = None,
+        profile: str = "",
+        site: str = "",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        ts = time.time() if now_ts is None else float(now_ts)
+        clauses = ["status='pending'", "due_ts <= ?"]
+        args: list[Any] = [ts]
+        if tenant_id is not None:
+            clauses.append("tenant_id=?")
+            args.append(str(tenant_id))
+        if profile:
+            clauses.append("profile=?")
+            args.append(str(profile).strip())
+        if site:
+            clauses.append("site=?")
+            args.append(normalize_site_domain(site) or str(site).strip().lower())
+        args.append(max(1, min(200, int(limit))))
+        with self._read_ctx() as rc:
+            rows = rc.execute(
+                f"SELECT * FROM verification_jobs WHERE {' AND '.join(clauses)} ORDER BY due_ts ASC, id ASC LIMIT ?",
+                args,
+            ).fetchall()
+            return [self._hydrate_verification_job(r) for r in rows]
+
+    def claim_verification_job(
+        self,
+        job_id: int,
+        *,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _now()
+        where = "id=? AND status='pending'"
+        args: list[Any] = [now, int(job_id)]
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            args.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE verification_jobs SET status='running', attempts=attempts+1, updated_at=? WHERE {where}",
+                args,
+            )
+            self.conn.commit()
+            if cur.rowcount != 1:
+                return None
+            row = self.conn.execute("SELECT * FROM verification_jobs WHERE id=?", (int(job_id),)).fetchone()
+            return self._hydrate_verification_job(row) if row else None
+
+    def finish_verification_job(
+        self,
+        job_id: int,
+        *,
+        tenant_id: str | None = None,
+        status: str = "done",
+        result: dict[str, Any] | None = None,
+        last_error: str = "",
+    ) -> dict[str, Any] | None:
+        now = _now()
+        where = "id=?"
+        args: list[Any] = [
+            str(status or "done")[:32],
+            json.dumps(result or {}, ensure_ascii=False),
+            str(last_error or "")[:500],
+            now,
+            int(job_id),
+        ]
+        if tenant_id is not None:
+            where += " AND tenant_id=?"
+            args.append(str(tenant_id))
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE verification_jobs SET status=?, result_json=?, last_error=?, updated_at=? WHERE {where}",
+                args,
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM verification_jobs WHERE id=?", (int(job_id),)).fetchone()
+            return self._hydrate_verification_job(row) if row else None
 
     def close(self) -> None:
         with self._lock:

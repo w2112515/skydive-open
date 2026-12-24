@@ -46,6 +46,64 @@ from .commander import (
 )
 from .mailbox import validate_public_mailbox_host
 from .media_router import DirectPlatformPublisher, pinned_public_stream_get
+from .publish_engine import (
+    compute_request_hash,
+    default_slot_rules_for_site,
+    list_platform_capabilities,
+    preflight_publish_group,
+    resolve_next_open_slots,
+    run_publish_group_action,
+    split_outlinks_to_self_reply,
+    split_topics_from_body,
+)
+
+
+def _strip_mcp_tenant(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_mcp_tenant(v) for k, v in obj.items() if k != "tenant_id"}
+    if isinstance(obj, list):
+        return [_strip_mcp_tenant(v) for v in obj]
+    return obj
+
+
+def _to_compact_yaml(obj: Any, indent: int = 0) -> str:
+    """Zero-dependency compact YAML serializer for token-lean MCP tool outputs."""
+    pad = "  " * indent
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, (int, float)):
+        return str(obj)
+    if isinstance(obj, str):
+        if "\n" in obj or any(ch in obj for ch in (":", "#", "{", "}", "[", "]", ",")) or obj == "" or obj.strip() != obj:
+            return json.dumps(obj, ensure_ascii=False)
+        return obj
+    if isinstance(obj, list):
+        if not obj:
+            return "[]"
+        lines: list[str] = []
+        for item in obj:
+            if isinstance(item, (dict, list)) and item:
+                sub = _to_compact_yaml(item, indent + 1)
+                first, *rest = sub.splitlines()
+                lines.append(f"{pad}- {first.lstrip()}")
+                for ln in rest:
+                    lines.append(ln)
+            else:
+                lines.append(f"{pad}- {_to_compact_yaml(item, indent + 1)}")
+        return "\n".join(lines)
+    if isinstance(obj, dict):
+        if not obj:
+            return "{}"
+        lines = []
+        for k, v in obj.items():
+            if isinstance(v, (dict, list)) and v:
+                lines.append(f"{pad}{k}:\n{_to_compact_yaml(v, indent + 1)}")
+            else:
+                lines.append(f"{pad}{k}: {_to_compact_yaml(v, indent + 1)}")
+        return "\n".join(lines)
+    return json.dumps(str(obj), ensure_ascii=False)
 
 _ORIG_MCP_REQUESTS_GET = requests.get
 from .profiles import Profile, ProfileStore
@@ -560,6 +618,88 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "execution_result": {"type": "object"},
                 "auto_rewrite_same_platform_scale": {"type": "boolean", "default": False},
                 "include_leads": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "sky_publish_studio",
+        "description": (
+            "[SIDE EFFECT] Collapsed multi-platform publishing studio tool (`inspect_context`, `list_platforms`, "
+            "`preflight`, `compose_and_schedule`, `mutate`, `slots_config`). Automatically decouples #topics and "
+            "splits X main-post outbound URLs into a +60s delayed self-reply. When Workspace Turbo Mode is OFF, "
+            "`publish_now`, `delete`/`cancel`, and `force_republish_after_check` REQUIRE `confirm=true`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "inspect_context",
+                        "list_platforms",
+                        "preflight",
+                        "compose_and_schedule",
+                        "mutate",
+                        "slots_config",
+                    ],
+                    "default": "inspect_context",
+                },
+                "idempotency_key": {"type": "string", "description": "Optional 24h write idempotency key"},
+                "profile": {"type": "string"},
+                "profiles": {"type": "array", "items": {"type": "string"}},
+                "site": {"type": "string"},
+                "mode": {"type": "string", "enum": ["draft", "next_slot", "schedule_at", "publish_now"], "default": "draft"},
+                "scheduled_at": {"type": "string", "description": "Local ISO datetime or epoch seconds"},
+                "timezone_id": {"type": "string"},
+                "auto_split_outlinks": {"type": "boolean", "default": True},
+                "title": {"type": "string"},
+                "topics": {"type": "array", "items": {"type": "string"}},
+                "platform_settings": {"type": "object"},
+                "nodes": {"type": "array", "items": {"type": "object"}},
+                "group_id": {"type": "string"},
+                "mutate_action": {
+                    "type": "string",
+                    "enum": [
+                        "update",
+                        "publish_now",
+                        "resume_failed",
+                        "mark_confirmed_published",
+                        "force_republish_after_check",
+                        "reschedule",
+                        "cancel",
+                        "delete",
+                    ],
+                },
+                "rules": {"type": "array", "items": {"type": "object"}},
+                "wait_seconds": {"type": "number", "default": 0.0},
+                "confirm": {"type": "boolean", "default": False, "description": "Required for destructive/live publish actions when Turbo Mode is OFF"},
+                "format": {"type": "string", "enum": ["json", "yaml"], "default": "json"},
+            },
+        },
+    },
+    {
+        "name": "sky_publish_ledger",
+        "description": (
+            "Read-only publishing calendar, node-level detail/attempts log, and T+0/T+2h/T+24h performance "
+            "telemetry (`calendar`, `detail`, `performance`). Supports compact `format='yaml'`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["calendar", "detail", "performance"],
+                    "default": "calendar",
+                },
+                "profile": {"type": "string"},
+                "site": {"type": "string"},
+                "status": {"type": "string"},
+                "from_iso": {"type": "string"},
+                "to_iso": {"type": "string"},
+                "group_id": {"type": "string"},
+                "days": {"type": "integer", "default": 7},
+                "limit": {"type": "integer", "default": 50},
+                "format": {"type": "string", "enum": ["json", "yaml"], "default": "json"},
             },
         },
     },
@@ -1182,6 +1322,210 @@ class SkyMcpDispatcher:
                 return {"ok": True, "excalidraw": campaign_dag_to_excalidraw(dag_obj, execution_result=exec_res, leads=top_leads)}
             raise ValueError(f"unsupported sky_canvas_bridge action: {act!r}")
 
+        if name == "sky_publish_studio":
+            act = str(args.get("action") or "inspect_context").strip().lower()
+            ws_obj = getattr(self.engine, "workspace", None)
+            turbo_on = bool(ws_obj.is_turbo_mode(tenant_id)) if (ws_obj is not None and hasattr(ws_obj, "is_turbo_mode")) else False
+            confirm_flag = bool(args.get("confirm", False))
+
+            if act == "list_platforms":
+                return {"ok": True, "platforms": list_platform_capabilities(getattr(self.engine, "site_pack_registry", None))}
+
+            if act == "inspect_context":
+                accts = (
+                    ws_obj._friendly_account_list(tenant_id)
+                    if (ws_obj is not None and hasattr(ws_obj, "_friendly_account_list"))
+                    else _strip_mcp_tenant(self.store.list_roster(tenant_id=tenant_id))
+                )
+                wls = _strip_mcp_tenant(self.store.list_watchlists(tenant_id))
+                return {
+                    "ok": True,
+                    "turbo_mode": turbo_on,
+                    "accounts": _strip_mcp_tenant(accts),
+                    "watchlists": wls,
+                    "platforms": list_platform_capabilities(getattr(self.engine, "site_pack_registry", None)),
+                }
+
+            if act == "slots_config":
+                prof_s = str(args.get("profile") or "").strip()
+                site_s = str(args.get("site") or "x.com").strip().lower()
+                tz_s = str(args.get("timezone_id") or "").strip()
+                if ws_obj is not None and hasattr(ws_obj, "save_publish_slots") and args.get("rules") is not None:
+                    return _strip_mcp_tenant(ws_obj.save_publish_slots(tenant_id, prof_s, site=site_s, timezone_id=tz_s, rules=list(args["rules"])))
+                if args.get("rules") is not None:
+                    self.store.replace_publish_slot_rules(tenant_id, prof_s or f"__site__:{site_s}", list(args["rules"]), site=site_s, timezone_id=tz_s or "America/New_York")
+                if ws_obj is not None and hasattr(ws_obj, "get_publish_slots"):
+                    return _strip_mcp_tenant(ws_obj.get_publish_slots(tenant_id, profile=prof_s, site=site_s, count=10))
+                tpl = default_slot_rules_for_site(site_s, tz_id=tz_s or None)
+                slots = resolve_next_open_slots(self.store, tenant_id=tenant_id, profile=prof_s or f"__site__:{site_s}", site=site_s, count=10)
+                return _strip_mcp_tenant({"ok": True, "profile": prof_s, "site": site_s, "timezone_id": tpl.get("timezone_id"), "rules": self.store.list_publish_slot_rules(tenant_id, profile=prof_s or f"__site__:{site_s}") or tpl.get("rules", []), "open_slots": slots})
+
+            if act == "preflight":
+                raw_nodes = [dict(n) for n in (args.get("nodes") or [])]
+                topics_found: list[str] = []
+                for nd in raw_nodes:
+                    t_list, cleaned = split_topics_from_body(str(nd.get("content_text") or ""))
+                    if t_list:
+                        topics_found.extend(t_list)
+                        nd["content_text"] = cleaned
+                rep = preflight_publish_group(
+                    self.store,
+                    tenant_id=tenant_id,
+                    profile=str(args.get("profile") or "").strip(),
+                    site=str(args.get("site") or "x.com").strip().lower(),
+                    title=str(args.get("title") or ""),
+                    nodes=raw_nodes,
+                    platform_settings=dict(args.get("platform_settings") or {}),
+                    auto_split_outlinks=bool(args.get("auto_split_outlinks", True)),
+                    tz_id=str(args.get("timezone_id") or "") or None,
+                    site_pack_registry=getattr(self.engine, "site_pack_registry", None),
+                )
+                return _strip_mcp_tenant({"ok": True, "extracted_topics": list(dict.fromkeys(topics_found)), "report": rep, **rep})
+
+            if act == "compose_and_schedule":
+                mode = str(args.get("mode") or "draft").strip().lower()
+                if mode == "publish_now" and not turbo_on and not confirm_flag:
+                    return {
+                        "ok": False,
+                        "requires_confirmation": True,
+                        "action": "publish_now",
+                        "message": "Turbo Mode is OFF. Pass confirm=true to execute immediate live publish.",
+                    }
+                raw_nodes = [dict(n) for n in (args.get("nodes") or [])]
+                extracted_topics: list[str] = list(args.get("topics") or [])
+                for nd in raw_nodes:
+                    t_list, cleaned = split_topics_from_body(str(nd.get("content_text") or ""))
+                    if t_list:
+                        extracted_topics.extend(t_list)
+                        nd["content_text"] = cleaned
+                dedup_topics = list(dict.fromkeys(str(t).strip() for t in extracted_topics if str(t).strip()))
+                ik = str(args.get("idempotency_key") or "").strip()
+                payload_in = {
+                    **{k: v for k, v in args.items() if k not in ("action", "format", "confirm")},
+                    "nodes": raw_nodes,
+                    "topics": dedup_topics,
+                    "mode": mode,
+                    "source": "mcp",
+                }
+                if ws_obj is not None and hasattr(ws_obj, "create_publish_group"):
+                    res_c = ws_obj.create_publish_group(tenant_id, payload_in, idempotency_key=ik)
+                    return _strip_mcp_tenant({**res_c, "extracted_topics": dedup_topics})
+                idem_scope = f"{tenant_id}:mcp_sky_publish_studio"
+                if ik:
+                    chk = self.store.check_or_reserve_idempotency_key(idem_scope, ik, compute_request_hash(payload_in))
+                    if chk["state"] == "replay":
+                        rep_o = chk.get("response") or {"ok": True}
+                        return _strip_mcp_tenant({**rep_o, "idempotent_replay": True}) if isinstance(rep_o, dict) else rep_o
+                    if chk["state"] in ("conflict", "in_flight"):
+                        raise ValueError(f"Idempotency-Key conflict ({chk['state']})")
+                site_c = str(args.get("site") or "x.com").strip().lower()
+                prof_c = str(args.get("profile") or ((args.get("profiles") or [""])[0])).strip() or "default"
+                if bool(args.get("auto_split_outlinks", True)) and mode != "draft" and site_c in ("x.com", "twitter.com"):
+                    split_res = split_outlinks_to_self_reply(raw_nodes, delay_s=60)
+                    if isinstance(split_res, dict) and isinstance(split_res.get("nodes"), list):
+                        raw_nodes = split_res["nodes"]
+                grp = self.store.create_publish_group(
+                    tenant_id=tenant_id,
+                    profile=prof_c,
+                    site=site_c,
+                    nodes=raw_nodes,
+                    status="draft" if mode == "draft" else "scheduled",
+                    title=str(args.get("title") or ""),
+                    topics=dedup_topics,
+                    platform_settings=dict(args.get("platform_settings") or {}),
+                    timezone_id=str(args.get("timezone_id") or "America/New_York"),
+                    source="mcp",
+                )
+                out_c: dict[str, Any] = {"ok": True, "group": _strip_mcp_tenant(grp), "extracted_topics": dedup_topics}
+                if mode == "publish_now":
+                    rr = run_publish_group_action(self.engine, tenant_id, grp["group_id"], "publish_now")
+                    out_c["group"] = _strip_mcp_tenant(rr.get("group") or grp)
+                    if rr.get("task_id") is not None:
+                        out_c["task_id"] = int(rr["task_id"])
+                if ik:
+                    self.store.finalize_idempotency_key(idem_scope, ik, response_status=200, response_body=out_c)
+                return out_c
+
+            if act == "mutate":
+                gid = str(args.get("group_id") or "").strip()
+                if not gid:
+                    raise ValueError("`group_id` is required for action='mutate'")
+                m_act = str(args.get("mutate_action") or args.get("mode") or "update").strip().lower()
+                if m_act in ("publish_now", "delete", "cancel", "force_republish_after_check") and not turbo_on and not confirm_flag:
+                    return {
+                        "ok": False,
+                        "requires_confirmation": True,
+                        "action": m_act,
+                        "group_id": gid,
+                        "message": f"Turbo Mode is OFF. Pass confirm=true to execute `{m_act}` on {gid}.",
+                    }
+                ik = str(args.get("idempotency_key") or "").strip()
+                if m_act in ("delete", "cancel"):
+                    if ws_obj is not None and hasattr(ws_obj, "delete_publish_group"):
+                        return _strip_mcp_tenant(ws_obj.delete_publish_group(tenant_id, gid))
+                    deleted = self.store.soft_delete_publish_group(gid, tenant_id=tenant_id, reason="mcp_delete")
+                    if deleted is None:
+                        raise KeyError(f"publish_group not found: {gid}")
+                    return {"ok": True, "group": _strip_mcp_tenant(deleted)}
+                if m_act == "update":
+                    if ws_obj is not None and hasattr(ws_obj, "update_publish_group"):
+                        return _strip_mcp_tenant(ws_obj.update_publish_group(tenant_id, gid, dict(args)))
+                    updated = self.store.update_publish_group(gid, tenant_id=tenant_id, title=args.get("title"), nodes=args.get("nodes"))
+                    if updated is None:
+                        raise KeyError(f"publish_group not found: {gid}")
+                    return {"ok": True, "group": _strip_mcp_tenant(updated)}
+                if ws_obj is not None and hasattr(ws_obj, "run_publish_group"):
+                    return _strip_mcp_tenant(ws_obj.run_publish_group(tenant_id, gid, m_act, dict(args), idempotency_key=ik))
+                res_m = run_publish_group_action(self.engine, tenant_id, gid, m_act)
+                return _strip_mcp_tenant(res_m)
+
+            raise ValueError(f"unsupported sky_publish_studio action: {act!r}")
+
+        if name == "sky_publish_ledger":
+            act = str(args.get("action") or "calendar").strip().lower()
+            ws_obj = getattr(self.engine, "workspace", None)
+            if act == "calendar":
+                st_f = str(args.get("status") or "").strip()
+                statuses = (st_f,) if (st_f and st_f != "all") else None
+                rows = self.store.list_publish_groups(
+                    tenant_id,
+                    statuses=statuses,
+                    profile=str(args.get("profile") or "").strip(),
+                    site=str(args.get("site") or "").strip().lower(),
+                    limit=max(1, min(200, _opt_int(args, "limit", 50))),
+                )
+                return _strip_mcp_tenant({"ok": True, "count": len(rows), "groups": rows})
+            if act == "detail":
+                gid = str(args.get("group_id") or "").strip()
+                if not gid:
+                    raise ValueError("`group_id` is required for action='detail'")
+                grp = self.store.get_publish_group(gid, tenant_id=tenant_id)
+                if grp is None:
+                    raise PermissionError(f"publish_group {gid!r} not found")
+                attempts: list[dict[str, Any]] = []
+                for nd in (grp.get("nodes") or []):
+                    attempts.extend(self.store.list_publish_attempts(nd["node_id"], tenant_id=tenant_id))
+                return _strip_mcp_tenant({"ok": True, "group": grp, "attempts": attempts})
+            if act == "performance":
+                days_i = max(1, min(365, _opt_int(args, "days", 7)))
+                if ws_obj is not None and hasattr(ws_obj, "get_telemetry"):
+                    return _strip_mcp_tenant(ws_obj.get_telemetry(
+                        tenant_id,
+                        days=days_i,
+                        site=str(args.get("site") or ""),
+                        profile=str(args.get("profile") or ""),
+                        limit=max(1, min(200, _opt_int(args, "limit", 50))),
+                    ))
+                rows = self.store.list_interactions_telemetry(
+                    tenant_id,
+                    site=str(args.get("site") or ""),
+                    profile=str(args.get("profile") or ""),
+                    days=days_i,
+                    limit=max(1, min(200, _opt_int(args, "limit", 50))),
+                )
+                return _strip_mcp_tenant({"ok": True, "posts": rows})
+            raise ValueError(f"unsupported sky_publish_ledger action: {act!r}")
+
         raise KeyError(f"Unknown MCP tool: {name!r}")
 
     def handle_jsonrpc(self, req: Any, *, tenant_id: str = "default") -> dict[str, Any] | None:
@@ -1297,11 +1641,17 @@ class SkyMcpDispatcher:
             t_args = raw_t_args or {}
             try:
                 payload = self.call_tool(t_name, t_args, tenant_id=tenant_id)
+                out_fmt = str(t_args.get("format") or "json").strip().lower()
+                text_out = (
+                    _to_compact_yaml(payload)
+                    if out_fmt == "yaml" and t_name in ("sky_publish_studio", "sky_publish_ledger")
+                    else json.dumps(payload, ensure_ascii=False)
+                )
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                        "content": [{"type": "text", "text": text_out}],
                         "structuredContent": payload,
                         "isError": False,
                     },

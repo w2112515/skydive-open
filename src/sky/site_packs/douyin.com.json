@@ -1,17 +1,49 @@
 {
   "site": "douyin.com",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "rules": [
-    "version_2 创作者后台在视频传完并出现「重新上传」徽标后才完整挂载表单，严禁未就绪前盲填。",
-    "必须先填写正文再敲 #话题；点选话题联想后按 Escape 并点击空白处关闭 mention-wrapper 浮层，避免遮挡下方「自主声明」与「发布」。",
-    "封面区左侧 + 为 AI 参考图诱饵框（误传会无限转圈），必须上传至右侧主拖拽区。",
-    "主帖正文禁止出现硬广引流与外链，承接信息留在评论区或私信。"
+    "version_2 创作者后台在视频传完并出现「重新上传」徽标后才完整挂载表单（约 40s），严禁未就绪前盲填。",
+    "严格按顺序操作表单：清理新手引导/mention-wrapper 浮层 -> 「自主声明」（含AI生成声明） -> 「添加合集」 -> 「设置封面」，防止 Semi 浮层遮挡下拉。",
+    "视频标题限 30 字、图文标题限 20 字（图文 <=35 张）、正文 <=1000 字；先填正文再敲 #话题，点选联想后按 Escape 并点空白关闭浮层。",
+    "封面区左侧 + 为 AI 参考图诱饵框（误传会无限转圈），必须上传至右侧主拖拽区并等待「完成」解除禁用态且通过二次确认。",
+    "主帖与首评禁止出现硬广引流与外链；发布途中如弹短信验证码（2FA）立即进入救急挂起等待人工核验。"
   ],
   "guardrails": {
+    "max_video_title_len": 30,
+    "max_note_title_len": 20,
+    "max_note_images": 35,
+    "max_body_len": 1000,
+    "max_hashtags": 5,
+    "require_media": true,
+    "no_mixed_media": true,
+    "no_external_link_in_main_post": true,
     "require_reupload_badge_before_form": true,
     "fill_caption_before_hashtags": true,
     "close_mention_popover_with_escape_and_blur": true,
     "avoid_left_ai_cover_decoy": true,
-    "use_right_main_cover_dropzone": true
+    "use_right_main_cover_dropzone": true,
+    "form_step_order": ["clear_overlays", "declaration", "collection", "cover"],
+    "wait_finish_button_enabled": true,
+    "sms_2fa_triggers_rescue": true,
+    "reply_anchor_default": "root",
+    "home_url": "https://creator.douyin.com/creator-micro/content/upload",
+    "creator_url": "https://creator.douyin.com/creator-micro/content/manage"
+  },
+  "capabilities": {
+    "display_name": "抖音",
+    "region": "CN",
+    "unit": "chars",
+    "max_title_len": 30,
+    "max_note_title_len": 20,
+    "max_body_len": 1000,
+    "max_images": 35,
+    "max_hashtags": 5,
+    "require_media": true,
+    "supports_thread": false,
+    "supports_delayed_self_reply": true,
+    "supports_direct_api": false,
+    "recommended_publisher_mode": "browser",
+    "no_external_link_in_main_post": true,
+    "home_url": "https://creator.douyin.com/creator-micro/content/upload"
   }
 }

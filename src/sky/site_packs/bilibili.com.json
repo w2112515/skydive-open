@@ -1,15 +1,42 @@
 {
   "site": "bilibili.com",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "rules": [
-    "必须在专属「标签」输入框逐个输入关键词并按回车（Enter）生成胶囊标签，不能仅写在正文简介。",
+    "标题长度不超过 80 字（推荐 <=79 字）；必须在专属「标签」输入框逐个输入关键词并按回车（Enter）生成胶囊标签（<=10 个且总长 <=199 字符）。",
     "必须显式选择一级与二级投稿分区，并完成封面图生成或裁剪确认。",
-    "等待视频上传进度条 100% 且分P状态就绪后再点击「立即投稿」。",
+    "等待视频上传进度条 100% 且分P状态就绪后再点击「立即投稿」；定时投稿提前量 >=2 小时。",
     "按素材来源正确勾选自制或转载声明，严禁未选分区或空标签直接提交。"
   ],
   "guardrails": {
+    "max_title_len": 80,
+    "max_body_len": 249,
+    "max_tags": 10,
+    "max_tags_total_len": 199,
+    "min_schedule_lead_hours": 2,
+    "native_topic_field": true,
+    "require_media": true,
     "require_tag_enter_capsule": true,
     "require_secondary_category": true,
-    "require_upload_complete_before_submit": true
+    "require_upload_complete_before_submit": true,
+    "reply_anchor_default": "root",
+    "home_url": "https://member.bilibili.com/platform/upload/video/frame",
+    "creator_url": "https://member.bilibili.com/platform/upload-manager/article"
+  },
+  "capabilities": {
+    "display_name": "B站",
+    "region": "CN",
+    "unit": "chars",
+    "max_title_len": 80,
+    "max_body_len": 249,
+    "max_tags": 10,
+    "max_tags_total_len": 199,
+    "require_media": true,
+    "supports_thread": false,
+    "supports_delayed_self_reply": true,
+    "supports_direct_api": false,
+    "recommended_publisher_mode": "browser",
+    "native_topic_field": true,
+    "min_schedule_lead_hours": 2,
+    "home_url": "https://member.bilibili.com/platform/upload/video/frame"
   }
 }

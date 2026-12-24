@@ -228,7 +228,7 @@ _ACCOUNT_SUSPENDED_RE = re.compile(
 _LOGGED_OUT_WALL_RE = re.compile(
     r"(\blog\s*in\s+to\s+(?:x|twitter|reddit|linkedin|tiktok|continue|view|your\s+account)\b|"
     r"\bsign\s*in\s+to\s+(?:x|twitter|reddit|linkedin|tiktok|continue|view|your\s+account)\b|"
-    r"\bdon'?t\s+miss\s+what'?s\s+happening\b|\bjoin\s+x\s+today\b|"
+    r"\b(?:don'?t\s+miss|see)\s+what'?s\s+happening\b|\bjoin\s+x\s+today\b|\bcreate\s+account\b|"
     r"登录后(?:查看|继续|使用)|请先登录|扫码登录|立即登录以继续)",
     re.IGNORECASE,
 )

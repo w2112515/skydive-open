@@ -1070,9 +1070,9 @@ def test_workspace_wcag_aa_contrast_and_mobile_responsive_invariants() -> None:
     assert 'aria-pressed="false"' in html_src
     assert "开启后由独立 AI 自审并自动执行发帖、回复与资料保存；注销与支付仍需本人确认" in html_src
     assert 'id="mem-turbo-switch"' in html_src
-    assert "⚡ 全自动" in html_src
-    assert "⚡ 自审通过 · 已自动执行" in html_src
-    assert "⚡ 自审拦截 · 已退回重拟" in html_src
+    assert "全自动" in html_src
+    assert "自审通过 · 已自动执行" in html_src
+    assert "自审拦截 · 已退回重拟" in html_src
     assert "@media (max-width: 600px)" in html_src
     assert "grid-2" in html_src and "grid-3" in html_src
 
