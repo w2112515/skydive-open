@@ -293,11 +293,13 @@ def preflight_egress_gate(
     auto_align_timezone: bool = True,
     checker=check_egress,
     site: str = "",
+    enforce_high_risk_proxy: bool = False,
 ) -> dict[str, Any]:
     """Mandatory pre-launch gate: verifies proxy BEFORE browser starts and aligns timezone/locale.
 
     Raises `EgressMeltdownError` if `profile.proxy` is configured and unreachable (or mismatched when
-    `auto_align_timezone=False` and `profile.strict_egress=True`).
+    `auto_align_timezone=False` and `profile.strict_egress=True`), or when `enforce_high_risk_proxy=True`
+    and a high-risk global social site lacks a proxy or has a CN/GLOBAL region-pool mismatch.
     """
     eff_site = str(site or getattr(profile, "start_url", "") or "").strip()
     if not getattr(profile, "proxy", None):
@@ -307,6 +309,12 @@ def preflight_egress_gate(
             timezone_id=str(getattr(profile, "timezone_id", "") or ""),
             region_pool="CN" if _normalize_egress_site(eff_site) in _CN_REGION_SITES else "GLOBAL",
         )
+        if enforce_high_risk_proxy and (
+            risk["level"] == "high"
+            or "direct_datacenter_on_high_risk_global" in (risk.get("codes") or [])
+            or "region_pool_mismatch" in (risk.get("codes") or [])
+        ):
+            raise EgressMeltdownError(risk["summary"])
         return {
             "mode": "direct",
             "aligned": risk["aligned"],
@@ -342,6 +350,8 @@ def preflight_egress_gate(
         region_pool="CN" if _normalize_egress_site(eff_site) in _CN_REGION_SITES else "GLOBAL",
         egress_meta=summary,
     )
+    if enforce_high_risk_proxy and "region_pool_mismatch" in (risk.get("codes") or []):
+        raise EgressMeltdownError(risk["summary"])
     summary["risk_level"] = risk["level"]
     summary["risk_codes"] = risk["codes"]
     summary["aligned"] = risk["aligned"]

@@ -126,7 +126,7 @@ def test_sqlite_wal_ro_conn_concurrent_reads_and_windows_clean_close(tmp_path: P
 
     assert not errors, f"Reader threads failed while write lock was held: {errors}"
     assert len(results) == 4 and all(results.values())
-    assert len(store._read_conns) == 5  # 1 from main thread `_ro_conn()` + 4 from worker threads
+    assert 2 <= len(store._read_conns) <= 5  # 1 from main thread `_ro_conn()` + 1..4 pooled connections across 4 worker threads
 
     # `close()` MUST close `conn` and ALL `_read_conns` so file deletion succeeds on Windows!
     store.close()

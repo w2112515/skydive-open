@@ -84,6 +84,82 @@ _WARMUP_DEFAULT_POST_LIMITS: dict[str, int] = {
     "trusted": 3,
 }
 _WEIXIN_SHORT_TITLE_ALLOWED_PUNCT = set("《》“”:+?%°")
+_SUBMIT_ACTION_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:post|publish|reply|tweet|submit|send)(?![A-Za-z])|"
+    r"(?:ctrl|control|cmd|meta)\s*\+\s*(?:enter|return)|"
+    r"发布|发帖|发表|回复|评论|发送)",
+    re.IGNORECASE,
+)
+_INPUT_TARGET_RE = re.compile(
+    r"(?:\b(?:input|textbox|textarea|editor|placeholder|composer|search)\b|输入框|文本框|搜索框)",
+    re.IGNORECASE,
+)
+_BUTTON_TARGET_RE = re.compile(
+    r"(?:\b(?:button|btn)\b|按钮)",
+    re.IGNORECASE,
+)
+
+
+def _has_submit_like_step(steps: list[dict[str, Any]]) -> bool:
+    """Detect whether task steps include a submit-like action (avoiding false positives on cookie/input clicks)."""
+    saw_body_type = False
+    n_steps = len(steps)
+    for step in steps or []:
+        raw_act = step.get("action") if isinstance(step, dict) else step
+        if isinstance(raw_act, str):
+            try:
+                parsed = json.loads(raw_act)
+                act = parsed if isinstance(parsed, dict) else {"raw": raw_act}
+            except Exception:  # noqa: BLE001
+                act = {"raw": raw_act}
+        elif isinstance(raw_act, dict):
+            act = raw_act
+        else:
+            continue
+
+        act_type = str(act.get("type") or act.get("action") or "").strip().lower()
+        target_txt = " ".join(
+            str(act.get(k) or "")
+            for k in ("target", "label", "element", "selector", "text", "key", "keys", "code", "raw")
+        ).strip()
+
+        if act_type in ("type", "type_text", "paste", "insert_text"):
+            if str(act.get("text") or "").strip():
+                saw_body_type = True
+            continue
+
+        if act_type == "submit":
+            return True
+
+        if act_type == "run_code":
+            if _SUBMIT_ACTION_RE.search(target_txt) or not target_txt:
+                return True
+            continue
+
+        if act_type in ("press", "hotkey", "key"):
+            key_txt = " ".join(str(act.get(k) or "") for k in ("key", "keys", "text", "target", "raw")).strip()
+            if _SUBMIT_ACTION_RE.search(key_txt):
+                return True
+            continue
+
+        if act_type in ("click", "double_click"):
+            if bool(act.get("is_text_input")):
+                continue
+            click_target = " ".join(
+                str(act.get(k) or "") for k in ("target", "label", "element", "text", "raw")
+            ).strip()
+            # Avoid treating clicks into a text composer/input box as a submit unless explicitly a button
+            is_input_box = bool(_INPUT_TARGET_RE.search(click_target)) and not bool(_BUTTON_TARGET_RE.search(click_target))
+            if not is_input_box and _SUBMIT_ACTION_RE.search(click_target):
+                return True
+            if n_steps >= 4 and saw_body_type and not is_input_box:
+                return True
+            continue
+
+        # Fallback for unstructured raw step strings
+        if not act_type and _SUBMIT_ACTION_RE.search(target_txt):
+            return True
+    return False
 
 
 def compute_request_hash(payload: Any) -> str:
@@ -1201,6 +1277,7 @@ def build_publish_node_task_goal(
         "armed_at_ts": node.get("armed_at_ts"),
         "max_attempts": 1,  # Zero-Double-Post Law #1
         "delay_mode": delay_mode,
+        "playbook_intent_sig": f"pub:{norm_site}:{node_kind}:m{1 if media_paths else 0}",
         "platform_settings": dict(group.get("platform_settings") or {}),
     }
     return {
@@ -1225,11 +1302,13 @@ def enqueue_node_verification_jobs(
     publish_node_id: str = "",
     role: str = "follower",
     published_ts: float | None = None,
+    inline_t0_completed: bool = False,
 ) -> list[dict[str, Any]]:
     """Schedule verification jobs via `media_router.plan_verification_schedule`."""
     sched = plan_verification_schedule(site, role=role, published_ts=published_ts)
     created: list[dict[str, Any]] = []
     for chk in sched.get("checks") or []:
+        stage_str = str(chk["stage"])
         job = store.enqueue_verification_job(
             tenant_id=tenant_id,
             interaction_id=int(interaction_id),
@@ -1238,29 +1317,83 @@ def enqueue_node_verification_jobs(
             profile=profile,
             site=site,
             target_url=target_url,
-            stage=str(chk["stage"]),
+            stage=stage_str,
             mode=str(chk.get("mode") or "creator_manage_ocr"),
             due_ts=float(chk["run_at"]),
         )
+        if inline_t0_completed and stage_str == "T+0_inline" and hasattr(store, "finish_verification_job"):
+            done_job = store.finish_verification_job(
+                job["id"],
+                tenant_id=tenant_id,
+                status="done",
+                result={"mode": "inline_at_publish"},
+            )
+            if done_job is not None:
+                job = done_job
         created.append(job)
     return created
 
 
 def _extract_release_info(payload: Any, site: str) -> tuple[str, str]:
     """Extract `(release_id, release_url)` from task result or DirectPlatformPublisher response."""
+    if isinstance(payload, str):
+        raw_s = payload.strip()
+        if not raw_s:
+            return "", ""
+        if raw_s.startswith("{"):
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except Exception:  # noqa: BLE001
+                pass
+        if isinstance(payload, str):
+            urls = extract_urls(raw_s, include_bare_domains=False)
+            return "", urls[0] if urls else ""
+
     if not isinstance(payload, dict):
         return "", ""
     rel_id = str(payload.get("release_id") or payload.get("post_id") or payload.get("id") or "")
-    rel_url = str(payload.get("release_url") or payload.get("url") or payload.get("permalink") or "")
+    rel_url = str(
+        payload.get("release_url")
+        or payload.get("url")
+        or payload.get("permalink")
+        or payload.get("target_url")
+        or ""
+    )
     resp = payload.get("response")
     if isinstance(resp, dict):
         data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
         if not rel_id:
             rel_id = str(data.get("id") or data.get("publish_id") or data.get("urn") or "")
         if not rel_url:
-            rel_url = str(data.get("url") or data.get("release_url") or "")
+            rel_url = str(
+                data.get("url")
+                or data.get("release_url")
+                or data.get("permalink")
+                or data.get("target_url")
+                or ""
+            )
             if not rel_url and rel_id and normalize_site_domain(site) == "x.com":
                 rel_url = f"https://x.com/i/web/status/{rel_id}"
+    if not rel_url:
+        nested = payload.get("result")
+        if nested is not None and nested is not payload:
+            sub_id, sub_url = _extract_release_info(nested, site)
+            if not rel_id and sub_id:
+                rel_id = sub_id
+            if sub_url:
+                rel_url = sub_url
+    if not rel_url:
+        for ck in ("clipboard_url", "clipboard"):
+            cv = str(payload.get(ck) or "").strip()
+            if cv.startswith(("http://", "https://")):
+                rel_url = cv
+                break
+    if rel_url and not rel_url.strip().startswith(("http://", "https://")):
+        urls = extract_urls(rel_url, include_bare_domains=False)
+        if urls:
+            rel_url = urls[0]
     return rel_id.strip(), rel_url.strip()
 
 
@@ -1274,6 +1407,7 @@ def _record_published_node_telemetry(
     task_id: int | None,
     published_ts: float,
     next_delay_jitter_s: float = 0.0,
+    inline_t0_completed: bool = False,
 ) -> dict[str, Any]:
     tid = str(group.get("tenant_id") or "default")
     gid = str(group["group_id"])
@@ -1310,7 +1444,7 @@ def _record_published_node_telemetry(
         delay_s=int(node.get("delay_s") or 0),
         live_status="published",
         media_sha256=first_sha,
-        verify_stage="T+0_pending",
+        verify_stage="T+0_done" if inline_t0_completed else "T+0_pending",
     )
     if hasattr(store, "record_rate_event"):
         store.record_rate_event(
@@ -1345,6 +1479,7 @@ def _record_published_node_telemetry(
             publish_node_id=nid,
             role=role,
             published_ts=published_ts,
+            inline_t0_completed=inline_t0_completed,
         )
     return updated_node or node
 
@@ -1390,6 +1525,8 @@ def _reconcile_inflight_nodes(engine: Any, store: Any, ts_now: float) -> list[di
                 nj = float(nxt_nodes[0].get("delay_jitter_s") or 0)
                 if nd > WARM_LEASE_DELAY_THRESHOLD_S and nj > 0:
                     jitter = random.uniform(-nj, nj)
+            task_res = task.get("result")
+            t0_verified = bool(isinstance(task_res, dict) and task_res.get("t0_verified"))
             _record_published_node_telemetry(
                 store,
                 group,
@@ -1399,6 +1536,7 @@ def _reconcile_inflight_nodes(engine: Any, store: Any, ts_now: float) -> list[di
                 task_id=task_id,
                 published_ts=ts_now,
                 next_delay_jitter_s=jitter,
+                inline_t0_completed=t0_verified,
             )
             store.append_publish_attempt(
                 tenant_id=tid,
@@ -1414,10 +1552,7 @@ def _reconcile_inflight_nodes(engine: Any, store: Any, ts_now: float) -> list[di
         if t_status in ("failed", "blocked", "denied", "cancelled"):
             report_str = str(task.get("report") or "")
             steps = store.list_steps(task_id) if hasattr(store, "list_steps") else []
-            had_click = any(
-                ("click" in str(s.get("action") or "").lower() or "submit" in str(s.get("action") or "").lower() or "post" in str(s.get("action") or "").lower())
-                for s in steps
-            )
+            had_click = _has_submit_like_step(steps)
             ambiguous = bool(
                 node.get("armed_at_ts")
                 and (
@@ -1489,6 +1624,60 @@ def _dispatch_one_ready_node(
             parent_url = str(n.get("release_url") or "")
     if seq > 0 and str(node.get("reply_anchor") or "root") == "root":
         parent_url = root_url or parent_url
+
+    # Hard block child reply/thread dispatch when parent completed without a verified release_url
+    # (prevents falling back to home_url and replying to a random stranger on the feed).
+    if seq > 0 and not parent_url.strip():
+        store.fail_publish_node(
+            nid,
+            tenant_id=tid,
+            status="failed",
+            error_kind="parent_release_url_missing",
+            error_message="parent post completed without a verified release_url; refusing to reply on home feed",
+            skip_descendants=True,
+        )
+        return {
+            "node_id": nid,
+            "group_id": gid,
+            "status": "failed",
+            "error_kind": "parent_release_url_missing",
+        }
+
+    # Daily post velocity guardrail for roster-managed accounts before arming root post (reserve=False
+    # because `_record_published_node_telemetry` records the rate event upon confirmed publish).
+    if seq == 0 and hasattr(store, "get_roster_account"):
+        roster = store.get_roster_account(tid, str(group["profile"]))
+        if roster is not None:
+            from . import radar
+            q_chk = radar.check_and_reserve_daily_quota(
+                store,
+                tid,
+                str(group["profile"]),
+                str(group["site"]),
+                "post",
+                tz_id=str(group.get("timezone_id") or ""),
+                reserve=False,
+                now_ts=ts_now,
+            )
+            if not q_chk.get("allowed", True):
+                now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                defer_ts = ts_now + 3600.0
+                reason = str(q_chk.get("reason") or "daily_post_quota_reached")
+                with store._lock:
+                    store.conn.execute(
+                        "UPDATE publish_nodes SET status='retry_wait', not_before_ts=?, "
+                        "error_kind='daily_post_quota_reached', error_message=?, updated_at=? "
+                        "WHERE node_id=? AND status IN ('queued','waiting_delay','retry_wait')",
+                        (defer_ts, reason[:500], now_iso, nid),
+                    )
+                    store.conn.commit()
+                store.update_publish_group(gid, tenant_id=tid, last_error="daily_post_quota_reached")
+                return {
+                    "node_id": nid,
+                    "group_id": gid,
+                    "status": "quota_deferred",
+                    "reason": reason,
+                }
 
     # Zero-Double-Post Law #2: Atomic CAS arms node (`armed_at_ts`) BEFORE any side effect!
     claimed = store.claim_publish_node_cas(
@@ -1633,6 +1822,12 @@ def _dispatch_one_ready_node(
         planner="auto",
         site=str(group["site"]),
         tenant_id=tid,
+        result_schema={
+            "type": "object",
+            "properties": {
+                "release_url": {"type": "string"},
+            },
+        },
         intent_key=f"pub:{gid}:{nid}",
         task_params=compiled["task_params"],
     )
@@ -1879,6 +2074,29 @@ def run_publish_group_action(
         }
 
     if act == "publish_now":
+        if any(n["status"] == "unconfirmed" for n in nodes):
+            return {"ok": False, "error": "unconfirmed_requires_explicit_check", "group": grp}
+        target = next((n for n in nodes if n["status"] != "published"), None)
+        if not target:
+            return {"ok": False, "error": "already_published", "group": grp}
+        if target["status"] in ("armed", "publishing", "awaiting_rescue") and target.get("task_id"):
+            return {
+                "ok": True,
+                "action": act,
+                "already_inflight": True,
+                "task_id": target["task_id"],
+                "stage": str(target["status"]),
+                "group": store.get_publish_group(group_id, tenant_id=tid),
+            }
+        if target["status"] in ("armed", "publishing", "awaiting_rescue"):
+            return {
+                "ok": True,
+                "action": act,
+                "already_inflight": True,
+                "task_id": target.get("task_id"),
+                "stage": str(target["status"]),
+                "group": store.get_publish_group(group_id, tenant_id=tid),
+            }
         report = preflight_publish_group(
             store,
             tenant_id=tid,
@@ -1895,19 +2113,26 @@ def run_publish_group_action(
         if not report["publishable"]:
             store.update_publish_group(group_id, tenant_id=tid, preflight=report)
             return {"ok": False, "error": "preflight_failed", "preflight": report, "group": grp}
-        if any(n["status"] == "unconfirmed" for n in nodes):
-            return {"ok": False, "error": "unconfirmed_requires_explicit_check", "group": grp}
-        target = next((n for n in nodes if n["status"] != "published"), None)
-        if not target:
-            return {"ok": False, "error": "already_published", "group": grp}
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with store._lock:
-            store.conn.execute(
+            cur = store.conn.execute(
                 "UPDATE publish_nodes SET status='queued', not_before_ts=0, updated_at=? "
-                "WHERE node_id=? AND status!='published'",
+                "WHERE node_id=? AND status NOT IN ('published','armed','publishing','awaiting_rescue','unconfirmed')",
                 (now_iso, target["node_id"]),
             )
             store.conn.commit()
+            updated_rows = cur.rowcount
+        if updated_rows == 0:
+            fresh_grp = store.get_publish_group(group_id, tenant_id=tid)
+            fresh_node = next((n for n in (fresh_grp or grp)["nodes"] if n["node_id"] == target["node_id"]), target)
+            return {
+                "ok": True,
+                "action": act,
+                "already_inflight": True,
+                "task_id": fresh_node.get("task_id"),
+                "stage": str(fresh_node.get("status") or "publishing"),
+                "group": fresh_grp,
+            }
         store.update_publish_group(group_id, tenant_id=tid, status="publishing", preflight=report, last_error="")
         refreshed = store.get_publish_group(group_id, tenant_id=tid)
         target_fresh = next(n for n in (refreshed or grp)["nodes"] if n["node_id"] == target["node_id"])

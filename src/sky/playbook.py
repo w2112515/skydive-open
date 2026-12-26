@@ -117,12 +117,85 @@ _READY_BADGE_RE = re.compile(
 )
 
 
+_REFLEX_OUTBOUND_SUBMIT_HOTKEYS = frozenset({
+    "ctrl+enter", "control+enter", "ctrl+return", "control+return",
+    "meta+enter", "meta+return", "cmd+enter", "cmd+return",
+})
+_REFLEX_MENU_CHROME_RE = re.compile(
+    r"(?:more\s+(?:menu|options)|three[\s-]?dots|⋯|\.\.\.|overflow\s+menu|context\s+menu|"
+    r"reply\s+icon|speech[\s-]?bubble|\bshare(?:\s+icon|\s+button|\s+menu)?\b|"
+    r"\boptions(?:\s+menu|\s+button)?\b|address\s+bar|url\s+bar|omnibox|search\s+bar|"
+    r"reload|refresh|back\s+button|forward\s+button|new\s+tab|更多菜单|三个点|分享按钮|选项菜单|地址栏|搜索栏|刷新)",
+    re.IGNORECASE,
+)
+_REFLEX_REDLINE_TARGET_RE = re.compile(
+    r"(?:\bdelete\s+(?:my\s+|your\s+|this\s+)?account\b|\bdelete\b|\bdeactivate(?:\s+account)?\b|"
+    r"\blog\s*out\b|\bsign\s*out\b|\bcheck\s*out\b|\bplace\s+(?:your\s+)?order\b|\bsubmit\s+order\b|"
+    r"\bpay(?:\s+now)?\b|\bconfirm\s+(?:and\s+)?pay(?:ment)?\b|\bpurchase\b|\bbuy\s+now\b|"
+    r"注销|删除账号|退出登录|登出|确认支付|立即付款|付款|结账|转账|提交订单)",
+    re.IGNORECASE,
+)
+_REFLEX_OUTBOUND_TARGET_RE = re.compile(
+    r"(?:\bpost\b|\bpublish\b|\btweet\b|\breply\b|\bcomment\b|\bsend\b|\bdm\b|\bmessage\b|"
+    r"(?<!e-)\bmail\b|\bsave\b|\bsubmit\b|"
+    r"发帖|发布|发表|发送|评论|回复|私信|发邮件|保存|提交|群发)",
+    re.IGNORECASE,
+)
+
+
+def _is_reflex_outbound_submit_step(
+    op: str,
+    *,
+    target_txt: str = "",
+    key: str = "",
+    is_input: bool = False,
+    gesture: str = "click",
+    has_typed: bool = False,
+) -> bool:
+    """True when a VSCR reflex step would perform an irreversible outbound submit or redline action."""
+    if op == "visual_click":
+        if is_input or gesture == "hover":
+            return False
+        cleaned = re.sub(r"https?://\S+", "", str(target_txt or ""))
+        cleaned = re.sub(r"[a-z0-9.-]+\.[a-z]{2,}/\S*", "", cleaned, flags=re.IGNORECASE)
+        if _REFLEX_REDLINE_TARGET_RE.search(cleaned):
+            return True
+        if _REFLEX_MENU_CHROME_RE.search(cleaned):
+            return False
+        if re.search(
+            r"(?:text\s+input|input\s+field|input\s+box|textarea|text\s+editor|placeholder|输入框|文本框|输入栏)",
+            cleaned,
+            re.IGNORECASE,
+        ) and not re.search(r"(?:\bbutton\b|\bbtn\b|按钮)", cleaned, re.IGNORECASE):
+            return False
+        return bool(_REFLEX_OUTBOUND_TARGET_RE.search(cleaned))
+    if op == "press":
+        norm_k = str(key or "").lower().replace(" ", "")
+        return bool(has_typed and norm_k in _REFLEX_OUTBOUND_SUBMIT_HOTKEYS)
+    return False
+
+
+def cleanup_batch_pick_dir(host_media_dir: Path | str | None) -> bool:
+    """Remove any leftover `_batch_pick` staging directory inside `host_media_dir`."""
+    if not host_media_dir:
+        return False
+    batch_dir = Path(host_media_dir) / "_batch_pick"
+    if not batch_dir.exists():
+        return False
+    try:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+        return not batch_dir.exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def pick_files_in_gtk_dialog(
     desk: Any,
     filenames: list[str],
     *,
     container_media_dir: str = "/workspace/media",
     host_media_dir: Path | str | None = None,
+    cleanup_after: bool = False,
 ) -> dict[str, Any]:
     """Select 1 or N staged files in a single GTK3/OS file-chooser session without leaking `Ctrl+L` to the browser.
 
@@ -205,6 +278,7 @@ def pick_files_in_gtk_dialog(
         desk.expect_visual_jump(1.2)
 
     if len(clean_files) == 1:
+        cleanup_batch_pick_dir(h_dir)
         full_path = f"{c_dir}/{clean_files[0]}"
         desk.press("ctrl+l")
         time.sleep(0.18)
@@ -212,6 +286,7 @@ def pick_files_in_gtk_dialog(
         desk.press("Enter")
         return {"mode": "single", "picked_files": clean_files, "dialog_target": full_path}
 
+    batch_dir: Path | None = None
     if h_dir is not None and Path(h_dir).exists():
         batch_dir = Path(h_dir) / "_batch_pick"
         shutil.rmtree(batch_dir, ignore_errors=True)
@@ -226,14 +301,20 @@ def pick_files_in_gtk_dialog(
                     shutil.copy2(src_f, dst_f)
 
     batch_target = f"{c_dir}/_batch_pick/"
-    desk.press("ctrl+l")
-    time.sleep(0.18)
-    _type_path_clean(batch_target)
-    desk.press("Enter")
-    time.sleep(0.28)
-    desk.press("ctrl+a")
-    time.sleep(0.12)
-    desk.press("Enter")
+    try:
+        desk.press("ctrl+l")
+        time.sleep(0.18)
+        _type_path_clean(batch_target)
+        desk.press("Enter")
+        time.sleep(0.28)
+        desk.press("ctrl+a")
+        time.sleep(0.12)
+        desk.press("Enter")
+    except Exception:
+        cleanup_batch_pick_dir(h_dir)
+        raise
+    if cleanup_after:
+        cleanup_batch_pick_dir(h_dir)
     return {"mode": "batch_dir", "picked_files": clean_files, "dialog_target": batch_target}
 
 
@@ -1742,6 +1823,9 @@ class ReflexRunner:
         container_box_01: dict[str, float] | None = None,
         shuffle_inputs: bool = False,
         goal: str = "",
+        approval_gate: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        site: str = "",
+        profile_name: str = "",
     ) -> tuple[str, list[dict], dict[str, Any]]:
         """Execute `playbook` (or micro-skill steps) locally with 0 LLM calls.
 
@@ -1917,6 +2001,36 @@ class ReflexRunner:
                 btn_num = int(st.get("button") or 1)
                 n_clicks = max(1, int(st.get("clicks") or 1))
                 clear_first_click = bool(st.get("clear_first", False))
+
+                if approval_gate is not None and _is_reflex_outbound_submit_step(
+                    "visual_click",
+                    target_txt=target_txt,
+                    is_input=is_input,
+                    gesture=gesture,
+                    has_typed=bool(typed_texts),
+                ):
+                    eff_site = site or str(playbook.get("site") or "generic")
+                    dec = approval_gate({
+                        "action_kind": "outbound_submit",
+                        "site": eff_site,
+                        "profile": profile_name or "default",
+                        "target_label": target_txt or "submit",
+                        "summary": f"VSCR 即将在 {eff_site} 执行「{target_txt or 'submit'}」",
+                        "proposed_text": typed_texts[-1] if typed_texts else "",
+                        "goal": goal,
+                        "step": step_offset + len(history),
+                        "reflex": True,
+                    }) or {}
+                    d_status = str(dec.get("status") or "rejected").lower()
+                    if d_status != "approved":
+                        return "handoff", history, {
+                            "handoff_step": idx,
+                            "reason": f"approval_gate_{d_status}:{target_txt[:50]}",
+                            "approval_decision": dec,
+                            "clipboard_history": clipboard_history,
+                            "step_images": reflex_step_images,
+                        }
+
                 if gesture != "hover":
                     input_focused = bool(is_input and btn_num == 1)
                     address_bar_armed = False
@@ -2144,6 +2258,32 @@ class ReflexRunner:
             elif op == "press":
                 key = str(st.get("key") or "Enter")
                 norm_k = key.lower().replace(" ", "")
+                if approval_gate is not None and _is_reflex_outbound_submit_step(
+                    "press",
+                    key=key,
+                    has_typed=bool(typed_texts),
+                ):
+                    eff_site = site or str(playbook.get("site") or "generic")
+                    dec = approval_gate({
+                        "action_kind": "outbound_submit",
+                        "site": eff_site,
+                        "profile": profile_name or "default",
+                        "target_label": f"press:{key}",
+                        "summary": f"VSCR 即将在 {eff_site} 执行快捷键「{key}」提交",
+                        "proposed_text": typed_texts[-1] if typed_texts else "",
+                        "goal": goal,
+                        "step": step_offset + len(history),
+                        "reflex": True,
+                    }) or {}
+                    d_status = str(dec.get("status") or "rejected").lower()
+                    if d_status != "approved":
+                        return "handoff", history, {
+                            "handoff_step": idx,
+                            "reason": f"approval_gate_{d_status}:press:{key}",
+                            "approval_decision": dec,
+                            "clipboard_history": clipboard_history,
+                            "step_images": reflex_step_images,
+                        }
                 was_armed = address_bar_armed
                 if norm_k in ("ctrl+l", "control+l", "alt+d", "meta+l"):
                     address_bar_armed = True

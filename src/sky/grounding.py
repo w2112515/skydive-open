@@ -250,6 +250,29 @@ def has_input_box_border(
     return False
 
 
+_STATIC_HEADING_HINT_RE = re.compile(
+    r"(?:\bheading\b|\btitle\s+label\b|\bh1\b|\bh2\b|\bh3\b|\bheader\s+text\b|\bstatic\s+text\b|标题文字|静态标题)",
+    re.IGNORECASE,
+)
+
+_BORDERLESS_COMPOSER_HINT_RE = re.compile(
+    r"(?:\bcomposer\b|what'?s\s+happening|what\s+is\s+happening|post\s+your\s+reply|"
+    r"add\s+a\s+comment|write\s+a\s+post|write\s+a\s+comment|tweet\s+text|"
+    r"reply\s+(?:text|box|editor|area|field|input)|comment\s+(?:box|editor|area|field|input)|"
+    r"post\s+(?:body|text|editor|content)|rich\s*text|contenteditable|"
+    r"正文|填写标题|输入正文|写评论|回复|发帖|评论框|发帖框|说点什么|分享新鲜事)",
+    re.IGNORECASE,
+)
+
+
+def is_borderless_social_composer_hint(target_hint: str) -> bool:
+    """True when `target_hint` explicitly names a borderless social rich-text composer (`contenteditable`)."""
+    s = str(target_hint or "").strip()
+    if not s or _STATIC_HEADING_HINT_RE.search(s):
+        return False
+    return bool(_BORDERLESS_COMPOSER_HINT_RE.search(s))
+
+
 def _is_borderless_nonblank_input_roi(pil_img: Image.Image, norm_approx: dict[str, float]) -> bool:
     """True when `is_text_input=True` `norm_approx` lacks `<input>` borders on a non-blank real UI screen."""
     if has_input_box_border(pil_img, norm_approx):
@@ -1785,7 +1808,7 @@ def map_crop_point_to_screen(
 
 _OCR_DESTRUCTIVE_ANTONYMS = frozenset({
     "cancel", "discard", "delete", "remove", "deactivate", "logout", "signout",
-    "promoted", "sponsored", "取消", "放弃", "删除", "注销", "广告",
+    "promoted", "sponsored", "取消", "放弃", "删除", "注销", "注销账号", "退出", "登出", "退出登录", "广告",
 })
 
 
@@ -2504,8 +2527,17 @@ class DeepSeekGrounder:
                 pil_img, norm_approx, target_desc=target, pad_px=72, max_candidates=8
             )
 
-        # Determine whether Reticle / Crop-and-Zoom refinement is needed
-        hi_dpi_reticle = bool(w >= 1500 and hasattr(self.planner, "locate_in_crop"))
+        # Determine whether Reticle / Crop-and-Zoom refinement is needed.
+        # On Hi-DPI viewports (`w >= 1500`), only escalate small/narrow targets (`min(bw_px, bh_px) < 36`
+        # or `bw_px < 56` or `bh_px < 26`) rather than forcing `locate_in_crop` on every wide button/field!
+        bw_px = (norm_approx["right"] - norm_approx["left"]) * w if norm_approx is not None else 0.0
+        bh_px = (norm_approx["bottom"] - norm_approx["top"]) * h if norm_approx is not None else 0.0
+        hi_dpi_reticle = bool(
+            w >= 1500
+            and hasattr(self.planner, "locate_in_crop")
+            and norm_approx is not None
+            and (min(bw_px, bh_px) < 36.0 or bw_px < 56.0 or bh_px < 26.0)
+        )
         approx_tombstoned = bool(
             norm_approx is not None and active_tombs is not None and active_tombs.overlaps_box(dh, norm_approx)
         )
@@ -2523,15 +2555,21 @@ class DeepSeekGrounder:
                 )
             need_zoom = True
 
+        is_borderless_composer = bool(
+            is_text_input
+            and norm_approx is not None
+            and is_borderless_social_composer_hint(target)
+            and bw_px >= 120.0
+            and bh_px >= 22.0
+        )
         borderless_input_miss = bool(
             is_text_input
             and norm_approx is not None
             and hasattr(self.planner, "locate_in_crop")
+            and not is_borderless_composer
             and _is_borderless_nonblank_input_roi(pil_img, norm_approx)
         )
         if norm_approx is not None and not need_zoom:
-            bw_px = (norm_approx["right"] - norm_approx["left"]) * w
-            bh_px = (norm_approx["bottom"] - norm_approx["top"]) * h
             if (
                 borderless_input_miss
                 or min(bw_px, bh_px) <= self.small_icon_px
@@ -2854,8 +2892,20 @@ class DecisionGrounder:
                 )
             multi_cands = salient_cands if len(salient_cands) >= 2 else None
             hi_dpi_reticle = bool(w >= 1500)
+            bw_px_dg = (norm_approx["right"] - norm_approx["left"]) * w if norm_approx is not None else 0.0
+            bh_px_dg = (norm_approx["bottom"] - norm_approx["top"]) * h if norm_approx is not None else 0.0
+            is_borderless_composer_dg = bool(
+                is_text_input
+                and norm_approx is not None
+                and is_borderless_social_composer_hint(target)
+                and bw_px_dg >= 120.0
+                and bh_px_dg >= 22.0
+            )
             borderless_in_dg = bool(
-                is_text_input and norm_approx is not None and _is_borderless_nonblank_input_roi(pil_img, norm_approx)
+                is_text_input
+                and norm_approx is not None
+                and not is_borderless_composer_dg
+                and _is_borderless_nonblank_input_roi(pil_img, norm_approx)
             )
 
             if (

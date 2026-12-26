@@ -254,6 +254,8 @@ class SkyServiceEngine:
         self._disp_thread: threading.Thread | None = None
         self._inflight_lock = threading.Lock()
         self._inflight_threads: set[threading.Thread] = set()
+        self._inflight_claiming: set[int] = set()
+        self._inflight_profiles: dict[int, str] = {}
         self._task_hooks_lock = threading.Lock()
         self._task_hooks: dict[int, dict[str, Any]] = {}
         self._task_leases: dict[int, Any] = {}
@@ -465,6 +467,18 @@ class SkyServiceEngine:
             prof = str(job.get("profile") or "").strip()
             site = str(job.get("site") or "").strip()
             jid = int(job["id"])
+            stage = str(job.get("stage") or "").strip()
+            if stage == "T+0_inline":
+                try:
+                    self.store.finish_verification_job(
+                        jid,
+                        tenant_id=tid,
+                        status="done",
+                        result={"skipped_overdue_t0": True},
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
             t_url = str(job.get("target_url") or "").strip()
             if not prof:
                 continue
@@ -514,13 +528,36 @@ class SkyServiceEngine:
         site = str(job.get("site") or "")
         t_url = str(job.get("target_url") or "").strip()
         stage = str(job.get("stage") or "T+2h_early_screen")
+        nav_url = t_url
+        if not nav_url and site:
+            try:
+                pack_v = self.site_pack_registry.load_pack(site)
+                c_url = str(((pack_v or {}).get("guardrails") or {}).get("creator_url") or "").strip()
+                if c_url:
+                    nav_url = c_url
+            except Exception:  # noqa: BLE001
+                nav_url = ""
         try:
-            if navigate and t_url and desk is not None:
+            if navigate and nav_url and desk is not None:
                 try:
                     desk.press("ctrl+l")
-                    desk.type_text(t_url)
+                    desk.type_text(nav_url)
                     desk.press("Return")
-                    time.sleep(0.35)
+                    waited = False
+                    if hasattr(desk, "wait_for_change"):
+                        try:
+                            desk.wait_for_change(timeout=4.5)
+                            waited = True
+                        except TypeError:
+                            try:
+                                desk.wait_for_change(4.5)
+                                waited = True
+                            except Exception:  # noqa: BLE001
+                                waited = False
+                        except Exception:  # noqa: BLE001
+                            waited = False
+                    if not waited:
+                        time.sleep(0.35)
                 except Exception:  # noqa: BLE001
                     pass
             pil_cur = desk.get_pil_image() if (desk is not None and hasattr(desk, "get_pil_image")) else None
@@ -706,6 +743,14 @@ class SkyServiceEngine:
                 self.slot_manager.release(wl)
             except Exception:  # noqa: BLE001
                 pass
+        with self._checkin_lock:
+            pending_checkin = list(self._checkin_leases.values())
+            self._checkin_leases.clear()
+        for cl in pending_checkin:
+            try:
+                self.slot_manager.release(cl)
+            except Exception:  # noqa: BLE001
+                pass
         ws_obj = getattr(self, "workspace", None)
         if ws_obj is not None and hasattr(ws_obj, "close_all_stages"):
             try:
@@ -744,6 +789,8 @@ class SkyServiceEngine:
                 try:
                     self.rescue.sweep_expired()
                     self.slot_manager.hibernate_idle_rescues(idle_seconds=self.rescue_hibernate_seconds)
+                    if hasattr(self.checkin, "reap_expired_batches"):
+                        self.checkin.reap_expired_batches()
                     ws_obj = getattr(self, "workspace", None)
                     if ws_obj is not None and hasattr(ws_obj, "reap_idle_stages"):
                         ws_obj.reap_idle_stages()
@@ -756,43 +803,88 @@ class SkyServiceEngine:
                     self._enqueue_overdue_verification_tasks(now)
                 except Exception:  # noqa: BLE001
                     pass
+                if hasattr(self.store, "checkpoint_wal"):
+                    try:
+                        self.store.checkpoint_wal("PASSIVE")
+                    except Exception:  # noqa: BLE001
+                        pass
 
             # Only claim new tasks when at least 1 active compute slot is free OR a warm lease is pre-attached,
             # and no human-rescued slot is waiting!
             stats = self.slot_manager.snapshot_stats()
             with self._task_hooks_lock:
                 warm_ids = set(self._reusable_task_leases.keys())
+            with self._inflight_lock:
+                self._inflight_threads = {t for t in self._inflight_threads if t.is_alive()}
+                claiming_cnt = len(self._inflight_claiming)
+                inflight_profs = set(self._inflight_profiles.values())
             has_warm = bool(warm_ids)
-            slots_full = stats["active_slots"] >= stats["max_active_slots"]
+            slots_full = (stats["active_slots"] + claiming_cnt) >= stats["max_active_slots"]
+            ws_obj = getattr(self, "workspace", None)
             if slots_full and not has_warm and not self.slot_manager.has_resuming_waiters():
-                ws_obj = getattr(self, "workspace", None)
                 if ws_obj is not None and hasattr(ws_obj, "release_one_idle_stage_lease"):
                     try:
                         if self.store.count("queued") > 0 and ws_obj.release_one_idle_stage_lease():
                             stats = self.slot_manager.snapshot_stats()
-                            slots_full = stats["active_slots"] >= stats["max_active_slots"]
+                            slots_full = (stats["active_slots"] + claiming_cnt) >= stats["max_active_slots"]
                     except Exception:  # noqa: BLE001
                         pass
             if (has_warm or not slots_full) and not self.slot_manager.has_resuming_waiters():
-                accept_fn = (lambda t, _w=warm_ids: int(t["id"]) in _w) if (slots_full and has_warm) else None
+                def _accept_claim(t: dict[str, Any]) -> bool:
+                    cand_id = int(t["id"])
+                    if cand_id in warm_ids:
+                        return True
+                    if slots_full:
+                        return False
+                    c_tenant = str(t.get("tenant_id") or "default")
+                    c_prof = str(t.get("profile") or "")
+                    pkey = f"{c_tenant}:{c_prof}"
+                    if pkey in inflight_profs:
+                        return False
+                    is_busy = (
+                        self.slot_manager.is_profile_busy(c_tenant, c_prof)
+                        if hasattr(self.slot_manager, "is_profile_busy")
+                        else (pkey in getattr(self.slot_manager, "_profile_leases", {}))
+                    )
+                    if is_busy:
+                        if ws_obj is not None and hasattr(ws_obj, "release_idle_stage_for_profile"):
+                            try:
+                                if ws_obj.release_idle_stage_for_profile(c_tenant, c_prof):
+                                    is_busy = (
+                                        self.slot_manager.is_profile_busy(c_tenant, c_prof)
+                                        if hasattr(self.slot_manager, "is_profile_busy")
+                                        else (pkey in getattr(self.slot_manager, "_profile_leases", {}))
+                                    )
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if is_busy:
+                            return False
+                    return True
+
                 try:
                     task = self.store.claim_next(
                         "engine",
                         max_per_site=self.max_per_site,
                         site_cooldown=self.site_cooldown,
-                        accept=accept_fn,
+                        accept=_accept_claim,
                     )
                 except Exception:  # noqa: BLE001
                     task = None
 
                 if task is not None:
+                    claimed_tid = int(task["id"])
+                    claimed_pkey = f"{str(task.get('tenant_id') or 'default')}:{str(task.get('profile') or '')}"
+                    is_warm_claim = claimed_tid in warm_ids
                     th = threading.Thread(
                         target=self._execute_claimed_task,
                         args=(task,),
-                        name=f"sky-task-{task['id']}",
+                        name=f"sky-task-{claimed_tid}",
                         daemon=True,
                     )
                     with self._inflight_lock:
+                        if not is_warm_claim:
+                            self._inflight_claiming.add(claimed_tid)
+                            self._inflight_profiles[claimed_tid] = claimed_pkey
                         self._inflight_threads.add(th)
                     th.start()
                     continue
@@ -832,13 +924,6 @@ class SkyServiceEngine:
             profile = self.profile_store.load(prof_name, tenant_id=tenant_id)
             self.profile_store.save(profile, tenant_id=tenant_id)
 
-            # Mandatory pre-flight HTTPS proxy egress gate BEFORE opening browser window!
-            if profile.proxy:
-                kw = {"checker": self.egress_checker} if self.egress_checker else {}
-                eg = preflight_egress_gate(profile, **kw)
-                self.profile_store.save(profile, tenant_id=tenant_id)
-                self.store.add_event("egress_ok", json.dumps(eg, ensure_ascii=False), tenant_id=tenant_id)
-
             task_params: dict[str, Any] | None = None
             if task.get("params_json"):
                 try:
@@ -868,10 +953,12 @@ class SkyServiceEngine:
                             mission_wl = None
 
             roster_cur = self.store.get_roster_account(tenant_id, prof_name) if hasattr(self.store, "get_roster_account") else None
+            planner_mode = str(task.get("planner") or "auto").lower()
+            pulse_site_val = str(task.get("site") or (mission or {}).get("site") or "")
             raw_boot_url = str((task_params or {}).get("start_url") or "").strip() or profile.start_url
             boot_url = self._heal_mission_start_url(
                 tenant_id,
-                str(task.get("site") or (mission or {}).get("site") or ""),
+                pulse_site_val,
                 raw_boot_url,
                 mission=mission,
                 watchlist=mission_wl,
@@ -887,7 +974,6 @@ class SkyServiceEngine:
             pulse_run_id: int | None = None
             pulse_run_finished = False
             pulse_run_mode = str((mission or {}).get("mission_mode") or (task_params or {}).get("mission_mode") or "radar_scout")
-            pulse_site_val = str(task.get("site") or (mission or {}).get("site") or "")
             if mission is not None and hasattr(self.store, "create_pulse_run"):
                 try:
                     pr = self.store.create_pulse_run(
@@ -950,6 +1036,28 @@ class SkyServiceEngine:
                     pulse_run=finished_pr,
                 )
 
+            # Mandatory pre-flight HTTPS proxy egress gate BEFORE opening browser window!
+            # Initialized AFTER mission/pulse_run so proxy failures increment consecutive_failures and trigger 5-strike auto-pause!
+            enforce_hr_proxy = (
+                planner_mode != "scripted"
+                and os.environ.get("SKY_ALLOW_HIGH_RISK_DIRECT", "0") != "1"
+                and getattr(self.slot_manager, "backend", "mock") in ("docker", "process")
+                and getattr(self.slot_manager, "desktop_factory", None) is None
+            )
+            if profile.proxy or enforce_hr_proxy:
+                kw_eg: dict[str, Any] = {"site": pulse_site_val}
+                if self.egress_checker:
+                    kw_eg["checker"] = self.egress_checker
+                if enforce_hr_proxy:
+                    kw_eg["enforce_high_risk_proxy"] = True
+                try:
+                    eg = preflight_egress_gate(profile, **kw_eg)
+                except TypeError:
+                    kw_eg.pop("enforce_high_risk_proxy", None)
+                    eg = preflight_egress_gate(profile, **kw_eg)
+                self.profile_store.save(profile, tenant_id=tenant_id)
+                self.store.add_event("egress_ok", json.dumps(eg, ensure_ascii=False), tenant_id=tenant_id)
+
             reused_warm = False
             with self._task_hooks_lock:
                 warm_lease = self._reusable_task_leases.pop(tid, None)
@@ -967,6 +1075,9 @@ class SkyServiceEngine:
                     except Exception:  # noqa: BLE001
                         pass
                 lease = self.slot_manager.acquire(profile, url=boot_url, timeout=25.0)
+            with self._inflight_lock:
+                self._inflight_claiming.discard(tid)
+                self._inflight_profiles.pop(tid, None)
             with self._task_hooks_lock:
                 self._task_leases[tid] = lease
                 task_hooks = dict(self._task_hooks.get(tid) or {})
@@ -976,7 +1087,6 @@ class SkyServiceEngine:
                     task_hooks["on_lease_ready"](lease)
                 except Exception:  # noqa: BLE001
                     pass
-            planner_mode = str(task.get("planner") or "auto").lower()
             result_schema = None
             if task.get("result_schema"):
                 try:
@@ -1421,7 +1531,8 @@ class SkyServiceEngine:
             planner = self._make_planner(planner_mode)
             jev = decision_prov
 
-            intent_override = str(task.get("intent_key") or "").strip() or None
+            pb_sig = str((task_params or {}).get("playbook_intent_sig") or "").strip()
+            intent_override = pb_sig or str(task.get("intent_key") or "").strip() or None
 
             mailbox_fetcher = None
             if profile.mailbox_ref:
@@ -1533,18 +1644,74 @@ class SkyServiceEngine:
                         else:
                             lease.proxy_bridge.set_allowed_domains(allow_list)
 
-            # Ephemeral zero-retention media staging from `task_params["media_urls"]` / `media_url`
+            # Ephemeral zero-retention media staging from `task_params["media_urls"]` / `media_url` & `_ws_media` `media_paths`
             ephemeral_leases: list[Any] = []
             ephemeral_staged_paths: list[Path] = []
+            staged_media_ids: list[str] = []
             media_reservation_ids: list[int] = []
             ephemeral_completed = False
             raw_m_urls: list[str] = []
+            raw_m_paths: list[Any] = []
             if isinstance(task_params, dict):
                 if isinstance(task_params.get("media_urls"), list):
                     raw_m_urls.extend(str(u).strip() for u in task_params["media_urls"] if str(u or "").strip())
                 elif task_params.get("media_url"):
                     raw_m_urls.append(str(task_params["media_url"]).strip())
+                if isinstance(task_params.get("media_paths"), list):
+                    raw_m_paths.extend(task_params["media_paths"])
             try:
+                if raw_m_paths and active_slot_media_dir is not None:
+                    ws_media_root = (self.profile_store.root / str(tenant_id or "default") / "_ws_media").resolve()
+                    local_idx = 0
+                    for m_item in raw_m_paths[:16]:
+                        mid = ""
+                        rel_p = ""
+                        fname_hint = ""
+                        if isinstance(m_item, dict):
+                            mid = str(m_item.get("media_id") or "").strip()
+                            rel_p = str(m_item.get("rel_path") or "").strip()
+                            fname_hint = str(m_item.get("filename") or "").strip()
+                            if not mid:
+                                m_url_s = str(m_item.get("url") or "").strip()
+                                if m_url_s.startswith("/api/v1/workspace/media/"):
+                                    mid = m_url_s.rsplit("/", 1)[-1].strip()
+                        elif isinstance(m_item, str):
+                            s_it = m_item.strip()
+                            if s_it.startswith("/api/v1/workspace/media/"):
+                                mid = s_it.rsplit("/", 1)[-1].strip()
+                            elif s_it and "/" not in s_it and "\\" not in s_it and ".." not in s_it:
+                                if hasattr(self.store, "get_media_asset") and self.store.get_media_asset(s_it, tenant_id=tenant_id):
+                                    mid = s_it
+                                else:
+                                    rel_p = s_it
+                            else:
+                                rel_p = s_it
+                        if mid and hasattr(self.store, "get_media_asset"):
+                            try:
+                                asset_row = self.store.get_media_asset(mid, tenant_id=tenant_id)
+                            except Exception:  # noqa: BLE001
+                                asset_row = None
+                            if asset_row:
+                                rel_p = str(asset_row.get("rel_path") or "").strip()
+                                fname_hint = fname_hint or str(asset_row.get("filename") or "").strip()
+                        if not rel_p or ".." in Path(rel_p).parts or Path(rel_p).is_absolute():
+                            continue
+                        try:
+                            src_p = (ws_media_root / rel_p).resolve()
+                        except OSError:
+                            continue
+                        if ws_media_root not in src_p.parents or not src_p.is_file():
+                            continue
+                        active_slot_media_dir.mkdir(parents=True, exist_ok=True)
+                        raw_fn = Path(fname_hint or src_p.name).name
+                        safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_fn)[:120].strip("._") or f"media{src_p.suffix or '.bin'}"
+                        staged_target = active_slot_media_dir / f"{local_idx + 1:02d}_{safe_fn}"
+                        shutil.copy2(src_p, staged_target)
+                        ephemeral_staged_paths.append(staged_target)
+                        local_idx += 1
+                        if mid:
+                            staged_media_ids.append(mid)
+
                 if raw_m_urls and active_slot_media_dir is not None:
                     active_slot_media_dir.mkdir(parents=True, exist_ok=True)
                     task_pipe = EphemeralBrowserPipe(
@@ -1578,67 +1745,92 @@ class SkyServiceEngine:
 
                 eff_approval_gate = task_hooks.get("approval_gate")
                 ws_ref = getattr(self, "workspace", None)
+                is_bg_mission = mission is not None or bool(task.get("mission_id"))
                 if (
                     eff_approval_gate is None
                     and ws_ref is not None
                     and hasattr(ws_ref, "is_turbo_mode")
-                    and hasattr(ws_ref, "review_outbound_with_turbo")
-                    and (mission is not None or bool(task.get("mission_id")))
-                    and ws_ref.is_turbo_mode(tenant_id)
+                    and is_bg_mission
                 ):
-                    pulse_approved_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+                    if ws_ref.is_turbo_mode(tenant_id) and hasattr(ws_ref, "review_outbound_with_turbo"):
+                        pulse_approved_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
-                    def _pulse_turbo_gate(req: dict[str, Any]) -> dict[str, Any]:
-                        p_site = str(req.get("site") or site_val or "generic")
-                        p_kind = str(req.get("action_kind") or "outbound_submit")
-                        p_target = str(req.get("target_label") or "").strip()
-                        p_prop = str(req.get("proposed_text") or "")
-                        d_key = (p_site.lower(), p_kind, p_target, p_prop)
-                        if d_key in pulse_approved_cache:
-                            return dict(pulse_approved_cache[d_key])
-                        frame_bytes = b""
-                        if lease is not None and getattr(lease, "desk", None) is not None and hasattr(lease.desk, "get_pil_image"):
-                            try:
-                                pil_cur = lease.desk.get_pil_image()
-                                if pil_cur is not None:
-                                    frame_bytes = prepare_planner_jpeg(pil_cur, max_width=1024, quality=78)
-                            except Exception:  # noqa: BLE001
-                                frame_bytes = b""
-                        rev = ws_ref.review_outbound_with_turbo(
-                            tenant_id,
-                            {
-                                **req,
-                                "goal": str(req.get("goal") or task.get("goal") or ""),
-                                "site": p_site,
-                                "profile": str(req.get("profile") or prof_name or ""),
-                                "planner": planner_mode,
-                                "frame": frame_bytes,
-                            },
-                        )
-                        dec_kind = str(rev.get("decision") or "rejected")
-                        reason_txt = str(rev.get("reason") or "").strip()
-                        if dec_kind == "approved":
-                            ok_res = {
-                                "status": "approved",
-                                "final_text": p_prop,
+                        def _pulse_turbo_gate(req: dict[str, Any]) -> dict[str, Any]:
+                            p_site = str(req.get("site") or site_val or "generic")
+                            p_kind = str(req.get("action_kind") or "outbound_submit")
+                            p_target = str(req.get("target_label") or "").strip()
+                            p_prop = str(req.get("proposed_text") or "")
+                            p_prop_norm = p_prop.strip()
+                            d_key = (
+                                (p_site.lower(), p_prop_norm)
+                                if p_prop_norm
+                                else (p_site.lower(), f"{p_kind}:{p_target}")
+                            )
+                            if d_key in pulse_approved_cache:
+                                return dict(pulse_approved_cache[d_key])
+                            frame_bytes = b""
+                            if lease is not None and getattr(lease, "desk", None) is not None and hasattr(lease.desk, "get_pil_image"):
+                                try:
+                                    pil_cur = lease.desk.get_pil_image()
+                                    if pil_cur is not None:
+                                        frame_bytes = prepare_planner_jpeg(pil_cur, max_width=1024, quality=78)
+                                except Exception:  # noqa: BLE001
+                                    frame_bytes = b""
+                            rev = ws_ref.review_outbound_with_turbo(
+                                tenant_id,
+                                {
+                                    **req,
+                                    "goal": str(req.get("goal") or task.get("goal") or ""),
+                                    "site": p_site,
+                                    "profile": str(req.get("profile") or prof_name or ""),
+                                    "planner": planner_mode,
+                                    "frame": frame_bytes,
+                                    "background": True,
+                                    "task_id": tid,
+                                },
+                            )
+                            dec_kind = str(rev.get("decision") or "rejected")
+                            reason_txt = str(rev.get("reason") or "").strip()
+                            if dec_kind == "approved":
+                                ok_res = {
+                                    "status": "approved",
+                                    "final_text": p_prop,
+                                    "auto_turbo": True,
+                                    "review_note": reason_txt or "独立 AI 自审通过",
+                                }
+                                pulse_approved_cache[d_key] = dict(ok_res)
+                                return ok_res
+                            if dec_kind == "manual_required":
+                                return {
+                                    "status": "rejected",
+                                    "auto_turbo": False,
+                                    "reason": reason_txt or "manual_confirmation_required_in_background_pulse",
+                                }
+                            return {
+                                "status": "rejected",
                                 "auto_turbo": True,
-                                "review_note": reason_txt or "独立 AI 自审通过",
+                                "reason": reason_txt or "Turbo self-review rejected draft",
                             }
-                            pulse_approved_cache[d_key] = dict(ok_res)
-                            return ok_res
-                        if dec_kind == "manual_required":
+
+                        eff_approval_gate = _pulse_turbo_gate
+                    elif not ws_ref.is_turbo_mode(tenant_id):
+                        def _non_turbo_bg_gate(req: dict[str, Any]) -> dict[str, Any]:
+                            del req
                             return {
                                 "status": "rejected",
                                 "auto_turbo": False,
-                                "reason": reason_txt or "manual_confirmation_required_in_background_pulse",
+                                "reason": "Turbo mode is disabled; background pulse is read-only scouting and cannot post publicly without approval.",
                             }
-                        return {
-                            "status": "rejected",
-                            "auto_turbo": True,
-                            "reason": reason_txt or "Turbo self-review rejected draft",
-                        }
 
-                    eff_approval_gate = _pulse_turbo_gate
+                        eff_approval_gate = _non_turbo_bg_gate
+
+                raw_max_tok = (task_params or {}).get("max_task_tokens")
+                if raw_max_tok is None or raw_max_tok == "":
+                    raw_max_tok = os.environ.get("SKY_MAX_TASK_TOKENS") or 65000
+                try:
+                    eff_max_task_tokens = max(0, int(raw_max_tok))
+                except (TypeError, ValueError):
+                    eff_max_task_tokens = 65000
 
                 pre_media_snap = snapshot_safe_media_files(prof_media_dir)
                 history, status = run_task(
@@ -1675,6 +1867,7 @@ class SkyServiceEngine:
                     drain_steering=task_hooks.get("drain_steering"),
                     approval_gate=eff_approval_gate,
                     wait_while_takeover=task_hooks.get("wait_while_takeover"),
+                    max_task_tokens=eff_max_task_tokens,
                 )
                 ephemeral_completed = status == "done"
             finally:
@@ -1717,6 +1910,12 @@ class SkyServiceEngine:
                     pass
 
             if status == "done":
+                if staged_media_ids and hasattr(self.store, "increment_media_use_count"):
+                    for used_mid in dict.fromkeys(staged_media_ids):
+                        try:
+                            self.store.increment_media_use_count(used_mid, tenant_id=tenant_id)
+                        except Exception:  # noqa: BLE001
+                            pass
                 if not media_reservation_ids and ephemeral_leases and hasattr(self.store, "record_interaction"):
                     for ep_l in ephemeral_leases:
                         try:
@@ -1813,7 +2012,7 @@ class SkyServiceEngine:
                         if isinstance(act_e, dict) and act_e.get("note"):
                             step_notes.append(str(act_e["note"]))
                         if isinstance(out_e, dict):
-                            for cu_k in ("clipboard_url", "copied_url", "url"):
+                            for cu_k in ("clipboard", "clipboard_url", "copied_url", "url"):
                                 cu_v = out_e.get(cu_k)
                                 if isinstance(cu_v, str) and cu_v.startswith(("http://", "https://")):
                                     clip_urls.append(cu_v)
@@ -1824,6 +2023,62 @@ class SkyServiceEngine:
                     ws_ref_r = getattr(self, "workspace", None)
                     turbo_on = bool(ws_ref_r.is_turbo_mode(tenant_id)) if (ws_ref_r is not None and hasattr(ws_ref_r, "is_turbo_mode")) else False
                     mem_ctx = self.memory_store.hydrate_context(tenant_id, site=site_val)
+                    brand_voice_str = ""
+                    if ws_ref_r is not None and hasattr(ws_ref_r, "get_memory"):
+                        try:
+                            brand_voice_str = str((ws_ref_r.get_memory(tenant_id) or {}).get("brand_voice") or "")
+                        except Exception:  # noqa: BLE001
+                            brand_voice_str = ""
+                    radar_draft_fn = None
+                    live_ds_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+                    if (
+                        planner_mode != "scripted"
+                        and os.environ.get("SKY_WS_DISABLE_LIVE_LLM") != "1"
+                        and bool(live_ds_key)
+                    ):
+                        def _radar_planner_draft(cand_ctx: dict[str, Any]) -> str:
+                            dp_d = DeepSeekPlanner(api_key=live_ds_key, timeout=12.0)
+                            c_site = str(cand_ctx.get("site") or site_val or "x.com")
+                            c_snip = str(cand_ctx.get("text_snippet") or "")[:500]
+                            c_author = str(cand_ctx.get("author_handle") or "")
+                            c_bv = str(cand_ctx.get("brand_voice") or brand_voice_str)[:400]
+                            c_rules = str(cand_ctx.get("rules_md") or "")[:800]
+                            promo_txt = "No self-promotion or links." if not cand_ctx.get("promo_allowed", True) else "Keep helpful and non-salesy."
+                            prompt_d = (
+                                f"BRAND VOICE: {c_bv or 'concise peer practitioner'}\n"
+                                f"RULES: {c_rules or 'match platform language and stay specific'}\n"
+                                f"SITE: {c_site}\n"
+                                f"AUTHOR: {c_author}\n"
+                                f"POST: {c_snip}\n"
+                                f"POLICY: {promo_txt}\n"
+                                "Write ONE crisp, specific, natural reply (1-2 sentences, no hashtags, no emojis, no filler). Return ONLY the reply text."
+                            )
+                            txt = dp_d._chat_messages(
+                                [{"role": "user", "content": prompt_d}],
+                                system="You write crisp, human, domain-specific social replies.",
+                                effort="off",
+                                max_tokens=160,
+                                expect_json=False,
+                                _allow_rescue=False,
+                                call_kind="helper",
+                            )
+                            du = getattr(dp_d, "usage", {}) or {}
+                            if int(du.get("calls", 0) or 0) > 0 and hasattr(self.store, "record_usage"):
+                                try:
+                                    self.store.record_usage(
+                                        tenant_id=tenant_id,
+                                        task_id=tid,
+                                        profile=prof_name,
+                                        ds_in_tok=int(du.get("input_tokens", 0) or 0),
+                                        ds_cache_tok=int(du.get("cache_read_input_tokens", 0) or 0),
+                                        ds_out_tok=int(du.get("output_tokens", 0) or 0),
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            return str(txt or "").strip().strip('"').strip("'")
+
+                        radar_draft_fn = _radar_planner_draft
+
                     radar_stats = ingest_radar_candidates(
                         self.store,
                         tenant_id=tenant_id,
@@ -1834,9 +2089,10 @@ class SkyServiceEngine:
                         result_out=result_out,
                         clipboard_urls=clip_urls,
                         step_notes=step_notes,
+                        planner_draft_fn=radar_draft_fn,
                         turbo_enabled=turbo_on,
                         rules_md=str(mem_ctx.get("persona_md") or ""),
-                        brand_voice="",
+                        brand_voice=brand_voice_str,
                         own_handle=str((roster_cur or {}).get("handle") or ""),
                         task_id=tid,
                         pulse_run_id=pulse_run_id,
@@ -1939,7 +2195,32 @@ class SkyServiceEngine:
                         last_ocr = ""
                 report_obj["last_screen_ocr"] = last_ocr
             report = json.dumps(report_obj, ensure_ascii=False)
-            self.store.finish(tid, final_status, report, assignment_id=aid, result=result_out.get("result"))
+            final_res_obj = result_out.get("result")
+            rel_url_val = str(result_out.get("release_url") or "").strip()
+            if rel_url_val:
+                if final_res_obj is None:
+                    final_res_obj = {"release_url": rel_url_val}
+                elif isinstance(final_res_obj, dict):
+                    final_res_obj = dict(final_res_obj)
+                    final_res_obj.setdefault("release_url", rel_url_val)
+            self.store.finish(tid, final_status, report, assignment_id=aid, result=final_res_obj)
+            if (
+                final_status != "done"
+                and isinstance(task_params, dict)
+                and task_params.get("lead_id")
+                and (not str(task_params.get("source") or "").strip() or str(task_params.get("source") or "").strip() in ("radar_autopilot", "lead_inbox"))
+                and hasattr(self.store, "update_lead_stage")
+            ):
+                try:
+                    self.store.update_lead_stage(
+                        int(task_params["lead_id"]),
+                        "reply_drafted",
+                        tenant_id=tenant_id,
+                        note=f"reply_task_{final_status}",
+                        actor="scheduler",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             billed_tok = (
                 max(0, int(p_usage.get("input_tokens", 0)) - int(p_usage.get("cache_read_input_tokens", 0)))
                 + int(p_usage.get("output_tokens", 0))
@@ -1961,15 +2242,62 @@ class SkyServiceEngine:
             on_campaign_task_finished(self.store, self.memory_store, tid, final_status)
             if task_hooks.get("on_task_finished"):
                 try:
-                    task_hooks["on_task_finished"](final_status, report_obj, result_out.get("result"))
+                    task_hooks["on_task_finished"](final_status, report_obj, final_res_obj)
                 except Exception:  # noqa: BLE001
                     pass
         except SlotBusyError as exc:
-            # Put back to queue cleanly if same profile was momentarily finishing previous pulse
-            self.store.set_task_status(tid, "queued", report=str(exc))
+            # End current assignment cleanly and requeue with 12s backoff to avoid 8Hz spin!
+            if "pulse_run_finished" in locals():
+                pulse_run_finished = True
+            if "pulse_run_id" in locals() and pulse_run_id is not None and hasattr(self.store, "finish_pulse_run"):
+                try:
+                    self.store.finish_pulse_run(
+                        pulse_run_id,
+                        tenant_id=tenant_id,
+                        status="deferred",
+                        failure_reason=str(exc)[:200],
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            wake_ts = round(time.time() + 12.0, 2)
+            rep_busy = json.dumps(
+                {"status": "slot_busy_backoff", "retry_at_ts": wake_ts, "reason": str(exc)[:240]},
+                ensure_ascii=False,
+            )
+            try:
+                with self.store._lock:
+                    self.store.conn.execute(
+                        "UPDATE assignments SET status='ended', ended_at=?, report=? WHERE id=?",
+                        (now_iso, rep_busy, aid),
+                    )
+                    self.store.conn.execute(
+                        "UPDATE tasks SET status='queued', not_before_ts=?, report=?, updated_at=? WHERE id=?",
+                        (wake_ts, rep_busy, now_iso, tid),
+                    )
+                    self.store.conn.commit()
+            except Exception:  # noqa: BLE001
+                self.store.set_task_status(tid, "queued", report=str(exc))
         except Exception as exc:  # noqa: BLE001
             err_msg = f"{type(exc).__name__}: {exc}"
             self.store.finish(tid, "failed", err_msg, assignment_id=aid)
+            if (
+                "task_params" in locals()
+                and isinstance(task_params, dict)
+                and task_params.get("lead_id")
+                and (not str(task_params.get("source") or "").strip() or str(task_params.get("source") or "").strip() in ("radar_autopilot", "lead_inbox"))
+                and hasattr(self.store, "update_lead_stage")
+            ):
+                try:
+                    self.store.update_lead_stage(
+                        int(task_params["lead_id"]),
+                        "reply_drafted",
+                        tenant_id=tenant_id,
+                        note="reply_task_failed",
+                        actor="scheduler",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if "mission" in locals() and mission is not None and "_complete_pulse_run" in locals():
                 try:
                     _complete_pulse_run(
@@ -2025,6 +2353,8 @@ class SkyServiceEngine:
                             pass
                     self.slot_manager.release(lease)
             with self._inflight_lock:
+                self._inflight_claiming.discard(tid)
+                self._inflight_profiles.pop(tid, None)
                 self._inflight_threads.discard(threading.current_thread())
 
 

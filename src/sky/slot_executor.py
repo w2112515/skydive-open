@@ -27,6 +27,7 @@ from .desktop import (
     ensure_chromium_clean_prefs,
 )
 from .profiles import (
+    CHROMIUM_VOLATILE_CACHE_DIRS,
     VOLATILE_CACHE_DIRS,
     Profile,
     ProfileStore,
@@ -450,11 +451,51 @@ class DualTierSlotManager:
             threading.Thread(target=self.replenish_warm_pool, name="sky-warm-replenish", daemon=True).start()
 
     def shutdown(self) -> None:
-        """Destroy any idle warm standby containers on engine stop."""
-        with self._lock:
+        """Destroy idle warm standby containers and safely tear down any remaining active/frozen leases."""
+        with self._cond:
             self._closed = True
             warm_list = list(self._warm_standby)
             self._warm_standby.clear()
+            remaining_leases: list[tuple[DesktopSlotLease, bool]] = []
+            for lease in list(self._active.values()):
+                if lease.state not in ("closing", "closed"):
+                    lease.state = "closing"
+                    remaining_leases.append((lease, False))
+            for lease in list(self._frozen.values()):
+                if lease.state not in ("closing", "closed"):
+                    was_frozen = lease.state == "frozen_rescue"
+                    lease.state = "closing"
+                    remaining_leases.append((lease, was_frozen))
+            self._active.clear()
+            self._frozen.clear()
+            self._profile_leases.clear()
+            self._cond.notify_all()
+
+        for lease, was_frozen in remaining_leases:
+            try:
+                if was_frozen:
+                    try:
+                        self._resume_compute(lease)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._teardown_sandbox(lease)
+                try:
+                    quarantine_dangerous_downloads(
+                        self.profile_store.media_dir(lease.profile_name, tenant_id=lease.tenant_id)
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self.profile_store.prune_volatile_caches(lease.profile_name, tenant_id=lease.tenant_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                with self._cond:
+                    lease.state = "closed"
+                    self._cond.notify_all()
+
         for item in warm_list:
             try:
                 subprocess.run(["docker", "rm", "-f", item["container_name"]],
@@ -796,12 +837,26 @@ class DualTierSlotManager:
                 profile, in_container_proxy, url, restore_session=restore_session
             )
 
+            if is_chromium:
+                for rel in CHROMIUM_VOLATILE_CACHE_DIRS:
+                    (bdir / rel).mkdir(parents=True, exist_ok=True)
+            else:
+                for rel in ("cache2", "startupCache"):
+                    (bdir / rel).mkdir(parents=True, exist_ok=True)
+
+            uid_gid = self._resolve_container_user_and_chown(x11_dir, bdir, mdir)
             tmpfs_size = os.environ.get("SKY_SLOT_TMPFS_SIZE", "384m")
             tmpfs_mounts = ["--tmpfs", f"/tmp:rw,nosuid,nodev,mode=1777,size={tmpfs_size}"]
             if is_chromium:
-                for rel in VOLATILE_CACHE_DIRS:
-                    (bdir / rel).mkdir(parents=True, exist_ok=True)
+                for rel in CHROMIUM_VOLATILE_CACHE_DIRS:
                     tmpfs_mounts.extend(["--tmpfs", f"/workspace/browser_data/{rel}:rw,noexec,nosuid,mode=1777,size=32m"])
+            else:
+                c_uid, c_gid = uid_gid.split(":", 1) if ":" in uid_gid else ("1000", "1000")
+                for rel in ("cache2", "startupCache"):
+                    tmpfs_mounts.extend([
+                        "--tmpfs",
+                        f"/workspace/browser_data/{rel}:rw,noexec,nosuid,size=64m,uid={c_uid},gid={c_gid},mode=0755",
+                    ])
 
             env_flags = [
                 "-e", "HOME=/tmp/skyhome",
@@ -822,7 +877,6 @@ class DualTierSlotManager:
                     "-e", "NO_PROXY=localhost,127.0.0.1",
                 ]
 
-            uid_gid = self._resolve_container_user_and_chown(x11_dir, bdir, mdir)
             try:
                 os.chmod(proxy_dir, 0o755)
             except OSError:

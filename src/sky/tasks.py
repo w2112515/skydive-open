@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import mimetypes
+import queue
 import random
 import re
 import secrets
@@ -862,8 +863,11 @@ class TaskStore:
         self._is_memory = raw_path == ":memory:" or raw_path.startswith("file::memory:")
         self._lock = threading.RLock()
         self._read_local = threading.local()
+        self._read_pool_size = 16
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=self._read_pool_size)
         self._read_conns: list[sqlite3.Connection] = []
-        self._read_conns_lock = threading.Lock()
+        self._read_conns_lock = threading.RLock()
+        self._direct_ro_conn: sqlite3.Connection | None = None
         self._closed = False
 
         if self._is_memory:
@@ -882,6 +886,7 @@ class TaskStore:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute("PRAGMA busy_timeout=10000")
+            self.conn.execute("PRAGMA journal_size_limit=67108864")
 
             inode = p.stat().st_ino if p.exists() else 0
             sig = (self.path, inode)
@@ -900,31 +905,106 @@ class TaskStore:
                     self._migrate_schema()
                     _INITIALIZED_DBS.add((self.path, p.stat().st_ino if p.exists() else 0))
 
-    def _ro_conn(self) -> sqlite3.Connection:
-        """Return a thread-local read-only WAL connection (`PRAGMA query_only=ON`), or `self.conn` for `:memory:`."""
-        if self._closed:
-            raise RuntimeError("TaskStore is closed")
-        if self._is_memory:
-            return self.conn
-        c = getattr(self._read_local, "conn", None)
-        if c is not None:
-            return c
+    def _create_ro_conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA busy_timeout=10000")
         c.execute("PRAGMA query_only=ON")
-        self._read_local.conn = c
         with self._read_conns_lock:
+            if self._closed:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+                raise RuntimeError("TaskStore is closed")
             self._read_conns.append(c)
         return c
 
+    def _close_ro_conn(self, c: sqlite3.Connection) -> None:
+        with self._read_conns_lock:
+            try:
+                self._read_conns.remove(c)
+            except ValueError:
+                pass
+        try:
+            c.close()
+        except sqlite3.Error:
+            pass
+
+    def _ro_conn(self) -> sqlite3.Connection:
+        """Return a pool-managed read-only WAL connection (`PRAGMA query_only=ON`), or `self.conn` for `:memory:`."""
+        if self._closed:
+            raise RuntimeError("TaskStore is closed")
+        if self._is_memory:
+            return self.conn
+        with self._read_conns_lock:
+            if self._closed:
+                raise RuntimeError("TaskStore is closed")
+            if self._direct_ro_conn is not None:
+                return self._direct_ro_conn
+        c = self._create_ro_conn()
+        with self._read_conns_lock:
+            if self._closed:
+                self._close_ro_conn(c)
+                raise RuntimeError("TaskStore is closed")
+            if self._direct_ro_conn is None:
+                self._direct_ro_conn = c
+                return c
+            existing = self._direct_ro_conn
+        # Another thread raced and installed `_direct_ro_conn`; recycle `c` into the bounded pool.
+        try:
+            self._read_pool.put_nowait(c)
+        except queue.Full:
+            self._close_ro_conn(c)
+        return existing
+
     @contextlib.contextmanager
     def _read_ctx(self) -> Iterator[sqlite3.Connection]:
+        if self._closed:
+            raise RuntimeError("TaskStore is closed")
         if self._is_memory:
             with self._lock:
                 yield self.conn
-        else:
-            yield self._ro_conn()
+            return
+        active = getattr(self._read_local, "active_conn", None)
+        if active is not None:
+            yield active
+            return
+        try:
+            c = self._read_pool.get_nowait()
+        except queue.Empty:
+            c = self._create_ro_conn()
+        self._read_local.active_conn = c
+        broken = False
+        try:
+            yield c
+        except sqlite3.Error:
+            broken = True
+            raise
+        finally:
+            self._read_local.active_conn = None
+            if broken or self._closed:
+                self._close_ro_conn(c)
+            else:
+                try:
+                    self._read_pool.put_nowait(c)
+                except queue.Full:
+                    self._close_ro_conn(c)
+
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
+        """Run a SQLite WAL checkpoint (`PASSIVE` | `FULL` | `RESTART` | `TRUNCATE`) and return `(busy, log, checkpointed)`."""
+        if self._closed:
+            raise RuntimeError("TaskStore is closed")
+        if self._is_memory:
+            return (0, 0, 0)
+        norm_mode = str(mode or "PASSIVE").strip().upper()
+        if norm_mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+        with self._lock:
+            row = self.conn.execute(f"PRAGMA wal_checkpoint({norm_mode})").fetchone()
+            if not row:
+                return (0, 0, 0)
+            return (int(row[0]), int(row[1]), int(row[2]))
 
     @staticmethod
     def _add_missing_columns(conn: sqlite3.Connection, table: str, specs: list[tuple[str, str]]) -> None:
@@ -1600,7 +1680,7 @@ class TaskStore:
         cutoff = now_ts - max_age_seconds
         with self._lock:
             rows = self.conn.execute(
-                "SELECT a.id, a.task_id FROM assignments a JOIN tasks t ON t.id=a.task_id "
+                "SELECT a.id, a.task_id, t.intent_key, t.params_json FROM assignments a JOIN tasks t ON t.id=a.task_id "
                 "WHERE a.status='running' AND t.status='running' AND COALESCE(a.heartbeat_at, 0) < ?",
                 (cutoff,),
             ).fetchall()
@@ -1617,15 +1697,45 @@ class TaskStore:
                 return 0
             now = _now()
             for r in rows:
-                self.conn.execute(
-                    "UPDATE assignments SET status='ended', ended_at=?, report='stale lease requeued' WHERE id=?",
-                    (now, r["id"]),
+                intent_key = str(r["intent_key"] or "")
+                params_obj: dict[str, Any] = {}
+                raw_params = r["params_json"]
+                if raw_params:
+                    try:
+                        parsed = json.loads(raw_params)
+                        if isinstance(parsed, dict):
+                            params_obj = parsed
+                    except (ValueError, TypeError):
+                        params_obj = {}
+                try:
+                    max_attempts_val = int(params_obj.get("max_attempts") or 0)
+                except (ValueError, TypeError):
+                    max_attempts_val = 0
+                is_non_requeueable = (
+                    intent_key.startswith("pub:")
+                    or bool(params_obj.get("publish_node_id"))
+                    or max_attempts_val == 1
                 )
-                self.conn.execute(
-                    "UPDATE tasks SET status='queued', updated_at=?, report='requeued after stale lease' "
-                    "WHERE id=? AND status='running'",
-                    (now, r["task_id"]),
-                )
+                if is_non_requeueable:
+                    self.conn.execute(
+                        "UPDATE assignments SET status='ended', ended_at=?, report='stale lease unconfirmed' WHERE id=?",
+                        (now, r["id"]),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET status='failed', updated_at=?, report='stale_lease_unconfirmed' "
+                        "WHERE id=? AND status='running'",
+                        (now, r["task_id"]),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE assignments SET status='ended', ended_at=?, report='stale lease requeued' WHERE id=?",
+                        (now, r["id"]),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET status='queued', updated_at=?, report='requeued after stale lease' "
+                        "WHERE id=? AND status='running'",
+                        (now, r["task_id"]),
+                    )
             for sr in stale_rescues:
                 tid = int(sr["task_id"])
                 self.conn.execute(
@@ -2932,11 +3042,17 @@ class TaskStore:
         raw_hook = camp.pop("webhook_url", None)
         camp["webhook_configured"] = bool(raw_hook)
         counts: dict[str, int] = {}
-        c_conn = conn if conn is not None else self._ro_conn()
-        for st, cnt in c_conn.execute(
-            "SELECT status, COUNT(*) FROM tasks WHERE campaign_id=? GROUP BY status", (cid,)
-        ).fetchall():
-            counts[str(st)] = int(cnt)
+        if conn is not None:
+            for st, cnt in conn.execute(
+                "SELECT status, COUNT(*) FROM tasks WHERE campaign_id=? GROUP BY status", (cid,)
+            ).fetchall():
+                counts[str(st)] = int(cnt)
+        else:
+            with self._read_ctx() as rc:
+                for st, cnt in rc.execute(
+                    "SELECT status, COUNT(*) FROM tasks WHERE campaign_id=? GROUP BY status", (cid,)
+                ).fetchall():
+                    counts[str(st)] = int(cnt)
         camp["counts"] = {
             "done": counts.get("done", 0),
             "running": counts.get("running", 0),
@@ -6922,15 +7038,23 @@ class TaskStore:
                 self.conn.close()
             except sqlite3.Error:
                 pass
-        with self._read_conns_lock:
-            for rc in self._read_conns:
-                try:
-                    rc.close()
-                except sqlite3.Error:
-                    pass
-            self._read_conns.clear()
-        if hasattr(self._read_local, "conn"):
+        to_close: list[sqlite3.Connection] = []
+        while True:
             try:
-                delattr(self._read_local, "conn")
-            except AttributeError:
+                rc = self._read_pool.get_nowait()
+                to_close.append(rc)
+            except queue.Empty:
+                break
+        with self._read_conns_lock:
+            to_close.extend(self._read_conns)
+            self._read_conns.clear()
+            self._direct_ro_conn = None
+        seen_ids: set[int] = set()
+        for rc in to_close:
+            if id(rc) in seen_ids:
+                continue
+            seen_ids.add(id(rc))
+            try:
+                rc.close()
+            except sqlite3.Error:
                 pass

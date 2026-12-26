@@ -1259,7 +1259,7 @@ class Desktop:
         self.expect_visual_jump(5.0)
 
         proxy_url = proxy
-        if proxy and ("@" in proxy or proxy.lower().startswith("socks5://")):
+        if proxy and ("@" in proxy or proxy.lower().startswith(("socks5://", "socks5h://"))):
             from .proxy import LocalProxyBridge
             bridge = LocalProxyBridge(proxy).start()
             self._bridges.append(bridge)

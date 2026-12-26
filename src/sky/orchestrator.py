@@ -29,6 +29,7 @@ from .desktop import Desktop, sample_box_point
 from .grounding import (
     check_destructive_click_veto,
     create_grounder,
+    is_borderless_social_composer_hint,
     is_dense_option_target,
     local_box_cache_key,
     normalize_box_01,
@@ -65,6 +66,7 @@ from .pixels import (
 from .playbook import (
     ReflexRunner,
     check_risk_sentinel,
+    cleanup_batch_pick_dir,
     compile_playbook_from_run,
     extract_intent_and_params,
     format_viewport_bucket,
@@ -166,13 +168,15 @@ def detect_typing_visual_effect(
     roi: tuple[float, float, float, float] | None = None,
     pixel_delta_threshold: int = 18,
     min_changed_pixels: int = 16,
+    clear_first: bool = False,
 ) -> dict[str, Any]:
     """Native-resolution pixel verification for `type` actions (catches unfocused blind typing in <1ms).
 
     Sparse 64x40 capture grids can miss short 8-char text inside a 34px-tall `<input>`, while
     `fast_focus=True` blindly forces `changed=True` even when typing lands on an unfocused page.
     Comparing native luma pixels via C-speed `ImageChops.difference` + `.histogram()` catches both
-    unfocused blind typing (0 visible glyphs) and accidental whole-page `Ctrl+A` selection floods!
+    unfocused blind typing (0 visible glyphs) and accidental whole-page `Ctrl+A` selection floods,
+    while tolerating background autoplay video outside `roi` when genuine glyphs appear inside `roi`.
     """
     if before_pil is None or after_pil is None:
         return {"typed_visible": True, "roi_changed_px": 0, "whole_page_selected": False}
@@ -201,10 +205,30 @@ def detect_typing_visual_effect(
             if x1 - x0 >= 16 and y1 - y0 >= 12:
                 roi_hist = diff_full.crop((x0, y0, x1, y1)).histogram()
                 roi_changed_px = sum(roi_hist[pixel_delta_threshold + 1:])
+                ix0 = max(0, int(l * w))
+                iy0 = max(0, int(t * h))
+                ix1 = min(w, int(r * w))
+                iy1 = min(h, int(b * h))
+                if ix1 - ix0 >= 8 and iy1 - iy0 >= 8:
+                    inner_hist = diff_full.crop((ix0, iy0, ix1, iy1)).histogram()
+                    inner_changed_px = sum(inner_hist[pixel_delta_threshold + 1:])
+                    inner_changed_ratio = inner_changed_px / float(max(1, (ix1 - ix0) * (iy1 - iy0)))
+                else:
+                    inner_changed_ratio = roi_changed_px / float(max(1, (x1 - x0) * (y1 - y0)))
+                eff_whole_page_selected = whole_page_selected
+                # Background autoplay video can flip >=20% of the viewport outside the input box.
+                # When `clear_first` was NOT requested and sparse typed glyphs appeared inside `roi`
+                # (NOT a solid Ctrl+A highlight flooding the ROI itself), do not falsely mark blind typing!
+                if (
+                    not clear_first
+                    and roi_changed_px >= min_changed_pixels
+                    and inner_changed_ratio < 0.55
+                ):
+                    eff_whole_page_selected = False
                 return {
-                    "typed_visible": (roi_changed_px >= min_changed_pixels) and not whole_page_selected,
+                    "typed_visible": (roi_changed_px >= min_changed_pixels) and not eff_whole_page_selected,
                     "roi_changed_px": int(roi_changed_px),
-                    "whole_page_selected": whole_page_selected,
+                    "whole_page_selected": eff_whole_page_selected,
                 }
         return {
             "typed_visible": (full_changed_px >= min_changed_pixels) and not whole_page_selected,
@@ -591,6 +615,8 @@ def _compute_roi_focus_diff_px(
 def _has_editable_input_box_geometry(
     img: Image.Image | None,
     box_01: dict[str, float] | list[float] | tuple[float, ...] | None,
+    *,
+    target_hint: str = "",
 ) -> bool:
     """Reject static `<h2>`/`<p>` text on bare page background that lacks `<input>` border or fill contrast (<0.4ms)."""
     if img is None:
@@ -609,7 +635,7 @@ def _has_editable_input_box_geometry(
         except Exception:  # noqa: BLE001
             pass
     # `has_input_box_border` returned False: distinguish synthetic blank mock canvases (0 glyph edges -> allow)
-    # from real UI screens with unbordered static `<h2>`/`<p>` text glyphs (`glyph_edges >= 12` -> reject)!
+    # and explicit borderless social rich-text composers (`contenteditable`, >=120x22px) from static `<h2>`/`<p>` text!
     try:
         w, h = img.size
         bx0 = max(0, int(round(nb["left"] * w)))
@@ -618,6 +644,13 @@ def _has_editable_input_box_geometry(
         by1 = min(h, int(round(nb["bottom"] * h)))
         if bx1 - bx0 < 12 or by1 - by0 < 8:
             return False
+        if (
+            target_hint
+            and (bx1 - bx0) >= 120
+            and (by1 - by0) >= 22
+            and is_borderless_social_composer_hint(target_hint)
+        ):
+            return True
         inner_g = img.crop((bx0, by0, bx1, by1)).convert("L")
         iw, ih = inner_g.size
         if iw >= 6:
@@ -637,6 +670,8 @@ def _verify_genuine_editable_ibeam(
     px: float,
     py: float,
     focus_diff_px: int,
+    *,
+    target_hint: str = "",
 ) -> bool:
     """Confirm `cursor_shape == 'ibeam'` is an editable `<input>` rather than static `<h2>`/`<p>` text (`AGENTS.md` #10)."""
     if focus_diff_px >= 6:
@@ -644,7 +679,7 @@ def _verify_genuine_editable_ibeam(
     strict_x11 = bool(getattr(desk, "xd", None) is not None or getattr(desk, "cursor_focus_verify", False))
     if not strict_x11:
         return True
-    if not _has_editable_input_box_geometry(img, outer_box_01):
+    if not _has_editable_input_box_geometry(img, outer_box_01, target_hint=target_hint):
         return False
     rb = normalize_box_01(refined_box_01 or outer_box_01)
     if rb is None or not hasattr(desk, "move_to") or not hasattr(desk, "cursor_shape"):
@@ -656,6 +691,12 @@ def _verify_genuine_editable_ibeam(
     t_px = rb["top"] * h_d
     b_px = rb["bottom"] * h_d
     bw_px = r_px - l_px
+    if bw_px < 44.0 and outer_box_01 is not None and is_borderless_social_composer_hint(target_hint):
+        ob = normalize_box_01(outer_box_01)
+        if ob is not None:
+            l_px, r_px = ob["left"] * w_d, ob["right"] * w_d
+            t_px, b_px = ob["top"] * h_d, ob["bottom"] * h_d
+            bw_px = r_px - l_px
     if bw_px < 44.0:
         return True
     # 2nd-point horizontal `ibeam` check strictly inside `rb` (`~76%` width, or `~24%` if `px` is on right)
@@ -1518,6 +1559,7 @@ def run_task(
     multi_frame: int = 1,
     diff_crop_on_stall: bool = False,
     max_task_tokens: int | None = None,
+    max_task_billable_tokens: int | None = None,
     policy: Any = None,
     media_dir: Path | str | None = None,
     proxy_bridge: Any = None,
@@ -1545,8 +1587,19 @@ def run_task(
         except ValueError:
             eff_max_tokens = 0
 
+    if max_task_billable_tokens is not None:
+        eff_max_billable_tokens = max(0, int(max_task_billable_tokens))
+    elif policy is not None and getattr(policy, "max_task_billable_tokens", None) is not None:
+        eff_max_billable_tokens = max(0, int(policy.max_task_billable_tokens))
+    else:
+        try:
+            eff_max_billable_tokens = max(0, int(os.environ.get("SKY_MAX_TASK_BILLABLE_TOKENS", "0") or "0"))
+        except ValueError:
+            eff_max_billable_tokens = 0
+
     desk_mdir = getattr(desk, "media_dir", None)
     eff_media_dir = Path(desk_mdir) if desk_mdir else (Path(media_dir) if media_dir else None)
+    cleanup_batch_pick_dir(eff_media_dir)
     if (
         store is not None
         and hasattr(store, "summarize_rescue_motor_telemetry")
@@ -1653,6 +1706,7 @@ def run_task(
             active_win_title_fn=_active_win_title,
             scan_download_firewall_fn=_scan_download_firewall,
             eff_max_tokens=eff_max_tokens,
+            eff_max_billable_tokens=eff_max_billable_tokens,
             max_steps=max_steps,
             shots=shots,
             store=store,
@@ -1728,6 +1782,7 @@ def _run_task_inner(
     active_win_title_fn: Callable[[], str],
     scan_download_firewall_fn: Callable[[], list[str]],
     eff_max_tokens: int,
+    eff_max_billable_tokens: int = 0,
     max_steps: int,
     shots: Path | None,
     store: Any,
@@ -1846,7 +1901,40 @@ def _run_task_inner(
             )
         )
 
-    def _is_sensitive_action_kind(act_dict: dict[str, Any], target_lbl: str, merged_st: str) -> str | None:
+    _OUTBOUND_SUBMIT_HOTKEYS = frozenset({
+        "ctrl+enter", "control+enter", "ctrl+return", "control+return",
+        "meta+enter", "meta+return", "cmd+enter", "cmd+return",
+    })
+    _NON_OUTBOUND_INPUT_TARGET_RE = re.compile(
+        r"(?:\bsearch\b|\bfilter\b|\bquery\b|\bpassword\b|\bpasscode\b|\botp\b|\btotp\b|\bverification\s+code\b|搜索|查找|筛选|密码|验证码)",
+        re.IGNORECASE,
+    )
+    _EXPLICIT_OUTBOUND_INPUT_TARGET_RE = re.compile(
+        r"(?:\breply\b|\bcomment\b|\bpost\b|\bcompose\b|\bcomposer\b|\btweet\b|回复|评论|正文|发帖|写评论|私信)",
+        re.IGNORECASE,
+    )
+    _COMPOSER_TOOLBAR_TARGET_RE = re.compile(
+        r"(?:\bemoji\b|\bgif\b|\bpoll\b|\bmedia\b|\bimage\b|\bphoto\b|\bvideo\b|\battach\b|\bupload\b|"
+        r"\bhashtag\b|\btopic\b|\btag\b|\bflair\b|\bmention\b|\bschedule\b|\blocation\b|"
+        r"\bbold\b|\bitalic\b|\bformat\b|\btoolbar\b|"
+        r"表情|话题|标签|图片|照片|视频|上传|附件|投票|定位|加粗|斜体|格式|工具栏)",
+        re.IGNORECASE,
+    )
+    _SUBMIT_OR_CANCEL_TARGET_RE = re.compile(
+        r"(?:\bpost\b|\bpublish\b|\btweet\b|\breply\b|\bcomment\b|\bsend\b|\bsubmit\b|\bsave\b|"
+        r"\bcancel\b|\bdiscard\b|\bclose\b|\bconfirm\b|\bnext\b|\bcontinue\b|\blog\s*in\b|\bsign\s*in\b|"
+        r"\bsearch\b|\border\b|\bcheckout\b|\bregister\b|\bsign\s*up\b|\bcreate\b|\badd\s+to\s+cart\b|\bplace\b|\bdelete\b|"
+        r"发帖|发布|发表|回复|评论|发送|提交|保存|取消|放弃|关闭|确认|下一步|继续|登录|搜索|下单|结账|注册|创建|删除)",
+        re.IGNORECASE,
+    )
+
+    def _is_sensitive_action_kind(
+        act_dict: dict[str, Any],
+        target_lbl: str,
+        merged_st: str,
+        *,
+        draft_open: bool = False,
+    ) -> str | None:
         ak = str(act_dict.get("type") or "")
         if merged_st == "risk_action":
             return "risk_action"
@@ -1854,6 +1942,10 @@ def _run_task_inner(
             sn = str(act_dict.get("skill") or "").lower()
             if any(k in sn for k in ("post", "publish", "reply", "comment", "send", "dm", "mail")):
                 return "social_skill"
+        if ak == "press":
+            norm_pk = str(act_dict.get("key") or "").lower().replace(" ", "")
+            if draft_open and norm_pk in _OUTBOUND_SUBMIT_HOTKEYS:
+                return "outbound_submit"
         if ak in ("click", "double_click"):
             if act_dict.get("is_text_input") is True and not (
                 _ORCH_REDLINE_TARGET_RE.search(target_lbl)
@@ -1947,6 +2039,7 @@ def _run_task_inner(
     last_input_miss_reground = False
     all_typed_texts: list[str] = []
     last_typed_draft = ""
+    last_typed_was_non_outbound = False
     select_all_armed = False
 
     def _infer_active_thread_key(
@@ -1986,7 +2079,7 @@ def _run_task_inner(
 
     def _persist_task_interaction_if_needed(final_res: Any = None, *, cur_pil: Image.Image | None = None) -> None:
         nonlocal recorded_ledger_this_task
-        if recorded_ledger_this_task or store is None or not hasattr(store, "record_interaction"):
+        if recorded_ledger_this_task:
             return
         res_url = ""
         if isinstance(final_res, dict):
@@ -2020,9 +2113,21 @@ def _run_task_inner(
                 return
         lead_id_val = int(tp["lead_id"]) if tp.get("lead_id") is not None else None
         author_h = str(tp.get("author_handle") or "").strip()
-        if result_out is not None and eff_url and act_k in ("post", "reply"):
-            result_out.setdefault("release_url", eff_url)
-            result_out.setdefault("armed_at_ts", time.time())
+        if eff_url and act_k in ("post", "reply"):
+            if isinstance(final_res, dict):
+                final_res.setdefault("release_url", eff_url)
+            if result_out is not None:
+                result_out.setdefault("release_url", eff_url)
+                result_out.setdefault("armed_at_ts", time.time())
+                if isinstance(result_out.get("result"), dict):
+                    result_out["result"].setdefault("release_url", eff_url)
+        # Publish-group nodes are authoritatively recorded by `publish_engine._record_published_node_telemetry`;
+        # skip `store.record_interaction` here so the ledger never gets duplicate rows!
+        if pub_nid:
+            recorded_ledger_this_task = True
+            return
+        if store is None or not hasattr(store, "record_interaction"):
+            return
         try:
             rec_kwargs: dict[str, Any] = {
                 "tenant_id": tenant_id,
@@ -2100,6 +2205,13 @@ def _run_task_inner(
             if v is not None:
                 pb_params[str(k)] = str(v)
 
+    _mission_mode = str((task_params or {}).get("mission_mode") or "").strip().lower()
+    eff_enable_playbooks = bool(enable_playbooks) and _mission_mode not in (
+        "radar_scout",
+        "notifications",
+        "verify_metrics",
+    )
+
     existing_pb = None
     active_pb = None
     run_pb_params = dict(pb_params)
@@ -2109,7 +2221,7 @@ def _run_task_inner(
     active_sop = ""
     runner = ReflexRunner(should_stop=should_stop)
 
-    if enable_playbooks and not history and not dry_run and store is not None:
+    if eff_enable_playbooks and not history and not dry_run and store is not None:
         if hasattr(store, "find_compatible_playbook"):
             try:
                 existing_pb = store.find_compatible_playbook(
@@ -2154,6 +2266,9 @@ def _run_task_inner(
             secret_resolver=secret_resolver,
             shuffle_inputs=False,
             goal=goal,
+            approval_gate=approval_gate,
+            site=site or "generic",
+            profile_name=profile_name or "default",
         )
         clipboard_history.extend(pb_meta.get("clipboard_history") or [])
         if pb_meta.get("step_images"):
@@ -2301,7 +2416,7 @@ def _run_task_inner(
             and (int(existing_pb.get("fallbacks", 0)) / max(1, int(existing_pb.get("runs", 0)))) >= 0.60
         )
         should_compile_pb = (
-            enable_playbooks
+            eff_enable_playbooks
             and store is not None
             and hasattr(store, "save_playbook")
             and (not did_playbook_reentry or pb_degraded)
@@ -2455,7 +2570,7 @@ def _run_task_inner(
                 )
                 post_shape = str(desk.cursor_shape() or "") if hasattr(desk, "cursor_shape") else ""
                 post_probe_pil = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
-                probe_diff = _compute_roi_focus_diff_px(pre_probe_pil, post_probe_pil, shifted_b)
+                probe_diff = _compute_roi_focus_diff_px(pre_probe_pil, post_probe_pil, list(last_approx_roi))
                 ibeam_ok = post_shape == "ibeam" and _verify_genuine_editable_ibeam(
                     desk,
                     post_probe_pil or pre_probe_pil,
@@ -2464,6 +2579,7 @@ def _run_task_inner(
                     px_p,
                     py_p,
                     probe_diff,
+                    target_hint=last_clicked_target,
                 )
                 if ibeam_ok or (reclicked and probe_diff >= 6):
                     input_focused = True
@@ -2579,6 +2695,7 @@ def _run_task_inner(
     )
     planner_iters = 0
     drift_replan_streak = 0
+    total_drift_replans = 0
     while len(history) < effective_max_steps and planner_iters < effective_max_steps:
         step = len(history)
         planner_iters += 1
@@ -2704,9 +2821,12 @@ def _run_task_inner(
         before_path = _save(shots, f"step-{step:02d}-before.jpg", clean_frame_jpeg, privacy)
 
         # ---- Per-Task Token Hard Budget Circuit-Breaker (`BudgetManager`)
-        if eff_max_tokens > 0 and not pending and stream_q is None:
+        if (eff_max_tokens > 0 or eff_max_billable_tokens > 0) and not pending and stream_q is None:
             tok_snap = compute_planner_token_usage(planner)
-            if tok_snap["total_tokens"] >= eff_max_tokens:
+            total_exceeded = bool(eff_max_tokens > 0 and tok_snap["total_tokens"] >= eff_max_tokens)
+            eff_billable = tok_snap["billable_tokens"] if tok_snap["billable_tokens"] > 0 else tok_snap["total_tokens"]
+            billable_exceeded = bool(eff_max_billable_tokens > 0 and eff_billable >= eff_max_billable_tokens)
+            if total_exceeded or billable_exceeded:
                 outcome = {
                     "changed": False,
                     "reason": "task_token_budget_exceeded",
@@ -2714,16 +2834,21 @@ def _run_task_inner(
                     "billable_tokens": tok_snap["billable_tokens"],
                     "max_task_tokens": eff_max_tokens,
                 }
+                if eff_max_billable_tokens > 0:
+                    outcome["max_task_billable_tokens"] = eff_max_billable_tokens
                 budget_act = {"type": "budget_exceeded"}
                 history.append({"step": step, "action": budget_act, "outcome": outcome})
                 record(step, budget_act, outcome=outcome, before_path=before_path)
                 if result_out is not None:
                     result_out["blocked_reason"] = "task_token_budget_exceeded"
-                    result_out["token_budget"] = {
+                    tb_meta = {
                         "total_tokens": tok_snap["total_tokens"],
                         "billable_tokens": tok_snap["billable_tokens"],
                         "max_task_tokens": eff_max_tokens,
                     }
+                    if eff_max_billable_tokens > 0:
+                        tb_meta["max_task_billable_tokens"] = eff_max_billable_tokens
+                    result_out["token_budget"] = tb_meta
                 return history, "blocked"
 
         # ---- Ring 3: Slow Strategist (ONLY on genuine stuck/loop streaks with cooldown; never wipe streaks!)
@@ -2794,9 +2919,12 @@ def _run_task_inner(
             focus_hint = f"{focus_hint}\n{reticle_note}".strip() if focus_hint else reticle_note
 
         # Re-check token budget after optional Slow Strategist call before Fast Brain call
-        if eff_max_tokens > 0 and not pending and stream_q is None:
+        if (eff_max_tokens > 0 or eff_max_billable_tokens > 0) and not pending and stream_q is None:
             tok_snap = compute_planner_token_usage(planner)
-            if tok_snap["total_tokens"] >= eff_max_tokens:
+            total_exceeded = bool(eff_max_tokens > 0 and tok_snap["total_tokens"] >= eff_max_tokens)
+            eff_billable = tok_snap["billable_tokens"] if tok_snap["billable_tokens"] > 0 else tok_snap["total_tokens"]
+            billable_exceeded = bool(eff_max_billable_tokens > 0 and eff_billable >= eff_max_billable_tokens)
+            if total_exceeded or billable_exceeded:
                 outcome = {
                     "changed": False,
                     "reason": "task_token_budget_exceeded",
@@ -2804,16 +2932,21 @@ def _run_task_inner(
                     "billable_tokens": tok_snap["billable_tokens"],
                     "max_task_tokens": eff_max_tokens,
                 }
+                if eff_max_billable_tokens > 0:
+                    outcome["max_task_billable_tokens"] = eff_max_billable_tokens
                 budget_act = {"type": "budget_exceeded"}
                 history.append({"step": step, "action": budget_act, "outcome": outcome})
                 record(step, budget_act, outcome=outcome, before_path=before_path)
                 if result_out is not None:
                     result_out["blocked_reason"] = "task_token_budget_exceeded"
-                    result_out["token_budget"] = {
+                    tb_meta = {
                         "total_tokens": tok_snap["total_tokens"],
                         "billable_tokens": tok_snap["billable_tokens"],
                         "max_task_tokens": eff_max_tokens,
                     }
+                    if eff_max_billable_tokens > 0:
+                        tb_meta["max_task_billable_tokens"] = eff_max_billable_tokens
+                    result_out["token_budget"] = tb_meta
                 return history, "blocked"
 
         # ---- Ring 2: Fast Brain action selection
@@ -3069,8 +3202,9 @@ def _run_task_inner(
                 ),
                 human_moved=bool(hasattr(desk, "human_moved") and desk.human_moved()),
             )
-            if drift_info["drifted"] and drift_replan_streak < 1:
+            if drift_info["drifted"] and drift_replan_streak < 1 and total_drift_replans < 3:
                 drift_replan_streak += 1
+                total_drift_replans += 1
                 pending.clear()
                 _drain_stream()
                 if result_out is not None:
@@ -3110,7 +3244,12 @@ def _run_task_inner(
                 or (last_clicked_target if kind == "type" else "")
                 or str(act.get("skill") or "")
             )
-            sens_kind = _is_sensitive_action_kind(act, target_label_chk, merged_state)
+            sens_kind = _is_sensitive_action_kind(
+                act,
+                target_label_chk,
+                merged_state,
+                draft_open=unsubmitted_draft_open,
+            )
             if sens_kind is not None:
                 proposed_txt = ""
                 if kind == "type":
@@ -3842,6 +3981,7 @@ def _run_task_inner(
                             pass
                 no_change_streak = 0
                 unsubmitted_draft_open = False
+                last_typed_draft = ""
                 changed_since_premature_done = True
                 after_pil = desk.get_pil_image() if hasattr(desk, "get_pil_image") else pil_img
                 after_jpg = (
@@ -4138,6 +4278,7 @@ def _run_task_inner(
                         last_input_click_xy = (float(px), float(py))
 
                 if not is_hover and is_txt_click and btn_num == 1:
+                    outer_click_box_01 = dict(box_01)
                     px, py, box_01, probed_reclicked = probe_ibeam_input_focus(
                         desk, box_01, px, py, base_seq=base_seq
                     )
@@ -4148,7 +4289,7 @@ def _run_task_inner(
                     if getattr(desk, "xd", None) is not None and hasattr(desk, "_sleep"):
                         desk._sleep(0.085)
                     post_click_pil = desk.get_pil_image() if hasattr(desk, "get_pil_image") else None
-                    focus_diff_px = _compute_roi_focus_diff_px(pil_img, post_click_pil, box_01)
+                    focus_diff_px = _compute_roi_focus_diff_px(pil_img, post_click_pil, outer_click_box_01)
                     cur_sh = str(desk.cursor_shape() or "") if hasattr(desk, "cursor_shape") else ""
                     seq_changed = bool(
                         base_seq is not None
@@ -4166,7 +4307,14 @@ def _run_task_inner(
                         genuine_ib = (
                             cur_sh == "ibeam"
                             and _verify_genuine_editable_ibeam(
-                                desk, pil_img, box_01, sample_b01, px, py, focus_diff_px
+                                desk,
+                                pil_img,
+                                outer_click_box_01,
+                                sample_b01,
+                                px,
+                                py,
+                                focus_diff_px,
+                                target_hint=str(target or ""),
                             )
                         )
                         focus_verified = (
@@ -4427,7 +4575,13 @@ def _run_task_inner(
                     _tu = typed_str.strip().split()[0].rstrip(".,;:!?)")
                     if _tu and _tu not in known_urls:
                         known_urls.append(_tu)
-            if not address_bar_armed and typed_str.strip():
+            tgt_for_draft = str(last_clicked_target or "")
+            is_non_outbound_input = bool(
+                _NON_OUTBOUND_INPUT_TARGET_RE.search(tgt_for_draft)
+                and not _EXPLICIT_OUTBOUND_INPUT_TARGET_RE.search(tgt_for_draft)
+            )
+            last_typed_was_non_outbound = is_non_outbound_input
+            if not address_bar_armed and not is_non_outbound_input and typed_str.strip():
                 last_typed_draft = typed_str
                 unsubmitted_draft_open = True
             select_all_armed = False
@@ -4558,6 +4712,9 @@ def _run_task_inner(
                 input_focused = False
                 focus_verified = False
                 tab_focus_armed = False
+                if key.lower() in ("enter", "return") and (was_addr_armed or last_typed_was_non_outbound):
+                    last_typed_draft = ""
+                    last_typed_was_non_outbound = False
             if key.lower() in ("enter", "return") and hasattr(desk, "expect_visual_jump"):
                 desk.expect_visual_jump(1.0)
             if "c" in key.lower() and ("ctrl" in key.lower() or "control" in key.lower()):
@@ -4777,7 +4934,10 @@ def _run_task_inner(
             if is_real_x11_desk or not spindle_raw_changed:
                 after_type_pil = desk.get_pil_image()
                 typing_effect_info = detect_typing_visual_effect(
-                    pil_img, after_type_pil, roi=last_approx_roi
+                    pil_img,
+                    after_type_pil,
+                    roi=last_approx_roi,
+                    clear_first=bool(act.get("clear_first", False)),
                 )
                 if not typing_effect_info["typed_visible"]:
                     changed = False
@@ -4887,15 +5047,30 @@ def _run_task_inner(
         had_prior_draft = unsubmitted_draft_open
         if changed:
             changed_since_premature_done = True
-            if kind in ("click", "double_click") and not _is_text_input_click(act):
+            if win_transition:
+                unsubmitted_draft_open = False
+                last_typed_draft = ""
+            elif kind in ("click", "double_click") and not _is_text_input_click(act):
                 composer_click_focused = True
                 focus_win_title = after_win_title or focus_win_title
                 focus_win_id = desk.active_window_id() if hasattr(desk, "active_window_id") else None
-                unsubmitted_draft_open = False
-            elif kind == "press" and str(act.get("key") or "").lower() in ("enter", "return"):
-                unsubmitted_draft_open = False
-            elif win_transition:
-                unsubmitted_draft_open = False
+                clk_tgt = str(act.get("target") or "")
+                is_toolbar_clk = bool(_COMPOSER_TOOLBAR_TARGET_RE.search(clk_tgt)) and not bool(
+                    _SUBMIT_OR_CANCEL_TARGET_RE.search(clk_tgt)
+                )
+                is_menu_clk = bool(_MENU_CHROME_TARGET_RE.search(clk_tgt))
+                if (not is_toolbar_clk) and (not is_menu_clk) and _SUBMIT_OR_CANCEL_TARGET_RE.search(clk_tgt):
+                    unsubmitted_draft_open = False
+                    last_typed_draft = ""
+            elif kind == "press":
+                norm_pk_post = str(act.get("key") or "").lower().replace(" ", "")
+                if norm_pk_post in _OUTBOUND_SUBMIT_HOTKEYS:
+                    unsubmitted_draft_open = False
+                    last_typed_draft = ""
+                elif norm_pk_post in ("enter", "return"):
+                    unsubmitted_draft_open = False
+                    if last_typed_was_non_outbound:
+                        last_typed_draft = ""
 
         after_step_pil: Image.Image | None = None
         if hasattr(desk, "get_pil_image"):
@@ -5103,6 +5278,9 @@ def _run_task_inner(
                     secret_resolver=secret_resolver,
                     shuffle_inputs=False,
                     goal=goal,
+                    approval_gate=approval_gate,
+                    site=site or "generic",
+                    profile_name=profile_name or "default",
                 )
                 clipboard_history.extend(re_meta.get("clipboard_history") or [])
                 if re_meta.get("step_images"):

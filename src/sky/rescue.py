@@ -188,6 +188,8 @@ class RescueSession:
     telemetry_samples_recorded: int = 0
     site: str = ""
     created_at: float = field(default_factory=time.time)
+    resumed_by_waiter: bool = False
+    completed_at: float | None = None
 
     @property
     def remaining_seconds(self) -> int:
@@ -452,6 +454,7 @@ class RescueCoordinator:
             else:
                 sess.status = "cancelled"
                 sess.outcome = "cancelled"
+            sess.completed_at = time.time()
             sess.stream_nonce = None
             self._by_task.pop(sess.task_id, None)
             sess.resolution_event.set()
@@ -488,6 +491,7 @@ class RescueCoordinator:
             outcome = sess.outcome
             sm = sess.slot_manager
             lease = sess.lease
+            sess.resumed_by_waiter = True
             sess.lease = None
             sess.slot_manager = None
 
@@ -512,6 +516,19 @@ class RescueCoordinator:
                     sess.resolution_event.set()
                     expired += 1
                 elif sess.status in ("handed_back", "cancelled", "expired"):
+                    completed_age = (
+                        (now - sess.completed_at)
+                        if sess.completed_at is not None
+                        else 999999.0
+                    )
+                    awaiting_handback_resume = (
+                        sess.status == "handed_back"
+                        and not sess.resumed_by_waiter
+                        and completed_age < 60.0
+                        and retention_seconds > 0.0
+                    )
+                    if awaiting_handback_resume and len(self._by_hash) <= 256:
+                        continue
                     sess.lease = None
                     sess.slot_manager = None
                     if now - sess.expires_at >= retention_seconds or len(self._by_hash) > 256:

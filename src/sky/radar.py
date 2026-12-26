@@ -508,23 +508,44 @@ def draft_sniper_reply_fallback(
         topic = " ".join(words[:5]) if words else "this workflow"
     has_cjk = bool(re.search(r"[\u4e00-\u9fff]", snippet))
     if has_cjk:
+        t = topic[:24]
         variants = [
-            f"关于「{topic[:24]}」这点很关键，我们实际对比时发现先量化失败成本和切换门槛，团队更容易对齐决策。",
-            f"补充一个实操视角：针对「{topic[:24]}」，把触发条件和人工复核边界写进流程里通常比堆规则更稳定。",
-            f"「{topic[:24]}」确实常见，先跑一周小样本对照再扩量，能省下不少返工时间。",
+            f"关于「{t}」这点很关键，我们实际对比时发现先量化失败成本和切换门槛，团队更容易对齐决策。",
+            f"补充一个实操视角：针对「{t}」，把触发条件和人工复核边界写进流程里通常比堆规则更稳定。",
+            f"「{t}」确实常见，先跑一周小样本对照再扩量，能省下不少返工时间。",
+            f"聊到「{t}」时大家常忽略交接环节，把异常回退路径提前定好往往比功能清单更省心。",
+            f"我们在处理「{t}」时习惯先记录真实耗时瓶颈，再决定哪一步值得自动化。",
+            f"「{t}」这类问题最怕隐性维护开销，先定一个可复现的基线指标会清楚很多。",
+            f"赞同对「{t}」的判断，把高频边缘案例单列出来跟踪，后面迭代会顺畅不少。",
+            f"从落地经验看，「{t}」核心不在工具多全，而在团队每天是否真的愿意持续维护。",
+            f"针对「{t}」有个顺手的小办法：先保留只读观察期，确认稳定后再开放自动执行。",
+            f"围绕「{t}」做评估时，把迁移周期和出错恢复时间一起算进去，结论通常会更贴近现实。",
         ]
     else:
+        t = topic[:48]
         variants = [
-            f"Good point on {topic[:48]}. In practice, comparing switching cost against the real failure rate makes the tradeoff obvious faster than feature checklists.",
-            f"One detail worth tracking on {topic[:48]}: logging the exact edge case before adding more rules keeps the workflow much easier to audit.",
-            f"We saw the same pattern around {topic[:48]}. Running a small side-by-side baseline first saves a lot of wasted tuning later.",
+            f"Good point on {t}. In practice, comparing switching cost against the real failure rate makes the tradeoff obvious faster than feature checklists.",
+            f"One detail worth tracking on {t}: logging the exact edge case before adding more rules keeps the workflow much easier to audit.",
+            f"We saw the same pattern around {t}. Running a small side-by-side baseline first saves a lot of wasted tuning later.",
+            f"With {t}, the hidden bottleneck is usually handoff and recovery time rather than the happy-path setup.",
+            f"Measuring weekly maintenance hours on {t} tends to clarify the build-vs-switch decision much quicker than demos.",
+            f"A simple way to de-risk {t} is keeping a read-only shadow pass for a few days before turning on full automation.",
+            f"Most teams underestimate rollback complexity in {t}. Writing down the stop conditions upfront avoids messy surprises.",
+            f"For {t}, tracking where manual overrides still happen usually reveals the single fix that matters most.",
+            f"Solid observation on {t} — keeping the first iteration narrow and measurable beats chasing every edge case at once.",
+            f"When evaluating {t}, separating one-time migration effort from recurring ops overhead usually exposes the real gap.",
         ]
+    # Deterministically rotate starting slot by topic/snippet so different topics vary naturally
+    seed = sum(ord(ch) for ch in (topic + "|" + snippet[:80])) % len(variants)
+    ordered = variants[seed:] + variants[:seed]
     priors = list(prior_replies or [])
-    for draft in variants:
+    for draft in ordered:
         ok_promo, _ = enforce_reply_promo_gate(draft, promo_allowed=promo_allowed)
         if ok_promo and not is_duplicate_reply_3gram(draft, priors):
             return draft
-    return variants[0]
+    # Exhausted all non-repeating templates: return empty string so the lead waits for human/LLM drafting
+    # rather than spamming a duplicate canned reply.
+    return ""
 
 
 def _sanitize_draft_reply(
@@ -820,6 +841,7 @@ def ingest_radar_candidates(
                 prior_replies.append(draft_reply)
                 replies_drafted += 1
 
+        has_real_url = bool(str(cand.get("url") or "").strip().startswith(("http://", "https://")))
         now_iso = datetime.now().isoformat(timespec="seconds")
         custom_fields: dict[str, Any] = {
             "signal_type": sig_type,
@@ -830,6 +852,7 @@ def ingest_radar_candidates(
             "replies": cand["replies"],
             "reposts": cand["reposts"],
             "pulse_run_id": pulse_run_id,
+            "url_missing": not has_real_url,
             "stage_history": [{"at": now_iso, "from": "", "to": stage, "actor": "pulse_radar"}],
         }
 
@@ -855,9 +878,10 @@ def ingest_radar_candidates(
         lead_ids.append(int(lead["id"]))
         leads_captured += 1
 
-        # Auto-enqueue staggered 5m reply ONLY when trusted + turbo + high score + quota/cooldown pass!
+        # Auto-enqueue staggered 5m reply ONLY when real http(s) URL + trusted + turbo + high score + quota/cooldown pass!
         if (
-            draft_reply
+            has_real_url
+            and draft_reply
             and acc_tier == "trusted"
             and bool(turbo_enabled)
             and score >= wl_auto_min
@@ -896,6 +920,7 @@ def ingest_radar_candidates(
                         "author_handle": cand["author_handle"],
                         "reply_text": draft_reply,
                         "source": "radar_autopilot",
+                        "playbook_intent_sig": f"sniper_reply:{norm_site}",
                     },
                     not_before_ts=ts + stagger_s,
                 )

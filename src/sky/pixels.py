@@ -83,8 +83,9 @@ def grid_diff_metrics(
         rr = idx // cols
         cc = idx % cols
 
+        is_ignored = bool(ignore_mask is not None and idx < len(ignore_mask) and ignore_mask[idx])
         is_border = (rr < 3 or rr >= rows - 3 or cc < 4 or cc >= cols - 4)
-        if is_border:
+        if is_border and not is_ignored:
             border_total += 1
             if d < -28:
                 border_dark += 1
@@ -94,7 +95,7 @@ def grid_diff_metrics(
             flipped.append(idx)
 
         if c0 <= cc < c1 and r0 <= rr < r1:
-            if ignore_mask is not None and idx < len(ignore_mask) and ignore_mask[idx]:
+            if is_ignored:
                 continue
             eff_total += 1
             if ad > threshold:

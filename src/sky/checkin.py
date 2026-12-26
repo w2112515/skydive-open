@@ -656,10 +656,12 @@ class MorningCheckinCoordinator:
         """Activated ONLY when the operator clicks '开始连扫下一号'; launches 1 container & refreshes live QR."""
         th = hash_token(batch_token)
         prev_item: CheckinAccountItem | None = None
+        done_payload: dict[str, Any] | None = None
         with self._lock:
             b = self._batches.get(th)
             if b is None or b.is_expired:
                 raise PermissionError("Checkin batch expired or invalid")
+            tenant_id = b.tenant_id
             if b.active_index is not None and 0 <= b.active_index < len(b.items):
                 cur = b.items[b.active_index]
                 if cur.status == "active_qr":
@@ -671,21 +673,25 @@ class MorningCheckinCoordinator:
             next_idx = next((i for i, it in enumerate(b.items) if it.status == "pending"), None)
             if next_idx is None:
                 b.active_index = None
-                return {
+                done_payload = {
                     "ok": True,
                     "done": True,
                     "item": None,
                     "active_containers": b.active_containers,
                     "remaining_pending": 0,
                 }
+            else:
+                target = b.items[next_idx]
+                target.status = "active_qr"
+                target.activated_at = time.time()
+                target.qr_seq += 1
+                b.active_index = next_idx
+                b.active_containers = 1
 
-            target = b.items[next_idx]
-            target.status = "active_qr"
-            target.activated_at = time.time()
-            target.qr_seq += 1
-            b.active_index = next_idx
-            b.active_containers = 1
-            tenant_id = b.tenant_id
+        if done_payload is not None:
+            if prev_item is not None and self.deactivator is not None:
+                self.deactivator(tenant_id, prev_item, True)
+            return done_payload
 
         qr_bytes: bytes | None = None
         try:
@@ -785,6 +791,38 @@ class MorningCheckinCoordinator:
             "all_done": pending == 0,
             "active_containers": 0,
         }
+
+    def reap_expired_batches(self) -> int:
+        """Scan expired checkin batches holding active QR containers, mark them expired, and deactivate them."""
+        to_deactivate: list[tuple[str, CheckinAccountItem]] = []
+        with self._lock:
+            for b in self._batches.values():
+                if not b.is_expired:
+                    continue
+                if b.active_index is not None and 0 <= b.active_index < len(b.items):
+                    cur = b.items[b.active_index]
+                    if cur.status == "active_qr":
+                        cur.status = "expired"
+                        cur.completed_at = time.time()
+                        b.active_containers = max(0, b.active_containers - 1)
+                        b.active_index = None
+                        to_deactivate.append((b.tenant_id, cur))
+                else:
+                    for it in b.items:
+                        if it.status == "active_qr":
+                            it.status = "expired"
+                            it.completed_at = time.time()
+                            b.active_containers = max(0, b.active_containers - 1)
+                            to_deactivate.append((b.tenant_id, it))
+        reaped = 0
+        for tenant_id, item in to_deactivate:
+            reaped += 1
+            if self.deactivator is not None:
+                try:
+                    self.deactivator(tenant_id, item, False)
+                except Exception:  # noqa: BLE001
+                    pass
+        return reaped
 
 
 def render_checkin_html(

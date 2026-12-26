@@ -39,7 +39,7 @@ WINDOWS_REALISTIC_RESOLUTIONS: tuple[tuple[int, int], ...] = (
 
 REALISTIC_RESOLUTIONS: tuple[tuple[int, int], ...] = WINDOWS_REALISTIC_RESOLUTIONS
 
-VOLATILE_CACHE_DIRS = (
+CHROMIUM_VOLATILE_CACHE_DIRS = (
     "Default/Cache",
     "Default/Code Cache",
     "Default/GPUCache",
@@ -48,6 +48,18 @@ VOLATILE_CACHE_DIRS = (
     "GraphiteDawnCache",
     "Crashpad",
 )
+
+CAMOUFOX_VOLATILE_CACHE_DIRS = (
+    "cache2",
+    "startupCache",
+    "safebrowsing",
+    "shader-cache",
+    "minidumps",
+    "datareporting",
+    "thumbnails",
+)
+
+VOLATILE_CACHE_DIRS = CHROMIUM_VOLATILE_CACHE_DIRS + CAMOUFOX_VOLATILE_CACHE_DIRS
 
 BLOCKED_DOWNLOAD_EXTENSIONS = frozenset({
     ".exe", ".msi", ".bat", ".cmd", ".ps1", ".scr", ".com", ".vbs",
